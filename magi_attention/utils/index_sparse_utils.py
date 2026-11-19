@@ -189,6 +189,80 @@ def _sorted_rows_chunk_bounds_kernel(
     tl.store(lens_ptr + chunk_ids * num_rows + rows, ends - starts, mask=mask)
 
 
+@triton.jit
+def _sorted_prefix_pass_bounds_kernel(
+    indices_ptr,
+    lengths_ptr,
+    starts_ptr,
+    output_lengths_ptr,
+    num_rows,
+    topk,
+    chunk_size,
+    TILE_N: tl.constexpr,
+    NUM_PASSES: tl.constexpr,
+    BLOCK_PASSES: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+):
+    rows = tl.program_id(0) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS)[:, None]
+    passes = tl.arange(0, BLOCK_PASSES)[None, :]
+    row_mask = rows < num_rows
+    length = tl.load(lengths_ptr + rows, mask=row_mask, other=0)
+    row_ptr = indices_ptr + rows.to(tl.int64) * topk
+    start = _lower_bound(
+        row_ptr,
+        length,
+        passes * chunk_size,
+        row_mask & (passes > 0) & (passes < NUM_PASSES),
+        SEARCH_STEPS,
+    )
+    end = _lower_bound(
+        row_ptr,
+        length,
+        (passes + 1) * chunk_size,
+        row_mask & (passes < NUM_PASSES - 1),
+        SEARCH_STEPS,
+    )
+    start = start // TILE_N * TILE_N
+    end = tl.where(passes == NUM_PASSES - 1, length, end // TILE_N * TILE_N)
+    offsets = passes * num_rows + rows
+    mask = row_mask & (passes < NUM_PASSES)
+    tl.store(starts_ptr + offsets, start, mask=mask)
+    tl.store(output_lengths_ptr + offsets, end - start, mask=mask)
+
+
+def sorted_prefix_pass_bounds(
+    indices: torch.Tensor,
+    lengths: torch.Tensor,
+    chunk_size: int,
+    num_passes: int,
+    tile_n: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Produce tile-aligned IndexSparse backward passes from sorted valid prefixes."""
+    num_rows = lengths.numel()
+    topk = indices.shape[-1]
+    assert num_passes * chunk_size < 2**31 and topk < 2**31
+    starts = lengths.new_empty((num_passes, *lengths.shape))
+    output_lengths = torch.empty_like(starts)
+    if num_rows:
+        block_rows = 32
+        _sorted_prefix_pass_bounds_kernel[(triton.cdiv(num_rows, block_rows),)](
+            indices,
+            lengths,
+            starts,
+            output_lengths,
+            num_rows,
+            topk,
+            chunk_size,
+            TILE_N=tile_n,
+            NUM_PASSES=num_passes,
+            BLOCK_PASSES=triton.next_power_of_2(num_passes),
+            BLOCK_ROWS=block_rows,
+            SEARCH_STEPS=topk.bit_length(),
+        )
+    return starts, output_lengths
+
+
 # Rows up to this many ids sort in one register block, longer ones sweep TILE ids
 # at a time: a whole row in registers spills past it (and at 32K+ ids takes
 # minutes to compile).

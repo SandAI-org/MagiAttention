@@ -77,6 +77,7 @@ import magi_attention.kernel.cutedsl as magiattn_cutedsl
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import (
     partition_index_sparse_rows_by_k_chunk,
+    sorted_prefix_pass_bounds,
 )
 
 from . import cutedsl_utils
@@ -2740,6 +2741,7 @@ def ffa_bwd_sm100_index(
     num_k_passes: Optional[int] = None,
     dlse: Optional[torch.Tensor] = None,
     index_sparse_rows_sorted: bool = False,
+    index_sparse_lengths: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Backward pass of index-sparse (DSA) attention on SM100.
 
@@ -2768,6 +2770,9 @@ def ffa_bwd_sm100_index(
             K-chunked passes then read the rows as they are instead of
             regrouping them by chunk; unsorted rows passed as sorted give wrong
             gradients.
+        index_sparse_lengths: int32 row lengths for ascending valid prefixes.
+            Requires ``index_sparse_rows_sorted=True``. Values must be in
+            ``[0, topk]`` and the suffix is ignored.
 
     Returns:
         A tuple of (dQ, dK, dV) with the same shapes and dtypes as q, k, v.
@@ -2813,6 +2818,17 @@ def ffa_bwd_sm100_index(
         f"num_heads_kv={num_head_kv}, topk), got {tuple(index_sparse_indices.shape)}"
     )
     device = q.device
+    if index_sparse_lengths is not None:
+        if (
+            not index_sparse_rows_sorted
+            or index_sparse_lengths.shape != index_sparse_indices.shape[:2]
+            or index_sparse_lengths.dtype != torch.int32
+            or index_sparse_lengths.device != device
+        ):
+            raise ValueError(
+                "IndexSparse backward lengths require matching int32 sorted rows"
+            )
+        index_sparse_lengths = index_sparse_lengths.contiguous()
     dtype = to_cute_dtype(q.dtype)
     # The third K/V stage's smem goes to the dK/dV reduce staging instead
     kv_stage = 2
@@ -2836,7 +2852,15 @@ def ffa_bwd_sm100_index(
             k_chunk_size, num_head_kv, head_dim, k.element_size(), l2_bytes
         )
 
-    if k_chunk_pass:
+    if index_sparse_lengths is not None:
+        indices = index_sparse_indices.contiguous()
+        if k_chunk_pass:
+            topk_starts, topk_lens = sorted_prefix_pass_bounds(
+                indices, index_sparse_lengths, k_chunk_size, num_k_passes, tile_n
+            )
+        else:
+            topk_lens = index_sparse_lengths.unsqueeze(0)
+    elif k_chunk_pass:
         indices, chunk_starts, chunk_lens = partition_index_sparse_rows_by_k_chunk(
             index_sparse_indices,
             k_chunk_size,
