@@ -2382,6 +2382,7 @@ def ffa_fwd_sm100_index(
     out: Optional[torch.Tensor] = None,
     lse: Optional[torch.Tensor] = None,
     assume_valid_ids: bool = False,
+    index_sparse_lengths: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward pass of index-sparse (DSA) attention on SM100.
 
@@ -2405,6 +2406,10 @@ def ffa_fwd_sm100_index(
             ``topk`` a multiple of ``2 * tile_n`` this selects a compile-time fast path that drops
             the per-warp index scan and the softmax mask. The promise is not checked; a violated
             promise silently attends the wrong tokens.
+
+        index_sparse_lengths: optional int32 (num_q_blocks, num_heads_kv)
+            counts limiting each index row to its valid prefix. The -1 suffix
+            is still accepted, including when lengths are omitted.
 
     Returns:
         ``(out, lse)``: ``lse`` is the natural-log logsumexp of the scaled scores; a row
@@ -2448,6 +2453,14 @@ def ffa_fwd_sm100_index(
     ), f"softmax_scale must be finite and positive, got {softmax_scale}"
 
     q, k, v = [maybe_contiguous(t) for t in (q, k, v)]
+    if index_sparse_lengths is not None:
+        if (
+            index_sparse_lengths.shape != index_sparse_indices.shape[:2]
+            or index_sparse_lengths.dtype != torch.int32
+            or index_sparse_lengths.device != q.device
+        ):
+            raise ValueError("IndexSparse row lengths must match the index rows and use int32")
+        index_sparse_lengths = index_sparse_lengths.contiguous()
     # Index vector loads require 16 B row alignment.
     index_sparse_indices = aligned_rows(index_sparse_indices)
     if out is None:
@@ -2462,13 +2475,18 @@ def ffa_fwd_sm100_index(
 
     dtype = to_cute_dtype(q.dtype)
     # A multiple of two tiles guarantees no phantom tile.
-    ids_all_valid = bool(assume_valid_ids) and topk % (2 * FFAFwdSm100Index.tile_n) == 0
+    ids_all_valid = (
+        bool(assume_valid_ids)
+        and index_sparse_lengths is None
+        and topk % (2 * FFAFwdSm100Index.tile_n) == 0
+    )
     compile_key = (
         dtype,
         group,
         torch.cuda.get_device_capability(q.device),
         magiattn_cutedsl.is_ffa_debug_mode_enabled(),
         ids_all_valid,
+        index_sparse_lengths is not None,
     )
     compile_cache = ffa_fwd_sm100_index.compile_cache  # type: ignore[attr-defined]
     if compile_key not in compile_cache:
@@ -2492,7 +2510,9 @@ def ffa_fwd_sm100_index(
             lse_tensor,
             float(softmax_scale),
             indices_tensor,
-            None,  # topk_len: the padding -1 marks the unused slots
+            to_cute_tensor(index_sparse_lengths, assumed_align=4)
+            if index_sparse_lengths is not None
+            else None,
             cutlass.Int32(num_heads_kv),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi --ptxas-options=--opt-level=2",
@@ -2505,7 +2525,7 @@ def ffa_fwd_sm100_index(
         lse,
         float(softmax_scale),
         index_sparse_indices,
-        None,
+        index_sparse_lengths,
         cutlass.Int32(num_heads_kv),
     )
     return out, lse
