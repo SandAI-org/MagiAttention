@@ -2770,9 +2770,9 @@ def ffa_bwd_sm100_index(
             K-chunked passes then read the rows as they are instead of
             regrouping them by chunk; unsorted rows passed as sorted give wrong
             gradients.
-        index_sparse_lengths: int32 row lengths for ascending valid prefixes.
-            Requires ``index_sparse_rows_sorted=True``. Values must be in
-            ``[0, topk]`` and the suffix is ignored.
+        index_sparse_lengths: int32 row lengths of valid prefixes, with lengths
+            in ``[0, topk]``. Only K-chunked execution also requires
+            ``index_sparse_rows_sorted=True``. The suffix is ignored.
 
     Returns:
         A tuple of (dQ, dK, dV) with the same shapes and dtypes as q, k, v.
@@ -2820,14 +2820,11 @@ def ffa_bwd_sm100_index(
     device = q.device
     if index_sparse_lengths is not None:
         if (
-            not index_sparse_rows_sorted
-            or index_sparse_lengths.shape != index_sparse_indices.shape[:2]
+            index_sparse_lengths.shape != index_sparse_indices.shape[:2]
             or index_sparse_lengths.dtype != torch.int32
             or index_sparse_lengths.device != device
         ):
-            raise ValueError(
-                "IndexSparse backward lengths require matching int32 sorted rows"
-            )
+            raise ValueError("IndexSparse backward lengths require matching int32 rows")
         index_sparse_lengths = index_sparse_lengths.contiguous()
     dtype = to_cute_dtype(q.dtype)
     # The third K/V stage's smem goes to the dK/dV reduce staging instead
@@ -2846,6 +2843,12 @@ def ffa_bwd_sm100_index(
     assert num_k_passes >= 1
     k_chunk_size = (total_k + num_k_passes - 1) // num_k_passes
     k_chunk_pass = num_k_passes > 1
+    if (
+        k_chunk_pass
+        and index_sparse_lengths is not None
+        and not index_sparse_rows_sorted
+    ):
+        raise ValueError("IndexSparse backward with K passes requires sorted prefixes")
     if gather_v_async is None:
         # each pass gathers from one K chunk only
         gather_v_async = gather_v_async_default(
