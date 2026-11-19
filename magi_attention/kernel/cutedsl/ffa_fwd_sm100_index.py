@@ -284,6 +284,7 @@ class FFAFwdSm100Index:
         qhead_per_kvhead: cutlass.Constexpr[int] = 1,
         debug_print: bool = False,
         ids_all_valid: cutlass.Constexpr[bool] = False,
+        ids_prefix_valid: cutlass.Constexpr[bool] = False,
     ):
         assert (
             head_dim == self.head_dim
@@ -379,6 +380,7 @@ class FFAFwdSm100Index:
         ) * 128 <= 64 * 1024
         # Skip the per-warp index scan and softmax mask when all slots are valid.
         self.ids_all_valid = ids_all_valid
+        self.ids_prefix_valid = ids_prefix_valid
 
         self.buffer_align_bytes = 1024
         self.debug_print = debug_print
@@ -1420,9 +1422,12 @@ class FFAFwdSm100Index:
                 if const_expr(self.ids_all_valid):
                     m_wg = Int32(0)
                 else:
-                    t_mask = self.first_masked_tile(
-                        mIndices, m_block, head_idx, topk_eff, seqlen_k, lane_idx
-                    )
+                    if const_expr(self.ids_prefix_valid):
+                        t_mask = topk_eff // self.tile_n
+                    else:
+                        t_mask = self.first_masked_tile(
+                            mIndices, m_block, head_idx, topk_eff, seqlen_k, lane_idx
+                        )
                     # This WG's tiles are logical_first - 2 k; the masked ones are those >= t_mask.
                     m_wg = cutlass.min(
                         cutlass.max(
@@ -2383,6 +2388,7 @@ def ffa_fwd_sm100_index(
     lse: Optional[torch.Tensor] = None,
     assume_valid_ids: bool = False,
     index_sparse_lengths: Optional[torch.Tensor] = None,
+    assume_valid_prefix: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward pass of index-sparse (DSA) attention on SM100.
 
@@ -2410,6 +2416,10 @@ def ffa_fwd_sm100_index(
         index_sparse_lengths: optional int32 (num_q_blocks, num_heads_kv)
             counts limiting each index row to its valid prefix. The -1 suffix
             is still accepted, including when lengths are omitted.
+        assume_valid_prefix: with explicit row lengths, the caller guarantees that
+            every ID before the length is in `[0, total_k)`. The kernel skips
+            the masking scan for full tiles in that prefix. IDs after the length
+            are ignored. This promise is not checked on the GPU.
 
     Returns:
         ``(out, lse)``: ``lse`` is the natural-log logsumexp of the scaled scores; a row
@@ -2453,13 +2463,19 @@ def ffa_fwd_sm100_index(
     ), f"softmax_scale must be finite and positive, got {softmax_scale}"
 
     q, k, v = [maybe_contiguous(t) for t in (q, k, v)]
+    if assume_valid_prefix and index_sparse_lengths is None:
+        raise ValueError(
+            "assume_valid_prefix requires explicit IndexSparse row lengths"
+        )
     if index_sparse_lengths is not None:
         if (
             index_sparse_lengths.shape != index_sparse_indices.shape[:2]
             or index_sparse_lengths.dtype != torch.int32
             or index_sparse_lengths.device != q.device
         ):
-            raise ValueError("IndexSparse row lengths must match the index rows and use int32")
+            raise ValueError(
+                "IndexSparse row lengths must match the index rows and use int32"
+            )
         index_sparse_lengths = index_sparse_lengths.contiguous()
     # Index vector loads require 16 B row alignment.
     index_sparse_indices = aligned_rows(index_sparse_indices)
@@ -2487,6 +2503,7 @@ def ffa_fwd_sm100_index(
         magiattn_cutedsl.is_ffa_debug_mode_enabled(),
         ids_all_valid,
         index_sparse_lengths is not None,
+        assume_valid_prefix,
     )
     compile_cache = ffa_fwd_sm100_index.compile_cache  # type: ignore[attr-defined]
     if compile_key not in compile_cache:
@@ -2495,6 +2512,7 @@ def ffa_fwd_sm100_index(
             qhead_per_kvhead=group,
             debug_print=magiattn_cutedsl.is_ffa_debug_mode_enabled(),
             ids_all_valid=ids_all_valid,
+            ids_prefix_valid=assume_valid_prefix,
         )
         q_tensor, k_tensor, v_tensor, out_tensor = [
             to_cute_tensor(t) for t in (q, k, v, out)
