@@ -777,7 +777,7 @@ class TestInterfaceWithWorldSize4(TestInterfaceBaseWithWorldSize1):
 
     @skip_if_lt_x_gpu(4)
     @with_comms
-    def test_cutedsl_deterministic_mode_bitwise_through_public_api(self):
+    def test_cutedsl_deterministic(self):
         if torch.cuda.get_device_capability()[0] not in (10, 11):
             self.skipTest("deterministic q/k ranges require SM100/SM110")
         total_seqlen, nhq, nhk, head_dim = 1024, 8, 4, 128

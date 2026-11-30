@@ -213,7 +213,7 @@ class TestRangeMergePlan(TestCase):
             num_groups=num_groups,
         )
 
-    def test_groups_keep_the_rows_of_the_outer_sorted_grouping(self):
+    def test_merge_qk_ranges_preserves_groups(self):
         outer = [[0, 256], [256, 512], [0, 256], [512, 513], [256, 512], [513, 640]]
         inner = [[0, 128], [0, 256], [128, 300], [0, 4096], [300, 301], [0, 640]]
         mask_types = [0, 1, 0, 3, 2, 1]
@@ -241,7 +241,7 @@ class TestRangeMergePlan(TestCase):
             sorted(got, key=lambda g: g[0]), sorted(by_outer, key=lambda g: g[0])
         )
 
-    def test_merge_runs_without_host_sync(self):
+    def test_plan_range_merge_no_host_sync(self):
         device = torch.cuda.current_device()
         empty_ranges = torch.empty((0, 2), dtype=torch.int32, device=device)
         empty_masks = torch.empty((0,), dtype=torch.int32, device=device)
@@ -274,33 +274,30 @@ class TestRangeMergePlan(TestCase):
         self.assertEqual(int(bwd_plan.unique_count.item()), 4)
 
 
-_CUTEDSL_RM_SYNC_GRAPH_CASES = [
-    (64, False, 1e-2),
-    (64, True, 0.0),
-    (128, True, 0.0),
-]
+def _make_uncovered_and_hole_relations() -> Relations:
+    """``[96, 96]`` inside covered K ``[48, 177)`` exercises hole-cleanup sentinel padding."""
+    return [
+        ([32, 161], [48, 177], MT_MAP.full),
+        ([32, 161], [224, 481], MT_MAP.causal),
+        ([32, 161], [96, 96], MT_MAP.full),
+        ([192, 321], [48, 177], MT_MAP.inv_causal),
+        ([192, 321], [224, 481], MT_MAP.bi_causal),
+        ([384, 384], [48, 177], MT_MAP.full),
+        ([384, 384], [500, 500], MT_MAP.full),
+    ]
 
-# [96, 96] in covered K [48, 177) exercises hole-cleanup sentinel padding.
-_SYNC_GRAPH_RELATIONS_1: Relations = [
-    ([32, 161], [48, 177], MT_MAP.full),
-    ([32, 161], [224, 481], MT_MAP.causal),
-    ([32, 161], [96, 96], MT_MAP.full),
-    ([192, 321], [48, 177], MT_MAP.inv_causal),
-    ([192, 321], [224, 481], MT_MAP.bi_causal),
-    ([384, 384], [48, 177], MT_MAP.full),
-    ([384, 384], [500, 500], MT_MAP.full),
-]
 
-# Second schedule keeps R=7 with new active group counts for mNumBatches.
-_SYNC_GRAPH_RELATIONS_2: Relations = [
-    ([16, 208], [32, 160], MT_MAP.full),
-    ([16, 208], [176, 336], MT_MAP.causal),
-    ([16, 208], [352, 512], MT_MAP.inv_causal),
-    ([16, 208], [200, 200], MT_MAP.full),
-    ([240, 432], [32, 160], MT_MAP.inv_causal),
-    ([240, 432], [176, 336], MT_MAP.full),
-    ([240, 432], [352, 512], MT_MAP.bi_causal),
-]
+def _make_rebinned_group_relations() -> Relations:
+    """Keeps 7 relations while changing active group counts for ``mNumBatches``."""
+    return [
+        ([16, 208], [32, 160], MT_MAP.full),
+        ([16, 208], [176, 336], MT_MAP.causal),
+        ([16, 208], [352, 512], MT_MAP.inv_causal),
+        ([16, 208], [200, 200], MT_MAP.full),
+        ([240, 432], [32, 160], MT_MAP.inv_causal),
+        ([240, 432], [176, 336], MT_MAP.full),
+        ([240, 432], [352, 512], MT_MAP.bi_causal),
+    ]
 
 
 def _unpack_relations(
@@ -326,7 +323,7 @@ def _unpack_relations(
     )
 
 
-def _replay_input(
+def _make_replay_input(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -407,24 +404,20 @@ def _poison_caching_allocator(
 
 
 @unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
-class TestCuteDSLRangeMergeSyncAndGraph(TestCase):
-    @parameterize("case", _CUTEDSL_RM_SYNC_GRAPH_CASES)
-    def test_range_merge_fwd_bwd_sync_free_and_cuda_graph(
-        self, case: tuple[int, bool, float]
-    ):
-        head_dim, deterministic, grad_tol = case
+class TestRangeMergeCudaGraph(TestCase):
+    @parameterize("deterministic", [False, True])
+    @parameterize("head_dim", [64, 128])
+    def test_range_merge_no_host_sync(self, head_dim: int, deterministic: bool):
+        if head_dim == 128 and not deterministic:
+            return
         torch.manual_seed(1234 + head_dim + int(deterministic) * 10)
         hq, hk = 4, 2
         total_q, total_k = 448, 544
         max_seqlen_q, max_seqlen_k = 256, 384
 
-        q_list_1, k_list_1, m_list_1, qr, kr, am = _unpack_relations(
-            _SYNC_GRAPH_RELATIONS_1, "cuda"
+        q_list, k_list, m_list, qr, kr, am = _unpack_relations(
+            _make_uncovered_and_hole_relations(), "cuda"
         )
-        q_list_2, k_list_2, m_list_2, _, _, _ = _unpack_relations(
-            _SYNC_GRAPH_RELATIONS_2, "cuda"
-        )
-
         q = torch.randn(
             total_q, hq, head_dim, dtype=DTYPE, device="cuda", requires_grad=True
         )
@@ -487,7 +480,7 @@ class TestCuteDSLRangeMergeSyncAndGraph(TestCase):
         self.assertGreater(float(dk[96:177].abs().max().item()), 0.0)
         self.assertGreater(float(dv[96:177].abs().max().item()), 0.0)
 
-        tag = f"[range_merge_sync][hd={head_dim}][det={deterministic}]"
+        tag = f"[test_range_merge_no_host_sync][{head_dim=}][{deterministic=}]"
         assert_close_to_torch_ref(
             q=q.detach(),
             k=k.detach(),
@@ -499,11 +492,32 @@ class TestCuteDSLRangeMergeSyncAndGraph(TestCase):
                 dk=dk,
                 dv=dv,
             ),
-            q_ranges=q_list_1,
-            k_ranges=k_list_1,
-            attn_type_map=m_list_1,
-            test_case=f"{tag}[eager]",
+            q_ranges=q_list,
+            k_ranges=k_list,
+            attn_type_map=m_list,
+            test_case=tag,
         )
+
+    @parameterize("deterministic", [False, True])
+    @parameterize("head_dim", [64, 128])
+    def test_range_merge_cuda_graph_replay(self, head_dim: int, deterministic: bool):
+        if head_dim == 128 and not deterministic:
+            return
+        grad_tol = 0.0 if deterministic else 1e-2
+        torch.manual_seed(5678 + head_dim + int(deterministic) * 10)
+        hq, hk = 4, 2
+        total_q, total_k = 448, 544
+        max_seqlen_q, max_seqlen_k = 256, 384
+
+        relations_1 = _make_uncovered_and_hole_relations()
+        relations_2 = _make_rebinned_group_relations()
+        _, _, _, qr, kr, am = _unpack_relations(relations_1, "cuda")
+        q_list_2, k_list_2, m_list_2, _, _, _ = _unpack_relations(relations_2, "cuda")
+
+        q = torch.randn(total_q, hq, head_dim, dtype=DTYPE, device="cuda")
+        k = torch.randn(total_k, hk, head_dim, dtype=DTYPE, device="cuda")
+        v = torch.randn(total_k, hk, head_dim, dtype=DTYPE, device="cuda")
+        do = torch.randn(total_q, hq, head_dim, dtype=DTYPE, device="cuda")
 
         def run_fwd_bwd(q_in, k_in, v_in, do_in, qr_in, kr_in, am_in):
             return _run_merged_fwd_bwd(
@@ -521,9 +535,10 @@ class TestCuteDSLRangeMergeSyncAndGraph(TestCase):
             )
 
         replay_inputs = [
-            _replay_input(q, k, v, do, _SYNC_GRAPH_RELATIONS_1),
-            _replay_input(q, k, v, do, _SYNC_GRAPH_RELATIONS_2),
+            _make_replay_input(q, k, v, do, relations_1),
+            _make_replay_input(q, k, v, do, relations_2),
         ]
+        tag = f"[test_range_merge_cuda_graph_replay][{head_dim=}][{deterministic=}]"
 
         def check_replay(
             _step: int, got: Sequence[torch.Tensor], eager: Sequence[torch.Tensor]
@@ -546,7 +561,7 @@ class TestCuteDSLRangeMergeSyncAndGraph(TestCase):
 
         replayed = assert_cuda_graph_matches_eager(
             run_fwd_bwd,
-            (q.detach(), k.detach(), v.detach(), do.detach(), qr, kr, am),
+            (q, k, v, do, qr, kr, am),
             replay_inputs,
             check=check_replay,
         )
@@ -568,9 +583,7 @@ class TestCuteDSLRangeMergeSyncAndGraph(TestCase):
         )
 
     @parameterize("deterministic", [False, True])
-    def test_all_empty_degenerate_ranges_sync_free_and_cuda_graph(
-        self, deterministic: bool
-    ):
+    def test_range_merge_with_zero_length_ranges(self, deterministic: bool):
         torch.manual_seed(99 + int(deterministic))
         total_q, heads, head_dim = 256, 4, 64
         qr = torch.tensor(

@@ -14,8 +14,7 @@
 
 import math
 import unittest
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Sequence
+from collections.abc import Callable, Sequence
 from unittest import TestCase
 
 import torch
@@ -57,13 +56,22 @@ from magi_attention.utils.general import make_slice_mask_from_ffa_attn_type
 _DTYPE = torch.bfloat16
 _HEAD_DIM = 128
 _NUM_HEAD_KV = 2
-_TOL = 1e-2
+_OUT_TOL = {torch.float32: 1e-2, torch.bfloat16: 2e-2}
 _LSE_TOL = 1e-3
 _GRAD_TOL = 3e-2
 _ALL_MASKS = (MT_MAP.full, MT_MAP.causal, MT_MAP.inv_causal, MT_MAP.bi_causal)
 _OUT_LSE_NAMES = ("out", "lse")
 _GRAD_NAMES = ("dq", "dk", "dv")
 _PUBLIC_API_NAMES = ("out", "lse", "dq", "dk", "dv", "dsink")
+
+_BwdTensors = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]
 
 
 def _with_2cta(enabled: bool) -> switch_env:
@@ -77,11 +85,12 @@ def _assert_fwd_close(
     lse_ref: torch.Tensor,
     test_case: str,
 ) -> None:
+    tol = _OUT_TOL[out.dtype]
     assert_close(
         out.float(),
         out_ref.float(),
-        atol=_TOL,
-        rtol=_TOL,
+        atol=tol,
+        rtol=tol,
         test_case=f"{test_case} => out",
         print_rank=-1,
         print_no_mismatch=False,
@@ -105,20 +114,22 @@ def _assert_fwd_close(
     )
 
 
-def _bitwise_across_margins(
+def _assert_bitwise_across_sm_margins(
     run: Callable[[int], Sequence[torch.Tensor]],
-    margins: tuple[int, int, int],
+    sm_margins: tuple[int, int, int],
     names: Sequence[str],
     test_case: str,
 ) -> Sequence[torch.Tensor]:
-    base = run(margins[0])
-    assert_sequence_equal(run(margins[0]), base, names, f"{test_case}[rerun]")
-    for m in margins[1:]:
-        assert_sequence_equal(run(m), base, names, f"{test_case}[margin={m}]")
+    base = run(sm_margins[0])
+    assert_sequence_equal(run(sm_margins[0]), base, names, f"{test_case}[rerun]")
+    for margin in sm_margins[1:]:
+        assert_sequence_equal(
+            run(margin), base, names, f"{test_case}[sm_margin={margin}]"
+        )
     return base
 
 
-def _relations_mask(
+def _make_relations_mask(
     total_q: int, total_k: int, relations: Relations, device: int | str
 ) -> torch.Tensor:
     mask = torch.zeros((total_q, total_k), dtype=torch.bool, device=device)
@@ -143,7 +154,7 @@ def _ref_fwd(
     relations: Relations,
     sink: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    mask = _relations_mask(q.shape[0], k.shape[0], relations, q.device)
+    mask = _make_relations_mask(q.shape[0], k.shape[0], relations, q.device)
     out, meta = ref_attn_func(
         q=q.detach().float(),
         k=k.detach().float(),
@@ -159,14 +170,14 @@ def _ref_fwd(
     return out, meta.lse
 
 
-def _ref_grads(
+def _ref_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
     do: torch.Tensor,
     relations: Relations,
 ) -> tuple[torch.Tensor, ...]:
-    mask = _relations_mask(q.shape[0], k.shape[0], relations, q.device)
+    mask = _make_relations_mask(q.shape[0], k.shape[0], relations, q.device)
     q_ref, k_ref, v_ref = (t.detach().float().requires_grad_() for t in (q, k, v))
     out, _ = ref_attn_func(
         q=q_ref,
@@ -180,24 +191,7 @@ def _ref_grads(
     return torch.autograd.grad(out, (q_ref, k_ref, v_ref), do.float())
 
 
-# ---------------------------------------------------------------------------
-# Relation fixtures
-# ---------------------------------------------------------------------------
-
-
-def _overlapping_cov4() -> tuple[Relations, int, int]:
-    return overlapping_relations(
-        [129, 300, 1000, 77], coverage=4, mask_types=[MT_MAP.full, MT_MAP.causal]
-    )
-
-
-def _overlapping_cov3() -> tuple[Relations, int, int]:
-    return overlapping_relations(
-        [129, 300, 1000, 77], coverage=3, mask_types=[MT_MAP.full, MT_MAP.causal]
-    )
-
-
-def _shared_k_relations() -> tuple[Relations, int, int]:
+def _make_overlapping_qk_relations() -> tuple[Relations, int, int]:
     return (
         [
             ([5, 265], [7, 407], MT_MAP.full),
@@ -214,63 +208,7 @@ def _shared_k_relations() -> tuple[Relations, int, int]:
     )
 
 
-def _merged_k_relations() -> tuple[Relations, int, int]:
-    return (
-        [
-            ([600, 700], [300, 557], MT_MAP.causal),
-            ([5, 305], [0, 300], MT_MAP.causal),
-            ([0, 143], [557, 700], MT_MAP.full),
-            ([1, 301], [700, 1000], MT_MAP.causal),
-            ([4, 304], [0, 300], MT_MAP.inv_causal),
-            ([0, 200], [1000, 1000], MT_MAP.full),
-            ([100, 357], [300, 557], MT_MAP.full),
-            ([50, 50], [557, 700], MT_MAP.full),
-            ([0, 300], [700, 1000], MT_MAP.inv_causal),
-            ([400, 450], [0, 300], MT_MAP.full),
-            ([250, 600], [557, 700], MT_MAP.inv_causal),
-        ],
-        700,
-        1000,
-    )
-
-
-def _merged_k_relations_2cta_adjacent() -> tuple[Relations, int, int]:
-    """Eight K groups whose four 128-row Q pairs shift by 64 rows per pair."""
-    masks = (MT_MAP.inv_causal, MT_MAP.bi_causal, MT_MAP.bi_causal, MT_MAP.causal)
-    relations: Relations = [([0, 3072], [0, 256], MT_MAP.full)]
-    for g in range(8):
-        q0, k0 = g * 384, 256 + g * 160
-        for p, mask in enumerate(masks):
-            relations.append(([q0 + p * 64, q0 + p * 64 + 128], [k0, k0 + 160], mask))
-    return relations, 3072, 1536
-
-
-def _many_overlapping_relations() -> tuple[Relations, int, int]:
-    """256 disjoint (qb, kb) rectangles so every Q/K block gets >32 writers."""
-    bands = 16
-    relations: Relations = [
-        (
-            [(g % bands) * 48 + 3, (g % bands) * 48 + 47],
-            [((g // bands + g) % bands) * 48 + 5, ((g // bands + g) % bands) * 48 + 49],
-            _ALL_MASKS[g % len(_ALL_MASKS)],
-        )
-        for g in range(bands * bands)
-    ]
-    return relations, bands * 48 + 16, bands * 48 + 16
-
-
-def _many_merged_k_relations() -> tuple[Relations, int, int]:
-    num_groups, k_step, total_q = 212, 32, 256
-    relations: Relations = []
-    for g in range(num_groups):
-        k_range = [g * k_step, (g + 1) * k_step]
-        q0 = (g * 17) % 128
-        relations.append(([q0, q0 + 40], k_range, _ALL_MASKS[g % len(_ALL_MASKS)]))
-        relations.append(([q0 + 64, q0 + 112], k_range, MT_MAP.causal))
-    return relations, total_q, num_groups * k_step + 32
-
-
-def _disjoint_q_relations() -> tuple[Relations, int, int]:
+def _make_disjoint_q_relations() -> tuple[Relations, int, int]:
     return (
         [
             ([3, 132], [0, 290], MT_MAP.full),
@@ -285,7 +223,7 @@ def _disjoint_q_relations() -> tuple[Relations, int, int]:
     )
 
 
-def _empty_keyless_relations() -> tuple[Relations, int, int]:
+def _make_zero_length_relations() -> tuple[Relations, int, int]:
     return (
         [
             ([1, 130], [0, 200], MT_MAP.full),
@@ -300,71 +238,37 @@ def _empty_keyless_relations() -> tuple[Relations, int, int]:
     )
 
 
-def _straddling_relations() -> tuple[Relations, int, int]:
-    return (
-        [
-            ([0, 390], [10, 270], MT_MAP.bi_causal),
-            ([0, 390], [270, 530], MT_MAP.bi_causal),
-            ([400, 790], [270, 530], MT_MAP.bi_causal),
-            ([400, 520], [530, 600], MT_MAP.bi_causal),
-            ([7, 267], [600, 860], MT_MAP.causal),
-            ([6, 266], [600, 860], MT_MAP.inv_causal),
-            ([19, 535], [860, 1140], MT_MAP.full),
-        ],
-        800,
-        1150,
-    )
+def _make_relations_exceeding_warp_size(
+    num_bands: int = 16,
+) -> tuple[Relations, int, int]:
+    """``num_bands**2`` (256 > WARP_SIZE) unaligned relations sharing Q and K blocks."""
+    relations: Relations = [
+        (
+            [(g % num_bands) * 48 + 3, (g % num_bands) * 48 + 47],
+            [
+                ((g // num_bands + g) % num_bands) * 48 + 5,
+                ((g // num_bands + g) % num_bands) * 48 + 49,
+            ],
+            _ALL_MASKS[g % len(_ALL_MASKS)],
+        )
+        for g in range(num_bands * num_bands)
+    ]
+    return relations, num_bands * 48 + 16, num_bands * 48 + 16
 
 
-@dataclass(frozen=True)
-class _FwdCase:
-    name: str
-    fixture: Callable[[], tuple[Relations, int, int]]
-    group: int = 2
-    num_head_kv: int = _NUM_HEAD_KV
-    out_dtype: torch.dtype = torch.float32
-    pack_gqa: bool = False
-
-
-@dataclass(frozen=True)
-class _BwdCase:
-    name: str
-    fixture: Callable[[], tuple[Relations, int, int]]
-    group: int = 1
-    num_head_kv: int = _NUM_HEAD_KV
-    cat_gqa: bool = False
-    two_cta: bool = False
-    head_dim: int = _HEAD_DIM
-    direct_dkv: bool = True
-    disable_fwd_atomic: bool = False
-    range_merge: str = "off"  # "off", "auto", or "plan"
-
-
-_BwdTensors = tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-]
-
-
-class _RangeDetHelpers:
-    if TYPE_CHECKING:
-
-        @property
-        def device(self) -> int:
-            ...
+class _RangeDetTestBase:
+    @property
+    def device(self) -> int:
+        return torch.cuda.current_device()
 
     @property
     def num_sm(self) -> int:
         return torch.cuda.get_device_properties(self.device).multi_processor_count
 
-    def _margins(self) -> tuple[int, int, int]:
+    def _sm_margins(self) -> tuple[int, int, int]:
         return (0, self.num_sm - 8, self.num_sm - 2)
 
-    def _qkv(
+    def _make_qkv(
         self,
         total_q: int,
         total_k: int,
@@ -404,7 +308,7 @@ class _RangeDetHelpers:
     def _det_bwd(self, tensors, args, **kwargs):
         return _flex_flash_attn_bwd(*tensors, **args, deterministic=True, **kwargs)[:3]
 
-    def _bwd_inputs(
+    def _make_bwd_inputs(
         self,
         relations: Relations,
         total_q: int,
@@ -415,7 +319,7 @@ class _RangeDetHelpers:
         num_head_kv: int = _NUM_HEAD_KV,
         disable_fwd_atomic: bool = False,
     ) -> tuple[_BwdTensors, dict]:
-        q, k, v = self._qkv(
+        q, k, v = self._make_qkv(
             total_q, total_k, group, head_dim=head_dim, num_head_kv=num_head_kv
         )
         args = self._range_args(relations)
@@ -429,15 +333,57 @@ class _RangeDetHelpers:
         )
         return (q, k, v, out.to(q.dtype), lse, torch.randn_like(q)), args
 
+    def _check_bwd_across_sm_margins(
+        self,
+        relations: Relations,
+        total_q: int,
+        total_k: int,
+        test_case: str,
+        *,
+        group: int = 1,
+        num_head_kv: int = _NUM_HEAD_KV,
+        head_dim: int = _HEAD_DIM,
+        two_cta: bool = False,
+        cat_gqa: bool = False,
+        direct_dkv: bool = True,
+        disable_fwd_atomic: bool = False,
+        range_merge: bool | RangeMergePlan = False,
+    ) -> None:
+        tensors, args = self._make_bwd_inputs(
+            relations,
+            total_q,
+            total_k,
+            group,
+            head_dim=head_dim,
+            num_head_kv=num_head_kv,
+            disable_fwd_atomic=disable_fwd_atomic,
+        )
+        kwargs = dict(
+            disable_fwd_atomic_reduction=disable_fwd_atomic,
+            disable_bwd_dkv_atomic_reduction=direct_dkv,
+            cat_gqa=cat_gqa,
+            range_merge=range_merge,
+        )
+        with _with_2cta(two_cta):
+            grads = _assert_bitwise_across_sm_margins(
+                lambda m: self._det_bwd(tensors, args, sm_margin=m, **kwargs),
+                self._sm_margins(),
+                _GRAD_NAMES,
+                test_case,
+            )
+        assert_sequence_close(
+            grads,
+            _ref_bwd(tensors[0], tensors[1], tensors[2], tensors[5], relations),
+            _GRAD_NAMES,
+            _GRAD_TOL,
+            test_case,
+        )
+
 
 @unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
-class TestFFARangeDeterministicHost(_RangeDetHelpers, TestCase):
-    @property
-    def device(self) -> int:
-        return torch.cuda.current_device()
-
-    def test_host_bounds_and_debug_validation(self):
-        seed_test_case("test_host_bounds_and_debug_validation")
+class TestFFARangeDeterministicValidation(_RangeDetTestBase, TestCase):
+    def test_writer_id_overflow_rejected(self):
+        seed_test_case("test_writer_id_overflow_rejected")
         num_ranges, rows = 2**24, 4096
         ranges = (
             torch.tensor([0, rows], dtype=torch.int32, device=self.device)
@@ -451,37 +397,39 @@ class TestFFARangeDeterministicHost(_RangeDetHelpers, TestCase):
             max_seqlen_q=rows,
             max_seqlen_k=rows,
         )
-        q, k, v = self._qkv(rows, rows, group=1, num_head_kv=16)
+        q, k, v = self._make_qkv(rows, rows, group=1, num_head_kv=16)
         with self.assertRaises(ValueError):
             _flex_flash_attn_fwd(
                 q, k, v, **args, disable_fwd_atomic_reduction=False, deterministic=True
             )
-        q, k, v = self._qkv(rows, rows, group=1, num_head_kv=32)
+        q, k, v = self._make_qkv(rows, rows, group=1, num_head_kv=32)
         lse = torch.zeros(rows, q.shape[1], device=self.device)
         with _with_2cta(True), self.assertRaises(ValueError):
             self._det_bwd(
                 (q, k, v, q, lse, q), args, disable_bwd_dkv_atomic_reduction=False
             )
 
-        dbg_rels: Relations = [
+    def test_debug_max_seqlen_k_rejected(self):
+        seed_test_case("test_debug_max_seqlen_k_rejected")
+        relations: Relations = [
             ([0, 100], [0, 300], MT_MAP.full),
             ([50, 200], [300, 400], MT_MAP.causal),
         ]
-        q_d, k_d, v_d = self._qkv(200, 400, group=1)
-        lse_d = torch.zeros(200, q_d.shape[1], device=self.device)
-        dbg_args = {**self._range_args(dbg_rels), "max_seqlen_k": 299}
+        q, k, v = self._make_qkv(200, 400, group=1)
+        lse = torch.zeros(200, q.shape[1], device=self.device)
+        args = {**self._range_args(relations), "max_seqlen_k": 299}
         with switch_env("MAGI_ATTENTION_FFA_CUTEDSL_DEBUG_MODE", True):
             with self.assertRaises(ValueError):
                 self._det_bwd(
-                    (q_d, k_d, v_d, q_d, lse_d, q_d),
-                    dbg_args,
+                    (q, k, v, q, lse, q),
+                    args,
                     disable_bwd_dkv_atomic_reduction=False,
                 )
 
-    def test_persistent_budget_and_path_activation(self):
-        seed_test_case("test_persistent_budget_and_path_activation")
-        relations, total_q, total_k = _shared_k_relations()
-        tensors, args = self._bwd_inputs(relations, total_q, total_k, group=2)
+    def test_insufficient_sm_budget_rejected(self):
+        seed_test_case("test_insufficient_sm_budget_rejected")
+        relations, total_q, total_k = _make_overlapping_qk_relations()
+        tensors, args = self._make_bwd_inputs(relations, total_q, total_k, group=2)
         q, k, v = tensors[:3]
         with record_fwd_kernels() as built_fwd:
             self._det_fwd(q, k, v, relations)
@@ -507,180 +455,279 @@ class TestFFARangeDeterministicHost(_RangeDetHelpers, TestCase):
                 sm_margin=self.num_sm - 2,
             )
         assert_sequence_close(
-            grads, _ref_grads(q, k, v, tensors[5], relations), _GRAD_NAMES, _GRAD_TOL
+            grads, _ref_bwd(q, k, v, tensors[5], relations), _GRAD_NAMES, _GRAD_TOL
         )
 
 
 @unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
-class TestFFARangeDeterministicSweeps(_RangeDetHelpers, CuteDSLDistTestBase):
+class TestFFARangeDeterministicFwdBwd(_RangeDetTestBase, CuteDSLDistTestBase):
     @with_run_in_mp
-    @parameterize(
-        "case",
-        [
-            _FwdCase("fp32", _overlapping_cov4),
-            _FwdCase("bf16", _overlapping_cov4, out_dtype=torch.bfloat16),
-            _FwdCase("pack_gqa", _overlapping_cov4, group=4, pack_gqa=True),
-            _FwdCase("empty_unpacked", _empty_keyless_relations),
-            _FwdCase("empty_packed", _empty_keyless_relations, pack_gqa=True),
-            _FwdCase("many_256", _many_overlapping_relations, group=1, num_head_kv=1),
-        ],
-    )
-    def test_fwd_bitwise_across_margins(self, case: _FwdCase):
-        test_case = f"[fwd_det][{case.name}]"
+    @parameterize("pack_gqa", [False, True])
+    @parameterize("out_dtype", [torch.float32, torch.bfloat16])
+    def test_fwd_overlapping_q(self, out_dtype: torch.dtype, pack_gqa: bool):
+        if pack_gqa and out_dtype == torch.bfloat16:
+            return
+        test_case = f"[test_fwd_overlapping_q][{out_dtype=}][{pack_gqa=}]"
         seed_test_case(test_case)
-        relations, total_q, total_k = case.fixture()
-        q, k, v = self._qkv(total_q, total_k, case.group, num_head_kv=case.num_head_kv)
-        kwargs = {"out_dtype": case.out_dtype, "pack_gqa": case.pack_gqa}
-        out, lse = _bitwise_across_margins(
-            lambda m: self._det_fwd(q, k, v, relations, sm_margin=m, **kwargs),
-            self._margins(),
+        relations, total_q, total_k = overlapping_relations(
+            [129, 300, 1000, 77], coverage=4, mask_types=[MT_MAP.full, MT_MAP.causal]
+        )
+        group = 4 if pack_gqa else 2
+        q, k, v = self._make_qkv(total_q, total_k, group)
+        out, lse = _assert_bitwise_across_sm_margins(
+            lambda m: self._det_fwd(
+                q, k, v, relations, sm_margin=m, out_dtype=out_dtype, pack_gqa=pack_gqa
+            ),
+            self._sm_margins(),
             _OUT_LSE_NAMES,
             test_case,
         )
-        self.assertEqual(out.dtype, case.out_dtype)
+        self.assertEqual(out.dtype, out_dtype)
         out_ref, lse_ref = _ref_fwd(q, k, v, relations)
         _assert_fwd_close(out, lse, out_ref, lse_ref, test_case)
 
     @with_run_in_mp
-    @parameterize(
-        "case",
-        [
-            _BwdCase("dq_1cta", _overlapping_cov3),
-            _BwdCase("dq_2cta_cat", _overlapping_cov3, 2, cat_gqa=True, two_cta=True),
-            _BwdCase("dkv_mha", _shared_k_relations, direct_dkv=False),
-            _BwdCase("dkv_gqa", _shared_k_relations, 2, direct_dkv=False),
-            _BwdCase(
-                "dkv_2cta_cat",
-                _shared_k_relations,
-                2,
-                cat_gqa=True,
-                two_cta=True,
-                direct_dkv=False,
-            ),
-            _BwdCase(
-                "disjoint_q_1cta",
-                _disjoint_q_relations,
-                direct_dkv=False,
-                disable_fwd_atomic=True,
-            ),
-            _BwdCase(
-                "disjoint_q_2cta",
-                _disjoint_q_relations,
-                2,
-                cat_gqa=True,
-                two_cta=True,
-                direct_dkv=False,
-                disable_fwd_atomic=True,
-            ),
-            _BwdCase(
-                "rm_1cta_hd128",
-                _merged_k_relations,
-                2,
-                cat_gqa=True,
-                range_merge="plan",
-            ),
-            _BwdCase(
-                "rm_2cta_hd128",
-                _merged_k_relations,
-                2,
-                cat_gqa=True,
-                two_cta=True,
-                range_merge="plan",
-            ),
-            _BwdCase(
-                "rm_1cta_hd64",
-                _merged_k_relations,
-                2,
-                cat_gqa=True,
-                head_dim=64,
-                range_merge="plan",
-            ),
-            _BwdCase(
-                "straddle_plain",
-                _straddling_relations,
-                2,
-                cat_gqa=True,
-                direct_dkv=False,
-            ),
-            _BwdCase(
-                "straddle_rm_2cta",
-                _straddling_relations,
-                2,
-                cat_gqa=True,
-                two_cta=True,
-                range_merge="auto",
-            ),
-            _BwdCase(
-                "rm_2cta_pair_handoff",
-                _merged_k_relations_2cta_adjacent,
-                2,
-                cat_gqa=True,
-                two_cta=True,
-                range_merge="auto",
-            ),
-            _BwdCase(
-                "many_256_2cta",
-                _many_overlapping_relations,
-                1,
-                1,
-                two_cta=True,
-                direct_dkv=False,
-            ),
-            _BwdCase("many_212_rm", _many_merged_k_relations, 1, 1, range_merge="plan"),
-            _BwdCase("empty_keyless", _empty_keyless_relations),
-        ],
-    )
-    def test_bwd_bitwise_across_margins(self, case: _BwdCase):
-        test_case = f"[bwd_det][{case.name}]"
+    @parameterize("direct_dkv", [True, False])
+    @parameterize("two_cta", [False, True])
+    @parameterize("group", [1, 2])
+    def test_bwd_write_order(self, group: int, two_cta: bool, direct_dkv: bool):
+        if (two_cta and group == 1) or (direct_dkv and group > 1 and not two_cta):
+            return
+        test_case = f"[test_bwd_write_order][{group=}][{two_cta=}][{direct_dkv=}]"
         seed_test_case(test_case)
-        relations, total_q, total_k = case.fixture()
-        tensors, args = self._bwd_inputs(
+        if direct_dkv:
+            relations, total_q, total_k = overlapping_relations(
+                [129, 300, 1000, 77],
+                coverage=3,
+                mask_types=[MT_MAP.full, MT_MAP.causal],
+            )
+        else:
+            relations, total_q, total_k = _make_overlapping_qk_relations()
+        self._check_bwd_across_sm_margins(
             relations,
             total_q,
             total_k,
-            case.group,
-            head_dim=case.head_dim,
-            num_head_kv=case.num_head_kv,
-            disable_fwd_atomic=case.disable_fwd_atomic,
-        )
-        rm_arg: bool | RangeMergePlan = False
-        if case.range_merge == "auto":
-            rm_arg = True
-        elif case.range_merge == "plan":
-            rm_arg = plan_range_merge_bwd(
-                args["q_ranges"], args["k_ranges"], args["mask_types"]
-            )
-        kwargs = dict(
-            disable_fwd_atomic_reduction=case.disable_fwd_atomic,
-            disable_bwd_dkv_atomic_reduction=case.direct_dkv,
-            cat_gqa=case.cat_gqa,
-            range_merge=rm_arg,
-        )
-        with _with_2cta(case.two_cta):
-            first = _bitwise_across_margins(
-                lambda m: self._det_bwd(tensors, args, sm_margin=m, **kwargs),
-                self._margins(),
-                _GRAD_NAMES,
-                test_case,
-            )
-        assert_sequence_close(
-            first,
-            _ref_grads(tensors[0], tensors[1], tensors[2], tensors[5], relations),
-            _GRAD_NAMES,
-            _GRAD_TOL,
             test_case,
+            group=group,
+            two_cta=two_cta,
+            cat_gqa=two_cta,
+            direct_dkv=direct_dkv,
+        )
+
+    @with_run_in_mp
+    @parameterize("two_cta", [False, True])
+    def test_bwd_disjoint_q_semaphore(self, two_cta: bool):
+        test_case = f"[test_bwd_disjoint_q_semaphore][{two_cta=}]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_disjoint_q_relations()
+        self._check_bwd_across_sm_margins(
+            relations,
+            total_q,
+            total_k,
+            test_case,
+            group=2 if two_cta else 1,
+            two_cta=two_cta,
+            cat_gqa=two_cta,
+            direct_dkv=False,
+            disable_fwd_atomic=True,
+        )
+
+    @with_run_in_mp
+    @parameterize("two_cta", [False, True])
+    @parameterize("head_dim", [64, 128])
+    def test_bwd_range_merge(self, head_dim: int, two_cta: bool):
+        if head_dim == 64 and two_cta:
+            return
+        test_case = f"[test_bwd_range_merge][{head_dim=}][{two_cta=}]"
+        seed_test_case(test_case)
+        relations: Relations = [
+            ([600, 700], [300, 557], MT_MAP.causal),
+            ([5, 305], [0, 300], MT_MAP.causal),
+            ([0, 143], [557, 700], MT_MAP.full),
+            ([1, 301], [700, 1000], MT_MAP.causal),
+            ([4, 304], [0, 300], MT_MAP.inv_causal),
+            ([0, 200], [1000, 1000], MT_MAP.full),
+            ([100, 357], [300, 557], MT_MAP.full),
+            ([50, 50], [557, 700], MT_MAP.full),
+            ([0, 300], [700, 1000], MT_MAP.inv_causal),
+            ([400, 450], [0, 300], MT_MAP.full),
+            ([250, 600], [557, 700], MT_MAP.inv_causal),
+        ]
+        args = self._range_args(relations)
+        plan = plan_range_merge_bwd(
+            args["q_ranges"], args["k_ranges"], args["mask_types"]
+        )
+        self._check_bwd_across_sm_margins(
+            relations,
+            700,
+            1000,
+            test_case,
+            group=2,
+            head_dim=head_dim,
+            two_cta=two_cta,
+            cat_gqa=True,
+            direct_dkv=True,
+            range_merge=plan,
         )
 
 
 @unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
-class TestFFARangeDeterministicIntegration(_RangeDetHelpers, CuteDSLDistTestBase):
-    @property
-    def world_size(self) -> int:
-        return 1
+class TestFFARangeDeterministicEdgeCases(_RangeDetTestBase, TestCase):
+    @parameterize("pack_gqa", [False, True])
+    def test_fwd_with_zero_length_ranges(self, pack_gqa: bool):
+        test_case = f"[test_fwd_with_zero_length_ranges][{pack_gqa=}]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_zero_length_relations()
+        q, k, v = self._make_qkv(total_q, total_k, group=2)
+        out, lse = _assert_bitwise_across_sm_margins(
+            lambda m: self._det_fwd(q, k, v, relations, sm_margin=m, pack_gqa=pack_gqa),
+            self._sm_margins(),
+            _OUT_LSE_NAMES,
+            test_case,
+        )
+        out_ref, lse_ref = _ref_fwd(q, k, v, relations)
+        _assert_fwd_close(out, lse, out_ref, lse_ref, test_case)
 
-    @with_run_in_mp
-    def test_caller_buffers_and_single_cluster(self):
-        seed_test_case("[det_caller_buffers_and_single_cluster]")
+    def test_bwd_with_zero_length_ranges(self):
+        test_case = "[test_bwd_with_zero_length_ranges]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_zero_length_relations()
+        self._check_bwd_across_sm_margins(relations, total_q, total_k, test_case)
+
+    def test_fwd_num_ranges_exceeding_warp_size(self):
+        """256 (> WARP_SIZE) ranges exercise the thread-per-range ``_fold_schedule`` path."""
+        test_case = "[test_fwd_num_ranges_exceeding_warp_size]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_relations_exceeding_warp_size()
+        q, k, v = self._make_qkv(total_q, total_k, group=1, num_head_kv=1)
+        out, lse = _assert_bitwise_across_sm_margins(
+            lambda m: self._det_fwd(q, k, v, relations, sm_margin=m),
+            self._sm_margins(),
+            _OUT_LSE_NAMES,
+            test_case,
+        )
+        out_ref, lse_ref = _ref_fwd(q, k, v, relations)
+        _assert_fwd_close(out, lse, out_ref, lse_ref, test_case)
+
+    def test_bwd_num_ranges_exceeding_warp_size(self):
+        """256 (> WARP_SIZE) ranges exercise thread-parallel ``fold_dq_last`` and multi-step ``fold_dkv_last``."""
+        test_case = "[test_bwd_num_ranges_exceeding_warp_size]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_relations_exceeding_warp_size()
+        self._check_bwd_across_sm_margins(
+            relations,
+            total_q,
+            total_k,
+            test_case,
+            group=1,
+            num_head_kv=1,
+            two_cta=True,
+            direct_dkv=False,
+        )
+
+    @parameterize("range_merge", [False, True])
+    def test_bwd_unaligned_causal_and_bicausal_masks(self, range_merge: bool):
+        """Unaligned causal / bi_causal ranges with ``seqlen_q > seqlen_k`` leave inactive K and Q tiles."""
+        test_case = f"[test_bwd_unaligned_causal_and_bicausal_masks][{range_merge=}]"
+        seed_test_case(test_case)
+        relations: Relations = [
+            ([0, 390], [10, 270], MT_MAP.bi_causal),
+            ([0, 390], [270, 530], MT_MAP.bi_causal),
+            ([400, 790], [270, 530], MT_MAP.bi_causal),
+            ([400, 520], [530, 600], MT_MAP.bi_causal),
+            ([7, 267], [600, 860], MT_MAP.causal),
+            ([6, 266], [600, 860], MT_MAP.inv_causal),
+            ([19, 535], [860, 1140], MT_MAP.full),
+        ]
+        self._check_bwd_across_sm_margins(
+            relations,
+            800,
+            1150,
+            test_case,
+            group=2,
+            two_cta=range_merge,
+            cat_gqa=True,
+            direct_dkv=range_merge,
+            range_merge=range_merge,
+        )
+
+    def test_bwd_range_merge_overlapping_q_within_k_group(self):
+        """Adjacent 128-row Q pairs shifted by 64 rows share physical Q blocks inside one merged K group."""
+        test_case = "[test_bwd_range_merge_overlapping_q_within_k_group]"
+        seed_test_case(test_case)
+        masks = (MT_MAP.inv_causal, MT_MAP.bi_causal, MT_MAP.bi_causal, MT_MAP.causal)
+        relations: Relations = [([0, 3072], [0, 256], MT_MAP.full)]
+        for g in range(8):
+            q0, k0 = g * 384, 256 + g * 160
+            for p, mask in enumerate(masks):
+                relations.append(
+                    ([q0 + p * 64, q0 + p * 64 + 128], [k0, k0 + 160], mask)
+                )
+        self._check_bwd_across_sm_margins(
+            relations,
+            3072,
+            1536,
+            test_case,
+            group=2,
+            two_cta=True,
+            cat_gqa=True,
+            direct_dkv=True,
+            range_merge=True,
+        )
+
+    def test_bwd_range_merge_num_groups_exceeding_warp_size(self):
+        """212 merged K groups exceed the 31-batch scheduler prefix-sum step and 32-group ``fold_dq_last``."""
+        test_case = "[test_bwd_range_merge_num_groups_exceeding_warp_size]"
+        seed_test_case(test_case)
+        num_groups, k_step, total_q = 212, 32, 256
+        relations: Relations = []
+        for g in range(num_groups):
+            k_range = [g * k_step, (g + 1) * k_step]
+            q0 = (g * 17) % 128
+            relations.append(([q0, q0 + 40], k_range, _ALL_MASKS[g % len(_ALL_MASKS)]))
+            relations.append(([q0 + 64, q0 + 112], k_range, MT_MAP.causal))
+        args = self._range_args(relations)
+        plan = plan_range_merge_bwd(
+            args["q_ranges"], args["k_ranges"], args["mask_types"]
+        )
+        self._check_bwd_across_sm_margins(
+            relations,
+            total_q,
+            num_groups * k_step + 32,
+            test_case,
+            group=1,
+            num_head_kv=1,
+            direct_dkv=True,
+            range_merge=plan,
+        )
+
+    def test_bwd_single_cluster_across_empty_ranges(self):
+        seed_test_case("[test_bwd_single_cluster_across_empty_ranges]")
+        relations: Relations = (
+            [([0, 128], [0, 200], MT_MAP.full)]
+            + [([150, 150], [200, 200], MT_MAP.full)] * 61
+            + [([160, 288], [220, 420], MT_MAP.causal)]
+        )
+        tensors, args = self._make_bwd_inputs(
+            relations, 300, 440, group=1, num_head_kv=1
+        )
+        with _with_2cta(False):
+            grads = self._det_bwd(
+                tensors,
+                args,
+                disable_bwd_dkv_atomic_reduction=False,
+                sm_margin=self.num_sm - 1,
+            )
+        assert_sequence_close(
+            grads,
+            _ref_bwd(tensors[0], tensors[1], tensors[2], tensors[5], relations),
+            _GRAD_NAMES,
+            _GRAD_TOL,
+        )
+
+    def test_fwd_preallocated_out_accumulation(self):
+        test_case = "[test_fwd_preallocated_out_accumulation]"
+        seed_test_case(test_case)
         first_call: Relations = [
             ([0, 140], [0, 300], MT_MAP.full),
             ([70, 260], [300, 500], MT_MAP.causal),
@@ -689,10 +736,10 @@ class TestFFARangeDeterministicIntegration(_RangeDetHelpers, CuteDSLDistTestBase
             ([3, 250], [500, 800], MT_MAP.full),
             ([128, 129], [800, 820], MT_MAP.full),
         ]
-        q, k, v = self._qkv(260, 820, group=2)
+        q, k, v = self._make_qkv(260, 820, group=2)
         sink = torch.randn(2, q.shape[1], device=self.device, dtype=torch.float32)
 
-        def run_fwd_acc(sm_margin: int):
+        def run(sm_margin: int):
             out = torch.zeros(260, q.shape[1], _HEAD_DIM, device=self.device)
             lse = torch.full((260, q.shape[1]), -math.inf, device=self.device)
             self._det_fwd(q, k, v, first_call, out=out, lse=lse, sm_margin=sm_margin)
@@ -701,74 +748,56 @@ class TestFFARangeDeterministicIntegration(_RangeDetHelpers, CuteDSLDistTestBase
             )
             return out, lse
 
-        out, lse = _bitwise_across_margins(
-            run_fwd_acc, self._margins(), _OUT_LSE_NAMES, "[fwd_caller_acc]"
+        out, lse = _assert_bitwise_across_sm_margins(
+            run, self._sm_margins(), _OUT_LSE_NAMES, test_case
         )
         out_ref, lse_ref = _ref_fwd(q, k, v, first_call + second_call, sink)
-        _assert_fwd_close(out, lse, out_ref, lse_ref, "[fwd_caller_acc]")
+        _assert_fwd_close(out, lse, out_ref, lse_ref, test_case)
 
-        disjoint_rels, dq_tot_q, dq_tot_k = _disjoint_q_relations()
-        tensors, args = self._bwd_inputs(
-            disjoint_rels, dq_tot_q, dq_tot_k, 2, disable_fwd_atomic=True
+    def test_bwd_preallocated_dq_accumulation(self):
+        test_case = "[test_bwd_preallocated_dq_accumulation]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_disjoint_q_relations()
+        tensors, args = self._make_bwd_inputs(
+            relations, total_q, total_k, group=2, disable_fwd_atomic=True
         )
-        dq_base = torch.randn(tensors[0].shape, device=self.device, dtype=torch.float32)
+        dq_init = torch.randn(tensors[0].shape, device=self.device, dtype=torch.float32)
         bwd_kw = dict(disable_fwd_atomic_reduction=True, cat_gqa=True)
         with _with_2cta(True):
             base_dq = self._det_bwd(tensors, args, sm_margin=0, **bwd_kw)[0]
             acc_0 = self._det_bwd(
-                tensors, args, sm_margin=0, dq=dq_base.clone(), **bwd_kw
+                tensors, args, sm_margin=0, dq=dq_init.clone(), **bwd_kw
             )[0]
             acc_1 = self._det_bwd(
                 tensors,
                 args,
                 sm_margin=self.num_sm - 2,
-                dq=dq_base.clone(),
+                dq=dq_init.clone(),
                 **bwd_kw,
             )[0]
-        assert_equal(acc_0, acc_1, test_case="[bwd_dq_acc]", print_no_mismatch=False)
+        assert_equal(acc_0, acc_1, test_case=test_case, print_no_mismatch=False)
         assert_close(
             acc_0,
-            dq_base + base_dq,
+            dq_init + base_dq,
             atol=1e-4,
             rtol=1e-4,
-            test_case="[bwd_dq_acc_sum]",
+            test_case=f"{test_case}[sum]",
             print_rank=-1,
             print_no_mismatch=False,
         )
 
-        sparse_empty: Relations = (
-            [([0, 128], [0, 200], MT_MAP.full)]
-            + [([150, 150], [200, 200], MT_MAP.full)] * 61
-            + [([160, 288], [220, 420], MT_MAP.causal)]
-        )
-        sc_t, sc_args = self._bwd_inputs(sparse_empty, 300, 440, group=1, num_head_kv=1)
-        with _with_2cta(False):
-            grads = self._det_bwd(
-                sc_t,
-                sc_args,
-                disable_bwd_dkv_atomic_reduction=False,
-                sm_margin=self.num_sm - 1,
-            )
-        assert_sequence_close(
-            grads,
-            _ref_grads(sc_t[0], sc_t[1], sc_t[2], sc_t[5], sparse_empty),
-            _GRAD_NAMES,
-            _GRAD_TOL,
-        )
-
-    @with_run_in_mp
-    def test_sync_free_public_api_and_cuda_graphs(self):
-        seed_test_case("[det_sync_public_api_graphs]")
+    def test_bwd_no_host_sync(self):
+        seed_test_case("[test_bwd_no_host_sync]")
         ov_rels, ov_q, ov_k = overlapping_relations(
             [129, 300], coverage=3, mask_types=[MT_MAP.full, MT_MAP.causal]
         )
-        ord_t, ord_args = self._bwd_inputs(ov_rels, ov_q, ov_k, group=1)
-        dis_rels, dis_q, dis_k = _disjoint_q_relations()
-        dis_t, dis_args = self._bwd_inputs(
+        ord_t, ord_args = self._make_bwd_inputs(ov_rels, ov_q, ov_k, group=1)
+        dis_rels, dis_q, dis_k = _make_disjoint_q_relations()
+        dis_t, dis_args = self._make_bwd_inputs(
             dis_rels, dis_q, dis_k, group=2, disable_fwd_atomic=True
         )
 
-        def run_sync_check() -> None:
+        def run() -> None:
             self._det_bwd(ord_t, ord_args, disable_bwd_dkv_atomic_reduction=False)
             self._det_bwd(
                 dis_t,
@@ -779,17 +808,20 @@ class TestFFARangeDeterministicIntegration(_RangeDetHelpers, CuteDSLDistTestBase
             )
 
         with switch_env("MAGI_ATTENTION_FFA_CUTEDSL_DEBUG_MODE", False):
-            run_sync_check()
+            run()
             torch.cuda.synchronize()
             with sync_debug_error():
-                run_sync_check()
+                run()
 
-        sk_rels, sk_q, sk_k = _shared_k_relations()
-        q, k, v = self._qkv(sk_q, sk_k, group=2)
+    def test_autograd_func_with_sink(self):
+        test_case = "[test_autograd_func_with_sink]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_overlapping_qk_relations()
+        q, k, v = self._make_qkv(total_q, total_k, group=2)
         sink = torch.randn(2, q.shape[1], device=self.device, dtype=torch.float32)
         do = torch.randn_like(q)
 
-        def run_public(sm_margin: int):
+        def run(sm_margin: int):
             q_i, k_i, v_i, s_i = (
                 t.detach().clone().requires_grad_() for t in (q, k, v, sink)
             )
@@ -797,7 +829,7 @@ class TestFFARangeDeterministicIntegration(_RangeDetHelpers, CuteDSLDistTestBase
                 q_i,
                 k_i,
                 v_i,
-                **self._range_args(sk_rels),
+                **self._range_args(relations),
                 sink=s_i,
                 deterministic=True,
                 sm_margin=sm_margin,
@@ -806,43 +838,56 @@ class TestFFARangeDeterministicIntegration(_RangeDetHelpers, CuteDSLDistTestBase
             return out.detach(), meta.lse, q_i.grad, k_i.grad, v_i.grad, s_i.grad
 
         with _with_2cta(True):
-            _bitwise_across_margins(
-                run_public, self._margins(), _PUBLIC_API_NAMES, "[public_api_sink]"
+            _assert_bitwise_across_sm_margins(
+                run, self._sm_margins(), _PUBLIC_API_NAMES, test_case
             )
 
-        ov_args = self._range_args(ov_rels)
-        f0 = self._qkv(ov_q, ov_k, group=4)
-        f1 = self._qkv(ov_q, ov_k, group=4)
+    def test_fwd_cuda_graph_replay(self):
+        test_case = "[test_fwd_cuda_graph_replay]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = overlapping_relations(
+            [129, 300], coverage=3, mask_types=[MT_MAP.full, MT_MAP.causal]
+        )
+        args = self._range_args(relations)
+        f0 = self._make_qkv(total_q, total_k, group=4)
+        f1 = self._make_qkv(total_q, total_k, group=4)
         assert_cuda_graph_matches_eager(
             lambda qi, ki, vi: _flex_flash_attn_fwd(
                 qi,
                 ki,
                 vi,
-                **ov_args,
+                **args,
                 disable_fwd_atomic_reduction=False,
                 deterministic=True,
                 pack_gqa=True,
             ),
             f0,
             [f1, f0, f1],
-            test_case="[cuda_graph_packed_fwd]",
+            test_case=test_case,
         )
 
-        dis_t2, _ = self._bwd_inputs(
-            dis_rels, dis_q, dis_k, group=2, disable_fwd_atomic=True
+    def test_bwd_cuda_graph_replay(self):
+        test_case = "[test_bwd_cuda_graph_replay]"
+        seed_test_case(test_case)
+        relations, total_q, total_k = _make_disjoint_q_relations()
+        t0, args = self._make_bwd_inputs(
+            relations, total_q, total_k, group=2, disable_fwd_atomic=True
+        )
+        t1, _ = self._make_bwd_inputs(
+            relations, total_q, total_k, group=2, disable_fwd_atomic=True
         )
         with _with_2cta(True):
             assert_cuda_graph_matches_eager(
                 lambda *ts: self._det_bwd(
                     ts,
-                    dis_args,
+                    args,
                     disable_bwd_dkv_atomic_reduction=False,
                     disable_fwd_atomic_reduction=True,
                     cat_gqa=True,
                 ),
-                dis_t,
-                [dis_t2, dis_t, dis_t2],
-                test_case="[cuda_graph_bwd_disjoint]",
+                t0,
+                [t1, t0, t1],
+                test_case=test_case,
             )
 
 

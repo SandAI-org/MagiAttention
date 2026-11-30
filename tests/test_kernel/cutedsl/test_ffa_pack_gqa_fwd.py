@@ -481,7 +481,7 @@ class TestFFAPackGqaFwd(TestCase):
         self.assertFalse(kernel.pack_gqa)
 
     @parameterize("group", [4, 3, 6])
-    def test_direct_store_default_packs_only_when_group_divides_tile_m(self, group):
+    def test_direct_store_default_pack_gqa(self, group):
         """``pack_gqa=None`` packs the direct-store fwd (ranges and dense)
         only when the q tile is a multiple of the group; ``True`` still packs
         a non-dividing group. Both give the reference output."""

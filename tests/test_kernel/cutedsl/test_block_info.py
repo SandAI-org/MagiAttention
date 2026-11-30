@@ -27,7 +27,7 @@ from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
 from magi_attention.testing import parameterize
 
 
-class _BlockInfoDualLauncher:
+class _BlockBoundsProbe:
     def __init__(
         self,
         tile_m: int,
@@ -55,17 +55,17 @@ class _BlockInfoDualLauncher:
         mSeqK: cute.Tensor,
         mIdx: cute.Tensor,
         mAttn: cute.Tensor,
-        mFwdLo: cute.Tensor,
-        mFwdHi: cute.Tensor,
-        mDualLo: cute.Tensor,
-        mDualHi: cute.Tensor,
+        mMLo: cute.Tensor,
+        mMHi: cute.Tensor,
+        mNLo: cute.Tensor,
+        mNHi: cute.Tensor,
         count: Int32,
         stream: cuda.CUstream,
     ):
         grid_x = (count + 127) // 128
-        self.kernel(
-            mSeqQ, mSeqK, mIdx, mAttn, mFwdLo, mFwdHi, mDualLo, mDualHi, count
-        ).launch(grid=(grid_x, 1, 1), block=(128, 1, 1), stream=stream)
+        self.kernel(mSeqQ, mSeqK, mIdx, mAttn, mMLo, mMHi, mNLo, mNHi, count).launch(
+            grid=(grid_x, 1, 1), block=(128, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
@@ -74,10 +74,10 @@ class _BlockInfoDualLauncher:
         mSeqK: cute.Tensor,
         mIdx: cute.Tensor,
         mAttn: cute.Tensor,
-        mFwdLo: cute.Tensor,
-        mFwdHi: cute.Tensor,
-        mDualLo: cute.Tensor,
-        mDualHi: cute.Tensor,
+        mMLo: cute.Tensor,
+        mMHi: cute.Tensor,
+        mNLo: cute.Tensor,
+        mNHi: cute.Tensor,
         count: Int32,
     ):
         wl = Int32(self.window_left) if self.window_left is not None else None
@@ -97,28 +97,28 @@ class _BlockInfoDualLauncher:
             sq, sk, idx = Int32(mSeqQ[i]), Int32(mSeqK[i]), Int32(mIdx[i])
             if cutlass.const_expr(self.per_range):
                 at = Int32(mAttn[i])
-                flo, fhi = info.get_m_block_min_max_seqlens(sq, sk, idx, at)
-                dlo, dhi = info.get_n_block_min_max_seqlens(sq, sk, idx, at)
+                m_lo, m_hi = info.get_m_block_min_max_seqlens(sq, sk, idx, at)
+                n_lo, n_hi = info.get_n_block_min_max_seqlens(sq, sk, idx, at)
             else:
-                flo, fhi = info.get_m_block_min_max_seqlens(sq, sk, idx)
-                dlo, dhi = info.get_n_block_min_max_seqlens(sq, sk, idx)
-            mFwdLo[i], mFwdHi[i], mDualLo[i], mDualHi[i] = flo, fhi, dlo, dhi
+                m_lo, m_hi = info.get_m_block_min_max_seqlens(sq, sk, idx)
+                n_lo, n_hi = info.get_n_block_min_max_seqlens(sq, sk, idx)
+            mMLo[i], mMHi[i], mNLo[i], mNHi[i] = m_lo, m_hi, n_lo, n_hi
 
 
-class TestBlockInfoDualBounds(TestCase):
+class TestBlockInfo(TestCase):
     def setUp(self) -> None:
         if get_device_arch()[1] not in (10, 11):
-            self.skipTest("SM100/SM110 BlockInfo dual bounds test")
+            self.skipTest("SM100/SM110 BlockInfo test")
 
-    def _assert_dual_equivalence(
+    def _assert_m_and_n_bounds_agree(
         self,
-        launcher: _BlockInfoDualLauncher,
+        probe: _BlockBoundsProbe,
         seqlen_q: torch.Tensor,
         seqlen_k: torch.Tensor,
         mask_type: torch.Tensor,
     ) -> None:
-        tile_m, tile_n = launcher.tile_m, launcher.tile_n
-        num_m = (seqlen_q * launcher.pack_factor + tile_m - 1) // tile_m
+        tile_m, tile_n = probe.tile_m, probe.tile_n
+        num_m = (seqlen_q * probe.pack_factor + tile_m - 1) // tile_m
         num_n = (seqlen_k + tile_n - 1) // tile_n
         num_blocks = int(torch.maximum(num_m, num_n).max())
         # Include -1 and num_blocks to verify out-of-bounds normalization to (0, 0).
@@ -141,7 +141,7 @@ class TestBlockInfoDualBounds(TestCase):
             Int32(sq.shape[0]),
             cuda.CUstream(torch.cuda.current_stream().cuda_stream),
         )
-        cute.compile(launcher, *args)(*args)
+        cute.compile(probe, *args)(*args)
         m_lo, m_hi, n_lo, n_hi = torch.stack(outs).cpu().view(4, -1, num_idx)
 
         nonempty = (seqlen_q[:, None] > 0) & (seqlen_k[:, None] > 0) & (blocks >= 0)
@@ -155,11 +155,11 @@ class TestBlockInfoDualBounds(TestCase):
         in_m = (m_lo[:, None, 1:-1] <= m) & (m < m_hi[:, None, 1:-1])
         in_n = (n_lo[:, 1:-1, None] <= n) & (n < n_hi[:, 1:-1, None])
         valid = (m < num_m[:, None, None]) & (n < num_n[:, None, None])
-        self.assertFalse(bool(((in_m != in_n) & valid).any()), f"{vars(launcher)}")
+        self.assertFalse(bool(((in_m != in_n) & valid).any()), f"{vars(probe)}")
 
     @parameterize("pack_factor", [1, 2, 4, 8])
     @parameterize("tile_n", [128, 256])
-    def test_per_range_dual_equivalence_on_device(self, pack_factor, tile_n):
+    def test_block_bounds_per_range_mask(self, pack_factor: int, tile_n: int):
         seqlens = torch.tensor(
             [0, 1, 7, 16, 33, 64, 127, 128, 129, 256, 257, 390, 512], dtype=torch.int32
         )
@@ -170,36 +170,56 @@ class TestBlockInfoDualBounds(TestCase):
         seqlen_q, seqlen_k, mask_type = torch.cartesian_prod(
             seqlens, seqlens, mask_types
         ).unbind(1)
-        launcher = _BlockInfoDualLauncher(
+        probe = _BlockBoundsProbe(
             128, tile_n, True, False, None, None, pack_factor, per_range=True
         )
-        self._assert_dual_equivalence(launcher, seqlen_q, seqlen_k, mask_type)
+        self._assert_m_and_n_bounds_agree(probe, seqlen_q, seqlen_k, mask_type)
 
     @parameterize(
-        "spec",
+        "case",
         [
-            (False, False, None, None, 1, 256),
-            (False, False, None, None, 4, 128),
-            (True, False, None, None, 1, 256),
-            (True, False, None, None, 8, 128),
-            (False, True, 0, 0, 1, 128),
-            (False, True, 7, 19, 1, 128),
-            (False, True, 128, 0, 1, 256),
-            (False, True, None, 15, 1, 128),
-            (False, True, 15, None, 1, 128),
+            (False, 1, 256),
+            (False, 4, 128),
+            (True, 1, 256),
+            (True, 8, 128),
         ],
     )
-    def test_static_causal_and_local_dual_equivalence_on_device(self, spec):
-        is_causal, is_local, wl, wr, pack_factor, tile_n = spec
+    def test_block_bounds_causal(self, case: tuple[bool, int, int]):
+        is_causal, pack_factor, tile_n = case
         seqlens = torch.tensor(
             [0, 1, 7, 33, 64, 127, 128, 129, 256, 390, 512], dtype=torch.int32
         )
         seqlen_q, seqlen_k = torch.cartesian_prod(seqlens, seqlens).unbind(1)
-        launcher = _BlockInfoDualLauncher(
-            128, tile_n, is_causal, is_local, wl, wr, pack_factor, per_range=False
+        probe = _BlockBoundsProbe(
+            128, tile_n, is_causal, False, None, None, pack_factor, per_range=False
         )
-        self._assert_dual_equivalence(
-            launcher, seqlen_q, seqlen_k, torch.zeros_like(seqlen_q)
+        self._assert_m_and_n_bounds_agree(
+            probe, seqlen_q, seqlen_k, torch.zeros_like(seqlen_q)
+        )
+
+    @parameterize(
+        "window",
+        [
+            (0, 0, 128),
+            (7, 19, 128),
+            (128, 0, 256),
+            (None, 15, 128),
+            (15, None, 128),
+        ],
+    )
+    def test_block_bounds_local_window(
+        self, window: tuple[int | None, int | None, int]
+    ):
+        window_left, window_right, tile_n = window
+        seqlens = torch.tensor(
+            [0, 1, 7, 33, 64, 127, 128, 129, 256, 390, 512], dtype=torch.int32
+        )
+        seqlen_q, seqlen_k = torch.cartesian_prod(seqlens, seqlens).unbind(1)
+        probe = _BlockBoundsProbe(
+            128, tile_n, False, True, window_left, window_right, 1, per_range=False
+        )
+        self._assert_m_and_n_bounds_agree(
+            probe, seqlen_q, seqlen_k, torch.zeros_like(seqlen_q)
         )
 
 

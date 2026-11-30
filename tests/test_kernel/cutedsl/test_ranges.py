@@ -644,7 +644,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
 
     @with_run_in_mp
     @parameterize("heads", [MHA_HD64, MHA_HD128])
-    def test_sm_margin_grid_bound_past_int32_range_padding(self, heads: HeadConfig):
+    def test_sm_margin_grid_bound_int32_overflow(self, heads: HeadConfig):
         """The persistent grid bound holds a range count whose tile padding
         exceeds Int32.
 
@@ -654,9 +654,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
         Only the last range is non-empty, so a bound that drops trailing tiles
         loses its rows.
         """
-        test_case = (
-            f"[test_sm_margin_grid_bound_past_int32_range_padding][{heads.name}]"
-        )
+        test_case = f"[test_sm_margin_grid_bound_int32_overflow][{heads.name}]"
         seed_test_case(test_case)
         rows = Q_RANGE_LEN
         q, k, v = (
