@@ -109,7 +109,9 @@ def _arrive_block(
         st_global_release_gpu_i32(pub_ptr, writer)
     else:
         count_ptr = elem_pointer(wo.mWriteOrder, (block, head, 1))
-        prev = cute.arch.atomic_add(count_ptr, weight, sem="acq_rel", scope="gpu")
+        prev = cute.arch.atomic_add(
+            count_ptr.llvm_ptr, weight, sem="acq_rel", scope="gpu"
+        )
         if prev + weight == 2 * cluster_size:
             wo.mWriteOrder[block, head, 1] = Int32(0)
             st_global_release_gpu_i32(pub_ptr, writer)
