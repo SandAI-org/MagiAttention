@@ -22,8 +22,21 @@ import torch
 import triton
 import triton.language as tl
 
+# num_rows and chunk_size follow the varlen batch: specializing on their
+# divisibility by 16 recompiles mid-training whenever a batch hits a new
+# combination. topk is fixed by the config and keeps its alignment hint.
+_DATA_DEPENDENT_INTS = ["num_rows", "chunk_size"]
 
-@triton.jit
+# The pass / chunk count follows total_k, so the bound searches take it at run
+# time over one fixed-width block: num_k_passes_default caps it at 16.
+_MIN_BLOCK_CHUNKS = 16
+
+
+def _block_chunks(num_chunks: int) -> int:
+    return max(_MIN_BLOCK_CHUNKS, triton.next_power_of_2(num_chunks))
+
+
+@triton.jit(do_not_specialize=_DATA_DEPENDENT_INTS)
 def _partition_index_sparse_rows_by_k_chunk_kernel(
     indices_ptr,  # input: (num_rows, topk) int32, valid ids first, -1 padded
     out_ptr,  # output: (num_rows, topk) int32
@@ -77,7 +90,7 @@ def _partition_index_sparse_rows_by_k_chunk_kernel(
         tl.store(lens_ptr + chunk_ids * num_rows + row64, lens, mask=in_chunks)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_DATA_DEPENDENT_INTS)
 def _partition_index_sparse_rows_by_k_chunk_tiled_kernel(
     indices_ptr,  # input: (num_rows, topk) int32, valid ids first, -1 padded
     out_ptr,  # output: (num_rows, topk) int32
@@ -166,7 +179,7 @@ def _lower_bound(row_ptr, topk, value, mask, SEARCH_STEPS: tl.constexpr):
     return lo
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_DATA_DEPENDENT_INTS + ["num_chunks"])
 def _sorted_rows_chunk_bounds_kernel(
     indices_ptr,  # input: (num_rows, topk) int32, ascending valid ids, -1 padded
     starts_ptr,  # output: (num_chunks, num_rows) int32
@@ -174,14 +187,14 @@ def _sorted_rows_chunk_bounds_kernel(
     num_rows,
     topk,
     chunk_size,
-    NUM_CHUNKS: tl.constexpr,
-    NUM_CHUNKS_POW2: tl.constexpr,
+    num_chunks,
+    BLOCK_CHUNKS: tl.constexpr,  # >= num_chunks
     ROWS: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,  # >= bit_length(topk)
 ):
     rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)[:, None]
-    chunk_ids = tl.arange(0, NUM_CHUNKS_POW2)[None, :]
-    mask = (rows < num_rows) & (chunk_ids < NUM_CHUNKS)
+    chunk_ids = tl.arange(0, BLOCK_CHUNKS)[None, :]
+    mask = (rows < num_rows) & (chunk_ids < num_chunks)
     row_ptr = indices_ptr + rows.to(tl.int64) * topk
     starts = _lower_bound(row_ptr, topk, chunk_ids * chunk_size, mask, SEARCH_STEPS)
     ends = _lower_bound(row_ptr, topk, (chunk_ids + 1) * chunk_size, mask, SEARCH_STEPS)
@@ -189,7 +202,7 @@ def _sorted_rows_chunk_bounds_kernel(
     tl.store(lens_ptr + chunk_ids * num_rows + rows, ends - starts, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=_DATA_DEPENDENT_INTS + ["num_passes"])
 def _sorted_prefix_pass_bounds_kernel(
     indices_ptr,
     lengths_ptr,
@@ -198,9 +211,9 @@ def _sorted_prefix_pass_bounds_kernel(
     num_rows,
     topk,
     chunk_size,
+    num_passes,
     TILE_N: tl.constexpr,
-    NUM_PASSES: tl.constexpr,
-    BLOCK_PASSES: tl.constexpr,
+    BLOCK_PASSES: tl.constexpr,  # >= num_passes
     BLOCK_ROWS: tl.constexpr,
     SEARCH_STEPS: tl.constexpr,
 ):
@@ -213,20 +226,20 @@ def _sorted_prefix_pass_bounds_kernel(
         row_ptr,
         length,
         passes * chunk_size,
-        row_mask & (passes > 0) & (passes < NUM_PASSES),
+        row_mask & (passes > 0) & (passes < num_passes),
         SEARCH_STEPS,
     )
     end = _lower_bound(
         row_ptr,
         length,
         (passes + 1) * chunk_size,
-        row_mask & (passes < NUM_PASSES - 1),
+        row_mask & (passes < num_passes - 1),
         SEARCH_STEPS,
     )
     start = start // TILE_N * TILE_N
-    end = tl.where(passes == NUM_PASSES - 1, length, end // TILE_N * TILE_N)
+    end = tl.where(passes == num_passes - 1, length, end // TILE_N * TILE_N)
     offsets = passes * num_rows + rows
-    mask = row_mask & (passes < NUM_PASSES)
+    mask = row_mask & (passes < num_passes)
     tl.store(starts_ptr + offsets, start, mask=mask)
     tl.store(output_lengths_ptr + offsets, end - start, mask=mask)
 
@@ -254,9 +267,9 @@ def sorted_prefix_pass_bounds(
             num_rows,
             topk,
             chunk_size,
+            num_passes,
             TILE_N=tile_n,
-            NUM_PASSES=num_passes,
-            BLOCK_PASSES=triton.next_power_of_2(num_passes),
+            BLOCK_PASSES=_block_chunks(num_passes),
             BLOCK_ROWS=block_rows,
             SEARCH_STEPS=topk.bit_length(),
         )
@@ -351,8 +364,8 @@ def _sorted_rows_chunk_bounds(
         num_rows,
         topk,
         chunk_size,
-        NUM_CHUNKS=num_chunks,
-        NUM_CHUNKS_POW2=triton.next_power_of_2(num_chunks),
+        num_chunks,
+        BLOCK_CHUNKS=_block_chunks(num_chunks),
         ROWS=rows_per_cta,
         SEARCH_STEPS=topk.bit_length(),
         num_warps=4,
