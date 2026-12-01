@@ -12,11 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import heapq
 import math
 import random
 import unittest
-from dataclasses import dataclass
 from unittest import TestCase
 
 import torch
@@ -30,317 +28,54 @@ from magi_attention.meta.solver.various_chunk_solver import (
     solve_various_chunk_dispatch,
 )
 from magi_attention.testing import parameterize
+from magi_attention.testing.various_chunk import (
+    reference_make_slices,
+    reference_pack_big_chunks,
+    reference_solve_various_chunks,
+    solution_fields,
+)
 
 R = VariousChunkRange
 
 
-# --------------      reference: the per-slice object solver      -------------- #
-# The original list-of-objects implementation, kept verbatim so that the array
-# solver can be checked against it bitwise.
-
-
-@dataclass(frozen=True)
-class _RefSlice:
-    range_idx: int
-    start: int
-    end: int
-    sample_id: int
-    workload: float
-
-    @property
-    def seqlen(self) -> int:
-        return self.end - self.start
-
-
-@dataclass
-class _RefBigChunk:
-    chunk_id: int
-    sample_id: int
-    slices: list[_RefSlice]
-    oversized: bool = False
-
-    @property
-    def seqlen(self) -> int:
-        return sum(s.seqlen for s in self.slices)
-
-    @property
-    def workload(self) -> float:
-        return sum(s.workload for s in self.slices)
-
-    @property
-    def density(self) -> float:
-        return self.workload / self.seqlen
-
-
-@dataclass
-class _RefSolution:
-    group_q_ranges: list[list[tuple[int, int]]]
-    group_sample_ids: list[list[int]]
-    group_slices: list[list[_RefSlice]]
-    group_seqlens: list[int]
-    group_pad_sizes: list[int]
-    padded_seqlen: int
-    group_workloads: list[float]
-    capacity: int
-    num_overflow_slices: int
-
-
-def _ref_round_up(x: int, align: int) -> int:
-    return -(-x // align) * align
-
-
-def _ref_make_slices(ranges, workloads):
-    slices = []
-    for range_idx, (r, workload) in enumerate(zip(ranges, workloads)):
-        for start in range(r.start, r.end, r.chunk_size):
-            end = min(start + r.chunk_size, r.end)
-            slices.append(
-                _RefSlice(
-                    range_idx=range_idx,
-                    start=start,
-                    end=end,
-                    sample_id=r.sample_id,
-                    workload=workload * (end - start) / r.seqlen,
-                )
-            )
-    return slices
-
-
-def _ref_pack_big_chunks(slices, big_chunk_size):
-    big_chunks = []
-    cur = None
-
-    def _flush():
-        nonlocal cur
-        if cur is not None:
-            big_chunks.append(cur)
-            cur = None
-
-    for s in slices:
-        if s.seqlen > big_chunk_size:
-            _flush()
-            big_chunks.append(
-                _RefBigChunk(
-                    chunk_id=len(big_chunks),
-                    sample_id=s.sample_id,
-                    slices=[s],
-                    oversized=True,
-                )
-            )
-            continue
-
-        if (
-            cur is None
-            or cur.sample_id != s.sample_id
-            or cur.seqlen + s.seqlen > big_chunk_size
-        ):
-            _flush()
-            cur = _RefBigChunk(
-                chunk_id=len(big_chunks), sample_id=s.sample_id, slices=[]
-            )
-        cur.slices.append(s)
-
-    _flush()
-
-    return big_chunks
-
-
-class _RefGroupState:
-    def __init__(self, num_groups, capacity):
-        self.capacity = capacity
-        self.seqlens = [0] * num_groups
-        self.workloads = [0.0] * num_groups
-        self.slices = [[] for _ in range(num_groups)]
-        self.heap = [(0.0, g) for g in range(num_groups)]
-        heapq.heapify(self.heap)
-        self.num_overflow_slices = 0
-
-    def remaining(self, group_idx):
-        return self.capacity - self.seqlens[group_idx]
-
-    def place(self, group_idx, s):
-        self.slices[group_idx].append(s)
-        self.seqlens[group_idx] += s.seqlen
-        self.workloads[group_idx] += s.workload
-
-    def pop_min_fit(self, seqlen):
-        skipped = []
-        while self.heap:
-            entry = heapq.heappop(self.heap)
-            if self.remaining(entry[1]) >= seqlen:
-                return entry[1], skipped
-            skipped.append(entry)
-        return None, skipped
-
-    def push(self, group_idx):
-        heapq.heappush(self.heap, (self.workloads[group_idx], group_idx))
-
-    def push_back(self, entries):
-        for entry in entries:
-            heapq.heappush(self.heap, entry)
-
-    def place_overflow(self, s):
-        num_groups = len(self.seqlens)
-        group_idx = min(
-            range(num_groups), key=lambda g: (self.seqlens[g], self.workloads[g], g)
-        )
-        self.heap.remove((self.workloads[group_idx], group_idx))
-        heapq.heapify(self.heap)
-        self.place(group_idx, s)
-        self.push(group_idx)
-        self.num_overflow_slices += 1
-
-
-def _ref_assign_whole(state, big_chunk):
-    group_idx, skipped = state.pop_min_fit(big_chunk.seqlen)
-    state.push_back(skipped)
-    if group_idx is None:
-        for s in big_chunk.slices:
-            state.place_overflow(s)
-        return
-
-    for s in big_chunk.slices:
-        state.place(group_idx, s)
-    state.push(group_idx)
-
-
-def _ref_assign_by_slices(state, big_chunk):
-    slices = big_chunk.slices
-    i = 0
-    while i < len(slices):
-        group_idx, skipped = state.pop_min_fit(slices[i].seqlen)
-        state.push_back(skipped)
-        if group_idx is None:
-            state.place_overflow(slices[i])
-            i += 1
-            continue
-
-        while i < len(slices) and state.remaining(group_idx) >= slices[i].seqlen:
-            state.place(group_idx, slices[i])
-            i += 1
-        state.push(group_idx)
-
-
-def _ref_merge_group_slices(slices):
-    q_ranges = []
-    sample_ids = []
-    for s in slices:
-        if q_ranges and sample_ids[-1] == s.sample_id and q_ranges[-1][1] == s.start:
-            q_ranges[-1] = (q_ranges[-1][0], s.end)
-        else:
-            q_ranges.append((s.start, s.end))
-            sample_ids.append(s.sample_id)
-    return q_ranges, sample_ids
-
-
-def _reference_solve(
-    ranges: list[VariousChunkRange],
-    num_groups: int,
-    big_chunk_size: int = 512,
-    workload_fn=None,
-    align: int | None = None,
-    pad_align: int = 1,
-) -> _RefSolution:
-    """solve_various_chunk_dispatch before the array rewrite (no input checks)."""
-    workloads = [
-        float(workload_fn(r)) if workload_fn is not None else float(r.weight)
-        for r in ranges
-    ]
-    slices = _ref_make_slices(ranges, workloads)
-    big_chunks = _ref_pack_big_chunks(slices, big_chunk_size)
-    oversized_chunks = [c for c in big_chunks if c.oversized]
-    normal_chunks = [c for c in big_chunks if not c.oversized]
-
-    if align is None:
-        align = min(max(r.chunk_size for r in ranges), big_chunk_size)
-    total_seqlen = sum(r.seqlen for r in ranges)
-    capacity = _ref_round_up(-(-total_seqlen // num_groups), align)
-    if oversized_chunks:
-        capacity = max(capacity, max(c.seqlen for c in oversized_chunks))
-
-    state = _RefGroupState(num_groups, capacity)
-
-    oversized_chunks.sort(key=lambda c: (-c.seqlen, c.chunk_id))
-    for c in oversized_chunks:
-        _ref_assign_whole(state, c)
-
-    normal_chunks.sort(key=lambda c: (-c.density, c.chunk_id))
-    for c in normal_chunks:
-        _ref_assign_by_slices(state, c)
-
-    group_slices = [sorted(s, key=lambda x: x.start) for s in state.slices]
-    group_q_ranges, group_sample_ids = [], []
-    for s in group_slices:
-        q_ranges, sample_ids = _ref_merge_group_slices(s)
-        group_q_ranges.append(q_ranges)
-        group_sample_ids.append(sample_ids)
-
-    padded_seqlen = _ref_round_up(max(state.seqlens), pad_align)
-
-    return _RefSolution(
-        group_q_ranges=group_q_ranges,
-        group_sample_ids=group_sample_ids,
-        group_slices=group_slices,
-        group_seqlens=list(state.seqlens),
-        group_pad_sizes=[padded_seqlen - seqlen for seqlen in state.seqlens],
-        padded_seqlen=padded_seqlen,
-        group_workloads=list(state.workloads),
-        capacity=capacity,
-        num_overflow_slices=state.num_overflow_slices,
-    )
-
-
-def solution_fields(sol) -> dict:
-    """Every field of a solution, slices as plain tuples, for exact comparison."""
-    return dict(
-        group_q_ranges=sol.group_q_ranges,
-        group_sample_ids=sol.group_sample_ids,
-        group_slices=[
-            [(s.range_idx, s.start, s.end, s.sample_id, s.workload) for s in g]
-            for g in sol.group_slices
-        ],
-        group_seqlens=sol.group_seqlens,
-        group_pad_sizes=sol.group_pad_sizes,
-        padded_seqlen=sol.padded_seqlen,
-        group_workloads=sol.group_workloads,
-        capacity=sol.capacity,
-        num_overflow_slices=sol.num_overflow_slices,
-    )
-
-
-def make_pnp_ranges(
+def make_mixed_workload_ranges(
     seed: int,
     num_samples: int,
     topk: int,
-    video_chunk_size: int,
-    tail_chunk_size: int,
+    sparse_chunk_size: int,
+    dense_chunk_size: int,
 ):
-    """Make packed samples, each with a DSA video range followed by a dense tail range,
-    and the workload fn to estimate them:
-        video q: attends topk video tokens + all tail tokens
-        tail q: attends all video tokens + all tail tokens
+    """Create two query ranges per sample with different costs and chunk sizes.
+
+    The first range attends to a limited number of keys in its own range.
+    The second attends to the full sample.
     """
     rng = random.Random(seed)
     ranges: list[VariousChunkRange] = []
-    video_starts: dict[int, int] = {}
+    sparse_starts: dict[int, int] = {}
     sample_lens: dict[int, tuple[int, int]] = {}
     offset = 0
     for sample_id in range(num_samples):
-        video = rng.randint(16, 128) * video_chunk_size
-        tail = rng.randint(256, 4096)
-        video_starts[sample_id] = offset
-        sample_lens[sample_id] = (video, tail)
-        ranges.append(R((offset, offset + video), 0.0, video_chunk_size, sample_id))
+        sparse = rng.randint(16, 128) * sparse_chunk_size
+        dense = rng.randint(256, 4096)
+        sparse_starts[sample_id] = offset
+        sample_lens[sample_id] = (sparse, dense)
+        ranges.append(R((offset, offset + sparse), 0.0, sparse_chunk_size, sample_id))
         ranges.append(
-            R((offset + video, offset + video + tail), 0.0, tail_chunk_size, sample_id)
+            R(
+                (offset + sparse, offset + sparse + dense),
+                0.0,
+                dense_chunk_size,
+                sample_id,
+            )
         )
-        offset += video + tail
+        offset += sparse + dense
 
     def workload_fn(r: VariousChunkRange) -> float:
-        video, tail = sample_lens[r.sample_id]
-        if r.start == video_starts[r.sample_id]:
-            return r.seqlen * (min(topk, video) + tail)
-        return r.seqlen * (video + tail)
+        sparse, dense = sample_lens[r.sample_id]
+        if r.start == sparse_starts[r.sample_id]:
+            return r.seqlen * (min(topk, sparse) + dense)
+        return r.seqlen * (sparse + dense)
 
     return ranges, workload_fn
 
@@ -350,7 +85,7 @@ def sequential_split_workloads(
     workloads: list[float],
     num_groups: int,
 ) -> list[float]:
-    """The baseline of the current nhk_ulysses: split the sequence into equal contiguous segments"""
+    """Estimate workload for an equal-size contiguous split."""
     total_seqlen = ranges[-1].end
     seg_len = math.ceil(total_seqlen / num_groups)
     group_workloads = [0.0] * num_groups
@@ -389,7 +124,7 @@ class TestVariousChunkSolver(TestCase):
     def solve(self, ranges: list[VariousChunkRange], **kwargs) -> VariousChunkSolution:
         """Solve from both input forms, which must equal the reference bitwise"""
         sol = solve_various_chunk_dispatch(ranges, **kwargs)
-        expected = solution_fields(_reference_solve(ranges, **kwargs))
+        expected = solution_fields(reference_solve_various_chunks(ranges, **kwargs))
         self.assertEqual(solution_fields(sol), expected)
         workload_fn = kwargs.pop("workload_fn", None)
         weights = None if workload_fn is None else [workload_fn(r) for r in ranges]
@@ -430,7 +165,7 @@ class TestVariousChunkSolver(TestCase):
             ],
             [
                 (s.range_idx, s.start, s.end, s.sample_id, s.workload)
-                for s in _ref_make_slices(ranges, workloads)
+                for s in reference_make_slices(ranges, workloads)
             ],
         )
         for s in all_slices:
@@ -508,8 +243,8 @@ class TestVariousChunkSolver(TestCase):
             if not oversized:
                 self.assertLessEqual(bounds[hi - 1][1] - bounds[lo][0], big_chunk_size)
         # the run-based packing equals the per-slice greedy
-        ref = _ref_pack_big_chunks(
-            _ref_make_slices(ranges, [r.weight for r in ranges]), big_chunk_size
+        ref = reference_pack_big_chunks(
+            reference_make_slices(ranges, [r.weight for r in ranges]), big_chunk_size
         )
         self.assertEqual(
             [(lo, hi, oversized) for lo, hi, oversized in big_chunks],
@@ -601,14 +336,16 @@ class TestVariousChunkSolver(TestCase):
 
     @parameterize("seed", [0, 1, 2, 3])
     @parameterize("num_groups", [2, 4, 8])
-    @parameterize("video_chunk_size", [64, 128])
-    def test_pnp_load_balance(self, seed: int, num_groups: int, video_chunk_size: int):
-        ranges, workload_fn = make_pnp_ranges(
+    @parameterize("sparse_chunk_size", [64, 128])
+    def test_mixed_range_load_balance(
+        self, seed: int, num_groups: int, sparse_chunk_size: int
+    ):
+        ranges, workload_fn = make_mixed_workload_ranges(
             seed=seed,
             num_samples=6,
             topk=2048,
-            video_chunk_size=video_chunk_size,
-            tail_chunk_size=64,
+            sparse_chunk_size=sparse_chunk_size,
+            dense_chunk_size=64,
         )
         workloads = [workload_fn(r) for r in ranges]
 
