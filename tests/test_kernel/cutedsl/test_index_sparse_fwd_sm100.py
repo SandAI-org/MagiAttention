@@ -221,9 +221,13 @@ class TestIndexSparseFwdSm100Adapter(unittest.TestCase):
             fwd_fn=partial(ffa_fwd_sm100_index_sm90_layout, assume_valid_ids=True),
             bwd_fn=None,
         )
-        # compile key: (dtype, group, capability, debug, ids_all_valid)
         keys = ffa_fwd_sm100_index.compile_cache.cache.keys()  # type: ignore[attr-defined]
-        self.assertTrue(any(key[1] == 8 and key[-1] is True for key in keys))
+        self.assertTrue(
+            any(
+                group == 8 and ids_all_valid and not uses_lengths and not valid_prefix
+                for _, group, _, _, ids_all_valid, uses_lengths, valid_prefix in keys
+            )
+        )
 
     def test_assume_valid_ids_needs_aligned_topk(self):
         """Aligning topk would append -1 ids, which assume_valid_ids rules out."""
