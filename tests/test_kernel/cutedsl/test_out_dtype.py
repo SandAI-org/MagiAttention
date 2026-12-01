@@ -23,7 +23,7 @@ from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
     _flex_flash_attn_fwd,
 )
-from magi_attention.testing import parameterize
+from magi_attention.testing import assert_close, assert_equal, parameterize
 from magi_attention.testing.cutedsl_utils import (
     GQA_HD128,
     MHA_HD128,
@@ -120,7 +120,7 @@ class TestOutDtype(CuteDSLDistTestBase):
         out, hidden = flex_flash_attn_func(q, k, v, **common, return_lse=False)
         self.assertIsNotNone(meta.lse)
         self.assertIsNone(hidden.lse)
-        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        assert_equal(out, ref)
 
         inputs = tuple(t.requires_grad_() for t in (q, k, v))
         ref, _ = flex_flash_attn_func(*inputs, **common)
@@ -130,7 +130,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             torch.autograd.grad(out, inputs, torch.ones_like(out)),
             torch.autograd.grad(ref, inputs, torch.ones_like(ref)),
         ):
-            torch.testing.assert_close(actual, expected)
+            assert_close(actual, expected, atol=0.0, rtol=0.0)
 
     @with_run_in_mp
     @parameterize("path", STORE_PATHS)

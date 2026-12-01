@@ -22,14 +22,32 @@ import torch
 import triton
 import triton.language as tl
 
-# num_rows and chunk_size follow the varlen batch: specializing on their
-# divisibility by 16 recompiles mid-training whenever a batch hits a new
-# combination. topk is fixed by the config and keeps its alignment hint.
+# Row and chunk sizes come from the input geometry. Keep them dynamic so
+# varying shapes reuse the same kernel. Top-k keeps its alignment hint.
 _DATA_DEPENDENT_INTS = ["num_rows", "chunk_size"]
 
 # The pass / chunk count follows total_k, so the bound searches take it at run
 # time over one fixed-width block: num_k_passes_default caps it at 16.
 _MIN_BLOCK_CHUNKS = 16
+
+
+def normalize_index_sparse_lengths(
+    indices: torch.Tensor,
+    lengths: torch.Tensor | None,
+    device: torch.device,
+) -> torch.Tensor | None:
+    """Validate the per-row valid-prefix lengths and prepare them for the kernel."""
+    if lengths is None:
+        return None
+    if (
+        lengths.shape != indices.shape[:2]
+        or lengths.dtype != torch.int32
+        or lengths.device != device
+    ):
+        raise ValueError(
+            "IndexSparse row lengths must match the index rows and use int32"
+        )
+    return lengths.contiguous()
 
 
 def _block_chunks(num_chunks: int) -> int:

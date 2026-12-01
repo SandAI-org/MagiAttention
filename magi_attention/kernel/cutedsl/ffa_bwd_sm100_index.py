@@ -76,6 +76,7 @@ from quack.cute_dsl_utils import ParamsBase
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import (
+    normalize_index_sparse_lengths,
     partition_index_sparse_rows_by_k_chunk,
     sorted_prefix_pass_bounds,
 )
@@ -2721,6 +2722,36 @@ def num_k_passes_default(
     return num_passes
 
 
+def _plan_index_sparse_passes(
+    indices: torch.Tensor,
+    lengths: torch.Tensor | None,
+    chunk_size: int,
+    num_passes: int,
+    tile_width: int,
+    rows_sorted: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Partition the valid indices by K pass and keep single-pass rows intact."""
+    if lengths is not None:
+        indices = indices.contiguous()
+    if num_passes == 1:
+        if lengths is None:
+            lengths = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+        return indices, None, lengths.unsqueeze(0)
+    if lengths is not None:
+        starts, lens = sorted_prefix_pass_bounds(
+            indices, lengths, chunk_size, num_passes, tile_width
+        )
+        return indices, starts, lens
+    indices, starts, lens = partition_index_sparse_rows_by_k_chunk(
+        indices, chunk_size, num_passes, rows_sorted=rows_sorted
+    )
+    # A partial tile joins the next pass, avoiding padding in every pass.
+    ends = (starts + lens) // tile_width * tile_width
+    ends[-1] = starts[-1] + lens[-1]
+    starts = torch.cat([torch.zeros_like(ends[:1]), ends[:-1]])
+    return indices, starts, ends - starts
+
+
 def ffa_bwd_sm100_index(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2818,14 +2849,9 @@ def ffa_bwd_sm100_index(
         f"num_heads_kv={num_head_kv}, topk), got {tuple(index_sparse_indices.shape)}"
     )
     device = q.device
-    if index_sparse_lengths is not None:
-        if (
-            index_sparse_lengths.shape != index_sparse_indices.shape[:2]
-            or index_sparse_lengths.dtype != torch.int32
-            or index_sparse_lengths.device != device
-        ):
-            raise ValueError("IndexSparse backward lengths require matching int32 rows")
-        index_sparse_lengths = index_sparse_lengths.contiguous()
+    index_sparse_lengths = normalize_index_sparse_lengths(
+        index_sparse_indices, index_sparse_lengths, device
+    )
     dtype = to_cute_dtype(q.dtype)
     # The third K/V stage's smem goes to the dK/dV reduce staging instead
     kv_stage = 2
@@ -2855,33 +2881,14 @@ def ffa_bwd_sm100_index(
             k_chunk_size, num_head_kv, head_dim, k.element_size(), l2_bytes
         )
 
-    if index_sparse_lengths is not None:
-        indices = index_sparse_indices.contiguous()
-        if k_chunk_pass:
-            topk_starts, topk_lens = sorted_prefix_pass_bounds(
-                indices, index_sparse_lengths, k_chunk_size, num_k_passes, tile_n
-            )
-        else:
-            topk_lens = index_sparse_lengths.unsqueeze(0)
-    elif k_chunk_pass:
-        indices, chunk_starts, chunk_lens = partition_index_sparse_rows_by_k_chunk(
-            index_sparse_indices,
-            k_chunk_size,
-            num_k_passes,
-            rows_sorted=index_sparse_rows_sorted,
-        )
-        # Pass c reads ids [topk_starts[c], topk_starts[c] + topk_lens[c]) of
-        # every row. It ends at the last whole K tile of chunk c: the < tile_n ids
-        # left over join pass c + 1 (where they miss L2) instead of every pass
-        # padding a partial K tile.
-        pass_ends = (chunk_starts + chunk_lens) // tile_n * tile_n
-        pass_ends[-1] = chunk_starts[-1] + chunk_lens[-1]
-        topk_starts = torch.cat([torch.zeros_like(pass_ends[:1]), pass_ends[:-1]])
-        topk_lens = pass_ends - topk_starts
-    else:
-        indices = index_sparse_indices
-        # Valid ids precede the -1 padding, so the count is the per-row inner length
-        topk_lens = (index_sparse_indices >= 0).sum(dim=-1, dtype=torch.int32)[None]
+    indices, topk_starts, topk_lens = _plan_index_sparse_passes(
+        index_sparse_indices,
+        index_sparse_lengths,
+        k_chunk_size,
+        num_k_passes,
+        tile_n,
+        index_sparse_rows_sorted,
+    )
 
     # One range over every token: the scheduler, dPsum preprocess, dQ epilogue
     # and dK/dV postprocess all run their full-mask single-batch paths.
@@ -3001,7 +3008,7 @@ def ffa_bwd_sm100_index(
                 for t in (q_ranges, indices, topk_lens[0])
             ]
             topk_start_tensor, dq_accum_tensor = None, None
-            if k_chunk_pass:
+            if topk_starts is not None:
                 topk_start_tensor = to_cute_tensor(topk_starts[0], assumed_align=4)
                 dq_accum_tensor = to_cute_tensor(dq_accum)
             compile_cache[compile_key] = cute.compile(
@@ -3038,7 +3045,7 @@ def ffa_bwd_sm100_index(
             q_ranges,
             indices,
             topk_lens[k_pass],
-            topk_starts[k_pass] if k_chunk_pass else None,
+            topk_starts[k_pass] if topk_starts is not None else None,
             dq_accum,
         )
 

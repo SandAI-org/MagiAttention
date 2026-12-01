@@ -2007,10 +2007,10 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         out_dtype: torch.dtype | None = None,
         sm_margin: int = 0,
         return_max_logits: bool = False,
+        return_lse: bool = True,
         cat_gqa: bool = False,
         bwd_pack_factor: int = 1,
-        return_lse: bool = True,
-    ):
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         mask_types = normalize_mask_types(mask_types)
         flex_attn_args = flex_attn_args or TorchFlexAttnArgs()
         max_logits = (
@@ -2171,9 +2171,9 @@ def flex_flash_attn_func(
     out_dtype: torch.dtype | None = None,
     sm_margin: int = 0,
     return_max_logits: bool = False,
+    return_lse: bool = True,
     cat_gqa: bool = False,
     bwd_pack_factor: int = 1,
-    return_lse: bool = True,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """Flex-flash-attention interface (dense / ranges).
 
@@ -2318,9 +2318,9 @@ def flex_flash_attn_func(
         out_dtype,
         sm_margin,
         return_max_logits,
+        needs_lse,
         cat_gqa,
         bwd_pack_factor,
-        needs_lse,
     )
 
     return out, AttnForwardMeta(lse=lse if return_lse else None, max_logits=max_logits)

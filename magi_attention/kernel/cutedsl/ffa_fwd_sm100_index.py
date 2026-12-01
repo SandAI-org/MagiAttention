@@ -59,6 +59,7 @@ from quack.cute_dsl_utils import ParamsBase
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
 from magi_attention.utils.dtype import to_cute_dtype
+from magi_attention.utils.index_sparse_utils import normalize_index_sparse_lengths
 
 from . import cutedsl_utils
 from . import pipeline as ffa_pipeline
@@ -2376,6 +2377,47 @@ class FFAFwdSm100Index:
 # =============================================================================
 # Python entry point
 # =============================================================================
+def _validate_forward_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    indices: torch.Tensor,
+    q_block_size: int,
+) -> tuple[int, int]:
+    """Check the fixed head dimension and one index row per query block."""
+    assert q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+    total_q, num_heads_q, head_dim = q.shape
+    total_k, num_heads_kv, _ = k.shape
+    assert (
+        head_dim == FFAFwdSm100Index.head_dim
+    ), f"only head_dim == {FFAFwdSm100Index.head_dim} is supported"
+    assert k.shape == v.shape == (total_k, num_heads_kv, head_dim)
+    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+    assert (
+        num_heads_q % num_heads_kv == 0
+    ), "num_heads_q must be divisible by num_heads_kv"
+    group = num_heads_q // num_heads_kv
+    assert q_block_size * group == FFAFwdSm100Index.tile_m, (
+        f"q_block_size * (num_heads_q / num_heads_kv) must be {FFAFwdSm100Index.tile_m}, "
+        f"got {q_block_size} * {group}"
+    )
+    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
+    assert indices.dtype == torch.int32
+    assert indices.ndim == 3 and indices.shape[:2] == (
+        num_q_blocks,
+        num_heads_kv,
+    ), (
+        f"indices must be (num_q_blocks={num_q_blocks}, "
+        f"num_heads_kv={num_heads_kv}, topk), got {tuple(indices.shape)}"
+    )
+    topk = indices.shape[2]
+    assert (
+        topk > 0 and topk % FFAFwdSm100Index.topk_align == 0
+    ), f"topk must be a positive multiple of {FFAFwdSm100Index.topk_align}"
+    assert total_k * num_heads_kv < 2**31, "total_k * num_heads_kv must fit in int32"
+    return group, topk
+
+
 def ffa_fwd_sm100_index(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2425,36 +2467,9 @@ def ffa_fwd_sm100_index(
         ``(out, lse)``: ``lse`` is the natural-log logsumexp of the scaled scores; a row
         that attends no valid token gets ``out = 0`` and ``lse = -inf``.
     """
-    assert q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+    group, topk = _validate_forward_inputs(q, k, v, index_sparse_indices, q_block_size)
     total_q, num_heads_q, head_dim = q.shape
-    total_k, num_heads_kv, _ = k.shape
-    assert (
-        head_dim == FFAFwdSm100Index.head_dim
-    ), f"only head_dim == {FFAFwdSm100Index.head_dim} is supported"
-    assert k.shape == v.shape == (total_k, num_heads_kv, head_dim)
-    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
-    assert (
-        num_heads_q % num_heads_kv == 0
-    ), "num_heads_q must be divisible by num_heads_kv"
-    group = num_heads_q // num_heads_kv
-    assert q_block_size * group == FFAFwdSm100Index.tile_m, (
-        f"q_block_size * (num_heads_q / num_heads_kv) must be {FFAFwdSm100Index.tile_m}, "
-        f"got {q_block_size} * {group}"
-    )
-    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
-    assert index_sparse_indices.dtype == torch.int32
-    assert index_sparse_indices.ndim == 3 and index_sparse_indices.shape[:2] == (
-        num_q_blocks,
-        num_heads_kv,
-    ), (
-        f"index_sparse_indices must be (num_q_blocks={num_q_blocks}, "
-        f"num_heads_kv={num_heads_kv}, topk), got {tuple(index_sparse_indices.shape)}"
-    )
-    topk = index_sparse_indices.shape[2]
-    assert (
-        topk > 0 and topk % FFAFwdSm100Index.topk_align == 0
-    ), f"topk must be a positive multiple of {FFAFwdSm100Index.topk_align}"
-    assert total_k * num_heads_kv < 2**31, "total_k * num_heads_kv must fit in int32"
+    num_heads_kv = k.shape[1]
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     # Positive scaling preserves score ordering for online softmax.
@@ -2467,16 +2482,9 @@ def ffa_fwd_sm100_index(
         raise ValueError(
             "assume_valid_prefix requires explicit IndexSparse row lengths"
         )
-    if index_sparse_lengths is not None:
-        if (
-            index_sparse_lengths.shape != index_sparse_indices.shape[:2]
-            or index_sparse_lengths.dtype != torch.int32
-            or index_sparse_lengths.device != q.device
-        ):
-            raise ValueError(
-                "IndexSparse row lengths must match the index rows and use int32"
-            )
-        index_sparse_lengths = index_sparse_lengths.contiguous()
+    index_sparse_lengths = normalize_index_sparse_lengths(
+        index_sparse_indices, index_sparse_lengths, q.device
+    )
     # Index vector loads require 16 B row alignment.
     index_sparse_indices = aligned_rows(index_sparse_indices)
     if out is None:
