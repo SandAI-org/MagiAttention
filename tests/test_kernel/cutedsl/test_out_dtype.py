@@ -107,6 +107,32 @@ def _max_len(ranges: Ranges) -> int:
 @unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
 class TestOutDtype(CuteDSLDistTestBase):
     @with_run_in_mp
+    def test_output_without_lse(self):
+        q, k, v = make_qkv((2 * SPAN,), (2 * SPAN,), GQA_HD128, DTYPE, self.device)
+        ranges = to_ranges_tensor(ranges_from_lengths([SPAN] * 2), self.device)
+        common = dict(
+            q_ranges=ranges,
+            k_ranges=ranges,
+            disable_fwd_atomic_reduction=True,
+            pack_gqa=False,
+        )
+        ref, meta = flex_flash_attn_func(q, k, v, **common)
+        out, hidden = flex_flash_attn_func(q, k, v, **common, return_lse=False)
+        self.assertIsNotNone(meta.lse)
+        self.assertIsNone(hidden.lse)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+        inputs = tuple(t.requires_grad_() for t in (q, k, v))
+        ref, _ = flex_flash_attn_func(*inputs, **common)
+        out, hidden = flex_flash_attn_func(*inputs, **common, return_lse=False)
+        self.assertIsNone(hidden.lse)
+        for actual, expected in zip(
+            torch.autograd.grad(out, inputs, torch.ones_like(out)),
+            torch.autograd.grad(ref, inputs, torch.ones_like(ref)),
+        ):
+            torch.testing.assert_close(actual, expected)
+
+    @with_run_in_mp
     @parameterize("path", STORE_PATHS)
     def test_fwd_out_dtype(self, path: StorePath):
         """Input-dtype vs fp32 forward O across atomic-merge and direct-store paths."""

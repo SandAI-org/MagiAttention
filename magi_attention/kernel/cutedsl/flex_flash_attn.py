@@ -151,7 +151,8 @@ def _flex_flash_attn_fwd(
     sm_margin: int = 0,
     max_logits: torch.Tensor | None = None,
     fill_uncovered_rows: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_lse: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Forward pass for FlexFlashAttention.
 
     Args:
@@ -207,6 +208,9 @@ def _flex_flash_attn_fwd(
             after merging. The fill costs one postprocess launch, plus an LSE
             ``-inf`` fill when ``lse`` is allocated here without a sink.
             ``out`` needs no initialization.
+        return_lse: whether to return LSE. The direct-store kernel can skip
+            materializing LSE when no output buffer or uncovered-row fill
+            needs it. Atomic reduction still uses LSE internally.
 
     Returns:
         A tuple of (output, lse) where:
@@ -381,7 +385,12 @@ def _flex_flash_attn_fwd(
             device,
         )
 
-    if lse is None:
+    if lse is not None:
+        validate_tensor(lse, "lse", lse_shape, torch.float32, device)
+        # The compiled kernel assumes a static unit stride on the last mode
+        # (head on ranges, seqlen on dense); the leading strides stay dynamic.
+        assert lse.stride(-1) == 1, "lse must be contiguous along its last dim"
+    elif return_lse or fill_uncovered or not disable_fwd_atomic_reduction:
         # NOTE: LSE == -inf marks a row no relation wrote: the atomic merge
         # starts from it, bwd_dsink skips it, and the fwd postprocess finds the
         # uncovered rows by it.
@@ -391,11 +400,6 @@ def _flex_flash_attn_fwd(
             lse = torch.full(
                 lse_shape, float("-inf"), dtype=torch.float32, device=device
             )
-    else:
-        validate_tensor(lse, "lse", lse_shape, torch.float32, device)
-        # The compiled kernel assumes a static unit stride on the last mode
-        # (head on ranges, seqlen on dense); the leading strides stay dynamic.
-        assert lse.stride(-1) == 1, "lse must be contiguous along its last dim"
 
     if max_logits is not None:
         validate_tensor(max_logits, "max_logits", (num_head,), torch.float32, device)
@@ -406,17 +410,19 @@ def _flex_flash_attn_fwd(
             # pair: the postprocess alone keeps finite rows, folds the sink
             # once and zeroes the rows still at LSE == -inf.
             if total_q > 0:
+                assert lse is not None
                 fwd_postprocess(out, lse, lse_sink)
-            return out, lse
+            return out, lse if return_lse else None
         # Every row attends to no key: O is zero and the LSE holds only the sinks.
         out.zero_()
-        if lse_sink is None:
-            lse.fill_(float("-inf"))
-        elif has_ranges:
-            lse.copy_(lse_sink.expand_as(lse))
-        else:
-            lse.copy_(lse_sink[None, :, None].expand_as(lse))
-        return out, lse
+        if lse is not None:
+            if lse_sink is None:
+                lse.fill_(float("-inf"))
+            elif has_ranges:
+                lse.copy_(lse_sink.expand_as(lse))
+            else:
+                lse.copy_(lse_sink[None, :, None].expand_as(lse))
+        return out, lse if return_lse else None
 
     dtype = to_cute_dtype(q.dtype)
     use_block_sparsity = block_sparse_tensors is not None
@@ -606,6 +612,7 @@ def _flex_flash_attn_fwd(
         mask_type,
         disable_fwd_atomic_reduction,
         out_torch_dtype,
+        lse is not None,
         softcap is not None,
         score_mod_hash,
         mask_mod_hash,
@@ -868,11 +875,13 @@ def _flex_flash_attn_fwd(
     if fill_uncovered:
         # The main kernel already folded the sink into the rows it wrote, so
         # only the uncovered rows change: O = 0 and the sink-only LSE.
+        assert lse is not None
         fwd_postprocess(out, lse, lse_sink, sink_in_written_rows=True)
     elif not disable_fwd_atomic_reduction:
+        assert lse is not None
         fwd_postprocess(out, lse, lse_sink)
 
-    return out, lse
+    return out, lse if return_lse else None
 
 
 _flex_flash_attn_fwd.compile_cache = get_jit_cache("fwd")
@@ -2000,6 +2009,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         return_max_logits: bool = False,
         cat_gqa: bool = False,
         bwd_pack_factor: int = 1,
+        return_lse: bool = True,
     ):
         mask_types = normalize_mask_types(mask_types)
         flex_attn_args = flex_attn_args or TorchFlexAttnArgs()
@@ -2031,6 +2041,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             out_dtype=out_dtype,
             sm_margin=sm_margin,
             max_logits=max_logits,
+            return_lse=return_lse,
         )
         # The atomic path defaults O to fp32; hand the caller the input dtype
         # unless they asked for a specific one.
@@ -2134,7 +2145,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         if dsink is not None:
             dsink = dsink.to(sink.dtype)
         # NOTE: `sink` is the 11th positional input of `forward`
-        return dq, dk, dv, *((None,) * 7), dsink, *((None,) * 12)
+        return dq, dk, dv, *((None,) * 7), dsink, *((None,) * 13)
 
 
 def flex_flash_attn_func(
@@ -2162,6 +2173,7 @@ def flex_flash_attn_func(
     return_max_logits: bool = False,
     cat_gqa: bool = False,
     bwd_pack_factor: int = 1,
+    return_lse: bool = True,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """Flex-flash-attention interface (dense / ranges).
 
@@ -2274,7 +2286,16 @@ def flex_flash_attn_func(
         ``mask_mod`` / ``aux_tensors``) and block-sparse
         (``block_sparse_tensors`` / ``block_sparse_tensors_bwd``)
         capabilities. Leave as ``None`` for the plain dense / ranges path.
+
+    return_lse: if False, return only O and any requested max logits in the
+        forward metadata. Backward, atomic merges and hole filling still
+        retain the LSE they consume.
     """
+    # Backward still needs LSE when the caller only wants O.
+    needs_lse = return_lse or (
+        torch.is_grad_enabled()
+        and any(t is not None and t.requires_grad for t in (q, k, v, sink))
+    )
     out, lse, max_logits = FlexFlashAttnFunc.apply(
         q,
         k,
@@ -2299,6 +2320,7 @@ def flex_flash_attn_func(
         return_max_logits,
         cat_gqa,
         bwd_pack_factor,
+        needs_lse,
     )
 
-    return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
+    return out, AttnForwardMeta(lse=lse if return_lse else None, max_logits=max_logits)

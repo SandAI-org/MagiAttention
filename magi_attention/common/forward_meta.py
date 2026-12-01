@@ -24,7 +24,7 @@ class AttnForwardMeta:
     Attributes:
         lse: Log-sum-exp of the attention weights. In a distributed setting, this is a
             local tensor where each device holds the LSE computed from its local query
-            shards.
+            shards. `None` when the caller requests output without LSE.
         max_logits: Maximum logits per query head. In a distributed setting,
             this is a replicated tensor where each device holds the global maximum
             computed across the entire sequence, ensuring consistency across all devices.
