@@ -21,6 +21,7 @@ from packaging import version
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import AttnSinkLayout, MagiAttentionKernelBackend
+from magi_attention.common.packed_index import PackedIndexMask
 from magi_attention.common.ranges import AttnRanges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
 from magi_attention.meta.collection.calc_meta import FA4AttnArg, check_fa4_installation
@@ -1295,7 +1296,7 @@ def flex_flash_attn_func(
     bwd_q_ranges: torch.Tensor | None = None,
     bwd_k_ranges: torch.Tensor | None = None,
     bwd_attn_type_map: torch.Tensor | None = None,
-    index_sparse_indices: torch.Tensor | None = None,
+    index_sparse_indices: torch.Tensor | PackedIndexMask | None = None,
     q_block_size: int = 1,
     sparse_k_block_size: int = 1,
     sink: torch.Tensor | None = None,
@@ -1338,7 +1339,10 @@ def flex_flash_attn_func(
             to traverse in backward. Supply both when backward uses a different ordering.
         bwd_attn_type_map (torch.Tensor, optional): Mask types in backward range order.
 
-        index_sparse_indices (torch.Tensor, optional): IndexSparse token indices.
+        index_sparse_indices (torch.Tensor | PackedIndexMask, optional): IndexSparse token indices.
+            A PackedIndexMask describes tile-shared KV rows together with their backward
+            policy. Only softmax_scale may be specified alongside this representation.
+            For a tensor input, the following layout applies.
             Shape: ``(total_q, num_kv_heads, max_topk)``, dtype=int32.
             Values are **logical** KV token positions: ``batch_idx * S_kv + token_idx``.
             The kernel internally converts to physical row via ``pos * NHK + kv_head``.
@@ -1598,6 +1602,52 @@ def flex_flash_attn_func(
                 0 0 0 1 0
                 0 0 0 0 1
     """
+
+    if isinstance(index_sparse_indices, PackedIndexMask):
+        if any(
+            value is not None
+            for value in (
+                q_ranges,
+                k_ranges,
+                attn_type_map,
+                bwd_q_ranges,
+                bwd_k_ranges,
+                bwd_attn_type_map,
+                sink,
+                ref_block_size,
+                max_seqlen_q,
+                swap_bwd_qk_loop,
+            )
+        ) or any(
+            (
+                softcap,
+                deterministic,
+                sm_margin,
+                disable_fwd_atomic_reduction,
+                disable_bwd_dkv_atomic_reduction,
+                disable_bwd_dq_atomic_reduction,
+                range_merge,
+                swap_ab,
+                pack_gqa,
+                cat_gqa,
+                block_sparse,
+                index_sparse,
+                return_max_logits,
+                merge_lse_grad,
+                q_block_size != 1,
+                sparse_k_block_size != 1,
+                sink_layout != "sh",
+            )
+        ):
+            raise ValueError(
+                "PackedIndexMask supplies the indexed attention layout and execution options"
+            )
+        # Keep optional indexed kernels off the ordinary range-attention import path.
+        from .packed_index_sparse import attend_packed_indices
+
+        scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
+        out, lse = attend_packed_indices(q, k, v, index_sparse_indices, scale)
+        return out, AttnForwardMeta(lse=lse, max_logits=None)
 
     if merge_lse_grad and index_sparse_indices is None:
         raise ValueError("merge_lse_grad requires indexed KV rows")
