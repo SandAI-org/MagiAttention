@@ -66,10 +66,7 @@ def _fill_runs_kernel(
 def fill_window_runs_(
     scores: torch.Tensor, runs: torch.Tensor, max_run_len: int | None = None
 ) -> torch.Tensor:
-    """scores [C, G, S] (unit stride along S): set every window key of tile c to -inf.
-
-    ``max_run_len``: a host-side bound on the longest run (e.g. the pool's
-    max_window_keys); without it the bound is read from ``runs`` (a sync)."""
+    """Exclude contiguous key intervals from each score row in place."""
     C, G, S = scores.shape
     if runs.shape[0] != C:
         raise ValueError(f"runs for {runs.shape[0]} tiles, scores for {C}")

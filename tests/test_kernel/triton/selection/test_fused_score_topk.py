@@ -18,15 +18,18 @@ import unittest
 
 import torch
 
-from magi_attention.kernel.selection.ragged import (
+from magi_attention.kernel.triton.selection.fused_score_topk import (
+    ExcludedKeys,
+    fused_score_topk,
+)
+from magi_attention.kernel.triton.selection.range_mask import fill_window_runs_
+from magi_attention.kernel.triton.selection.row_topk import select_topk_indices
+from magi_attention.kernel.triton.selection.varlen_topk import (
     RaggedPools,
     _correction_scores,
     _estimate_threshold,
     select_varlen_pools,
 )
-from magi_attention.kernel.selection.range_mask import fill_window_runs_
-from magi_attention.kernel.selection.score_topk import ExcludedKeys, fused_score_topk
-from magi_attention.kernel.triton.exact_topk import exact_filter_topk_indices
 from magi_attention.testing import assert_equal, parameterize
 from magi_attention.utils.arch import is_blackwell
 
@@ -153,7 +156,7 @@ class TestSM100FusedSelector(unittest.TestCase):
         try:
             scores = query @ key.T
             fill_window_runs_(scores[:, None], runs, window)
-            expected_ids = exact_filter_topk_indices(scores, topk)
+            expected_ids = select_topk_indices(scores, topk)
             ids, values = fused_score_topk(
                 query, key, topk, exclude=exclusion, sm100=True
             )
@@ -181,7 +184,7 @@ class TestSM100FusedSelector(unittest.TestCase):
         runs = torch.stack((starts, starts + 127), -1)[:, None].contiguous()
         scores = torch.mm(query, key[:keys].T, out_dtype=torch.float32)
         fill_window_runs_(scores[:, None], runs, 127)
-        expected = exact_filter_topk_indices(scores, topk).int()
+        expected = select_topk_indices(scores, topk).int()
 
         indices, values = select_varlen_pools(
             query,
@@ -228,7 +231,7 @@ class TestSM100FusedSelector(unittest.TestCase):
                 @ key[plan.key_starts[i] : plan.key_starts[i] + n].T
             )
             fill_window_runs_(scores[:, None], intervals, 127)
-            indices = exact_filter_topk_indices(scores, k)
+            indices = select_topk_indices(scores, k)
             expected_ids.append(indices.int().flatten())
             expected_scores.append(scores.gather(1, indices).flatten())
             row += r

@@ -16,25 +16,7 @@
 
 # pyright: reportInvalidTypeForm=false
 
-"""SM100 forward for index-sparse (DSA) attention, ``ffa_fwd_sm100_index``.
-
-* All 512 TMEM columns: S0 uses 0-127, S1 128-255, O0 256-383, O1 384-511.
-  BF16 P aliases each S at +64 columns.
-
-Roles:
-
-* Warps 0-3: read S0 from TMEM; write P0 and softmax statistics.
-* Warps 4-7: read S1 from TMEM; write P1 and softmax statistics.
-* Warps 8-11: read O0/O1 and statistics; write sO, TMA output and LSE.
-* Warp 12: reads Q/K/V from shared memory and P0/P1; writes S0/S1 and O0/O1.
-* Warps 13-15: read index rows from global memory; gather K/V into shared memory.
-
-Invalid slots (``-1``, an out-of-range id, ``slot >= topk_eff``) are zero-filled by the copy's
-``ignore-src`` predicate and masked to ``-inf`` by the softmax warps from validity words read off
-the index row.
-
-I/O: see ``ffa_fwd_sm100_index`` (the Python entry point) for shapes, dtypes and alignment.
-"""
+"""Gather selected KV tiles and compute grouped-query attention on SM100."""
 
 import math
 from dataclasses import dataclass
@@ -58,6 +40,7 @@ from quack import copy_utils, layout_utils
 from quack.cute_dsl_utils import ParamsBase
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
+from magi_attention.kernel.cutedsl.ffa_utils import validate_index_rows
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import normalize_index_sparse_lengths
 
@@ -2401,15 +2384,7 @@ def _validate_forward_inputs(
         f"q_block_size * (num_heads_q / num_heads_kv) must be {FFAFwdSm100Index.tile_m}, "
         f"got {q_block_size} * {group}"
     )
-    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
-    assert indices.dtype == torch.int32
-    assert indices.ndim == 3 and indices.shape[:2] == (
-        num_q_blocks,
-        num_heads_kv,
-    ), (
-        f"indices must be (num_q_blocks={num_q_blocks}, "
-        f"num_heads_kv={num_heads_kv}, topk), got {tuple(indices.shape)}"
-    )
+    validate_index_rows(indices, total_q, num_heads_kv, q_block_size)
     topk = indices.shape[2]
     assert (
         topk > 0 and topk % FFAFwdSm100Index.topk_align == 0

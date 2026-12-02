@@ -22,17 +22,21 @@ import triton
 import triton.language as tl
 from quack.gemm_interface import gemm
 
-from magi_attention.kernel.selection.row_select import (
-    fallback_select,
+from magi_attention.kernel.cutedsl.selection.row_select import (
     select_candidates,
+    select_spilled_rows,
 )
-from magi_attention.kernel.selection.score_filter_sm100 import score_filter_gemm_sm100
-from magi_attention.kernel.selection.score_topk import (
+from magi_attention.kernel.cutedsl.selection.score_filter_sm100 import (
+    score_filter_gemm_sm100,
+)
+from magi_attention.kernel.triton.selection.fused_score_topk import (
     _fb_histogram,
     _row_scores,
     tf32_round,
 )
-from magi_attention.kernel.triton.exact_topk import ordered_fp32_bits as _ordered
+from magi_attention.kernel.triton.selection.row_topk import (
+    ordered_fp32_bits as _ordered,
+)
 
 
 def device_table(values, device):
@@ -470,9 +474,7 @@ def _write_exact_row(src, ids, scores, n, k, BLOCK: tl.constexpr):
             None,
             False,
         )
-        suffix = tl.associative_scan(
-            tl.where(bins < 256, hist, 0), 0, _add_i32, reverse=True
-        )
+        suffix = tl.cumsum(tl.where(bins < 256, hist, 0), 0, reverse=True)
         digit = tl.max(tl.where((bins < 256) & (suffix >= remaining), bins, -1), 0)
         remaining -= tl.sum(tl.where((bins > digit) & (bins < 256), hist, 0), 0)
         prefix |= digit << shift
@@ -494,11 +496,6 @@ def _write_exact_row(src, ids, scores, n, k, BLOCK: tl.constexpr):
             tl.store(scores + pos, x, keep)
         above += tl.sum(gt, 0)
         equal += tl.sum(eq, 0)
-
-
-@triton.jit
-def _add_i32(a, b):
-    return a + b
 
 
 @triton.jit(do_not_specialize=["slots", "nkeys"])
@@ -542,9 +539,11 @@ def _correct_spill(
                 tl.where(((word >> (col % 32)) & 1) == 0, x, -float("inf")),
                 col < n,
             )
+        # All warps must finish writing this row before selecting from the shared scratch.
         tl.debug_barrier()
         row_scores = scores + out if scores is not None else None
         _write_exact_row(src, ids + out, row_scores, n, k, 512)
+        # The next row reuses the same scratch after every warp has finished reading.
         tl.debug_barrier()
 
 
@@ -682,7 +681,7 @@ def _select_wide_pools(query, key, bitmap, plan, ids, scores):
             num_warps=4,
             num_stages=1,
         )
-        fallback_select(
+        select_spilled_rows(
             scratch,
             count,
             slot_rows,
@@ -877,7 +876,7 @@ def select_varlen_pools(
         num_warps=4,
         num_stages=1,
     )
-    fallback_select(
+    select_spilled_rows(
         scratch,
         counter,
         slot_row,

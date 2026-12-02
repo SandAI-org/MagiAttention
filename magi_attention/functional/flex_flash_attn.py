@@ -777,6 +777,28 @@ def _flex_flash_attn_backward(
 # -------------------       ffa autograd   ------------------- #
 
 
+def _out_for_bwd_with_lse_grad(
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    dlse: torch.Tensor | None,
+) -> torch.Tensor:
+    if dlse is None:
+        return out
+
+    # Existing FFA backward does not take dlse explicitly; it only uses `out`
+    # to form delta = sum(dout * out). Shift that saved out so the kernel sees
+    # delta - dlse, which is equivalent to adding dlse to the score gradient.
+    dout_f = dout.to(torch.float32)
+    denom = (dout_f * dout_f).sum(dim=-1, keepdim=True)
+    dlse_f = dlse.to(torch.float32).unsqueeze(-1)
+    correction = torch.where(
+        denom > 0,
+        dlse_f / denom.clamp_min(torch.finfo(torch.float32).tiny),
+        torch.zeros_like(dlse_f),
+    )
+    return (out.to(torch.float32) - correction * dout_f).to(out.dtype)
+
+
 class FlexFlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -809,7 +831,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         index_sparse_indices: torch.Tensor | None = None,
         inner_indices_cnt: int = 0,
         sparse_k_block_size: int = 1,
+        merge_lse_grad: bool = False,
     ):
+        ctx.merge_lse_grad = merge_lse_grad
         softmax_scale = (
             q.shape[-1] ** (-0.5) if softmax_scale is None else softmax_scale
         )
@@ -839,7 +863,10 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             )
 
         # ---- FA4 backend fast path ---- #
-        if env.general.kernel_backend() == MagiAttentionKernelBackend.FA4:
+        if (
+            not merge_lse_grad
+            and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
+        ):
             q_ranges_list = q_ranges.cpu().tolist()
             k_ranges_list = k_ranges.cpu().tolist()
             attn_type_map_list = (
@@ -1042,6 +1069,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
                 None,  # index_sparse_indices
                 None,  # inner_indices_cnt
                 None,  # sparse_k_block_size
+                None,  # merge_lse_grad
             )
 
         # ---- FFA (native) backend backward ---- #
@@ -1073,6 +1101,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             raise RuntimeError(
                 "disable_bwd_dkv_atomic_reduction is incompatible with bwd_inner_loop_k=True (InnerLoopK)."
             )
+
+        if ctx.merge_lse_grad:
+            out = _out_for_bwd_with_lse_grad(out, dout, args[0])
 
         if ctx.index_sparse:
             assert (
@@ -1246,6 +1277,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             None,  # index_sparse_indices
             None,  # inner_indices_cnt
             None,  # sparse_k_block_size
+            None,  # merge_lse_grad
         )
 
 
@@ -1285,12 +1317,14 @@ def flex_flash_attn_func(
     index_sparse: bool = False,
     swap_bwd_qk_loop: bool | None = None,
     return_max_logits: bool = False,
+    merge_lse_grad: bool = False,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """
     An interface similar to flash attention that doesn't require distributed environment, dispatch or undispatch.
     Directly call magi_attn_kernel to get attention output and lse. This is faster when you don't need context parallel.
 
     Args:
+        merge_lse_grad (bool): Include the LSE adjoint from a merge of native IndexSparse outputs.
         q (torch.Tensor): Query tensor.
         k (torch.Tensor): Key tensor.
         v (torch.Tensor): Value tensor.
@@ -1565,6 +1599,9 @@ def flex_flash_attn_func(
                 0 0 0 0 1
     """
 
+    if merge_lse_grad and index_sparse_indices is None:
+        raise ValueError("merge_lse_grad requires indexed KV rows")
+
     if (
         bwd_q_ranges is not None
         or bwd_k_ranges is not None
@@ -1699,6 +1736,10 @@ def flex_flash_attn_func(
                 sparse_k_block_size % 128 == 0
             ), f"sparse_k_block_size > 128 must be a multiple of 128, got {sparse_k_block_size}"
         total_q_idx, nhk_idx, max_topk_per_head = index_sparse_indices.shape
+        if (total_q_idx, nhk_idx) != (q.size(0), k.size(1)):
+            raise ValueError(
+                "IndexSparse needs one index row per query token and KV head"
+            )
         if sparse_k_block_size > 1:
             effective_topk = max_topk_per_head * sparse_k_block_size
             assert effective_topk % tile_size == 0, (
@@ -1731,7 +1772,10 @@ def flex_flash_attn_func(
         bwd_inner_loop_k is True and deterministic
     ), "Deterministic mode is not supported when bwd_inner_loop_k is True."
 
-    if env.general.kernel_backend() == MagiAttentionKernelBackend.FA4:
+    if (
+        not merge_lse_grad
+        and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
+    ):
         check_fa4_installation()
         _FA4_UNSUPPORTED = {
             "sink": sink is not None,
@@ -1839,5 +1883,6 @@ def flex_flash_attn_func(
         index_sparse_indices,
         inner_indices_cnt,
         sparse_k_block_size,
+        merge_lse_grad,
     )
     return out, AttnForwardMeta(lse=lse, max_logits=max_logits)

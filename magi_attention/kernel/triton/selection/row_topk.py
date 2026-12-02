@@ -304,7 +304,7 @@ def candidate_cap(k: int) -> int:
     return max(4 * triton.next_power_of_2(k), 8192)
 
 
-def exact_filter_topk_indices(
+def select_topk_indices(
     x: torch.Tensor,
     k: int,
     *,
@@ -327,7 +327,7 @@ def exact_filter_topk_indices(
         threshold_bits = DEFAULT_THRESHOLD_BITS
     if x.dim() != 2 or x.dtype not in (torch.float32, torch.bfloat16) or not x.is_cuda:
         raise ValueError(
-            "exact_filter_topk_indices needs a CUDA fp32 / bf16 [rows, S] tensor"
+            "select_topk_indices needs a CUDA fp32 / bf16 [rows, S] tensor"
         )
     R, S = x.shape
     if k >= S or k < 1 or R == 0 or (R <= _TORCH_SORT_PATH_ROWS and S >= 100000):

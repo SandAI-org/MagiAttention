@@ -1106,9 +1106,15 @@ def _ragged_score_feature_gradients(
 
 
 def selected_feature_gradients(
-    dscores, indices, q_features, k_features, lengths, key_lengths, chunk_rows
-):
-    """Batch the original scatter/GEMM pairs without mixing pools."""
+    dscores: torch.Tensor,
+    indices: torch.Tensor,
+    q_features: torch.Tensor,
+    k_features: torch.Tensor,
+    lengths: tuple[int, ...] | None,
+    key_lengths: tuple[int, ...] | None,
+    chunk_rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Accumulate query and key feature gradients independently for each pool."""
     pools, rows, topk = dscores.shape
     keys, feature = k_features.shape[1:]
     lengths = (rows,) * pools if lengths is None else lengths

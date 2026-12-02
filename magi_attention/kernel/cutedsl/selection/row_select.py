@@ -19,6 +19,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, const_expr
+from cutlass._mlir.dialects import arith as _arith
+from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 from quack.utils import elem_pointer
@@ -36,8 +38,6 @@ HCOPIES = 1
 
 @dsl_user_op
 def _u32_gt(a: Int32, b: Int32, *, loc=None, ip=None) -> Boolean:
-    from cutlass._mlir.dialects import arith as _arith
-
     return Boolean(
         _arith.CmpIOp(
             _arith.CmpIPredicate.ugt,
@@ -51,8 +51,6 @@ def _u32_gt(a: Int32, b: Int32, *, loc=None, ip=None) -> Boolean:
 
 @dsl_user_op
 def _u32_shr(a: Int32, s: Int32, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import arith as _arith
-
     return Int32(
         _arith.ShRUIOp(
             a.ir_value(loc=loc, ip=ip),
@@ -65,8 +63,6 @@ def _u32_shr(a: Int32, s: Int32, *, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def _clz(a: Int32, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import llvm
-
     return Int32(
         llvm.inline_asm(
             T.i32(),
@@ -84,7 +80,6 @@ def _clz(a: Int32, *, loc=None, ip=None) -> Int32:
 @dsl_user_op
 def _u32_div(a: Int32, b: int, *, loc=None, ip=None) -> Int32:
     """a // b for a >= 0 and a compile-time b (unsigned: a multiply-shift, no floor fix-up)."""
-    from cutlass._mlir.dialects import arith as _arith
 
     return Int32(
         _arith.DivUIOp(
@@ -98,8 +93,6 @@ def _u32_div(a: Int32, b: int, *, loc=None, ip=None) -> Int32:
 
 @dsl_user_op
 def _bits_to_f32(a: Int32, *, loc=None, ip=None) -> Float32:
-    from cutlass._mlir.dialects import arith as _arith
-
     return Float32(
         _arith.BitcastOp(T.f32(), a.ir_value(loc=loc, ip=ip), loc=loc, ip=ip).result
     )
@@ -107,8 +100,6 @@ def _bits_to_f32(a: Int32, *, loc=None, ip=None) -> Float32:
 
 @dsl_user_op
 def _f32_to_bits(a: Float32, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import arith as _arith
-
     return Int32(
         _arith.BitcastOp(T.i32(), a.ir_value(loc=loc, ip=ip), loc=loc, ip=ip).result
     )
@@ -1211,7 +1202,7 @@ def _compile_fallback(
     )
 
 
-def fallback_select(
+def select_spilled_rows(
     scratch,
     slot,
     slot_row,

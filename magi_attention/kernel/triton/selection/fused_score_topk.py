@@ -19,13 +19,15 @@ import torch
 import triton
 import triton.language as tl
 
-from magi_attention.kernel.triton.exact_topk import (
+from magi_attention.kernel.triton.selection.row_topk import (
     _SAMPLE_NB,
     _SAMPLE_SB,
     _kth_largest,
     candidate_cap,
 )
-from magi_attention.kernel.triton.exact_topk import ordered_fp32_bits as _ordered
+from magi_attention.kernel.triton.selection.row_topk import (
+    ordered_fp32_bits as _ordered,
+)
 
 # Limit resident scratch rows; extra batches reuse the same allocation.
 _FB_SLOTS = 256
@@ -558,12 +560,12 @@ def sm100_score_topk_supported(
 
 def packed_sm100_score_topk(q, key, bitmap, topk):
     """Select independent equal-shape pools with a single score/filter launch."""
-    from magi_attention.kernel.selection.row_select import (
-        fallback_select,
+    from magi_attention.kernel.cutedsl.selection.row_select import (
         row_kth_value,
         select_candidates,
+        select_spilled_rows,
     )
-    from magi_attention.kernel.selection.score_filter_sm100 import (
+    from magi_attention.kernel.cutedsl.selection.score_filter_sm100 import (
         score_filter_gemm_sm100,
     )
 
@@ -651,7 +653,7 @@ def packed_sm100_score_topk(q, key, bitmap, topk):
             pool_rows=rows,
             POOL_BATCH=True,
         )
-        fallback_select(
+        select_spilled_rows(
             scratch,
             slot,
             slot_row,
@@ -726,7 +728,9 @@ def fused_score_topk_available() -> bool:
                 or torch.cuda.get_device_capability()[0] != 9
             ):
                 raise RuntimeError("needs an sm_90 GPU")
-            from magi_attention.kernel.selection import score_filter_sm90  # noqa: F401
+            from magi_attention.kernel.cutedsl.selection import (  # noqa: F401
+                score_filter_sm90,
+            )
 
             _available = True
         except Exception as e:  # pragma: no cover - environment dependent
@@ -758,28 +762,7 @@ def fused_score_topk(
     exclude=None,
     sm100=False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """-> (idx [R, k] int64, val [R, k] fp32): ``torch.topk(A @ kf.T, k,
-    sorted=False)`` of the TF32 cuBLAS GEMM, indices bitwise and values the
-    scores at them, without the [R, S] matrix.
-
-    ``alpha``: candidate over-sampling (negative forces the fallback, test
-    hook); ``cap``: candidate buffer width; ``sub``: key sub-sampling stride
-    of the threshold estimate; ``debug``: receives device-side diagnostics.
-
-    ``packed=(k_start, G, S)`` (inference): -> (idx [R, k] int32, None): the
-    selected keys as the packed kernel index map, i.e. ``key + k_start +
-    (row % G) * S`` (ties at the k-th value: the lowest keys, as torch.topk),
-    without the selected scores; ``order="key"``: torch's order (the int64
-    lists bitwise), ``"buffer"``: the cheaper set mode (any order, see
-    cute_row_select).  ``out`` (packed only): the preallocated int32 [R, k]
-    result.
-
-    ``exclude``: an ExcludedKeys of per-row excluded keys
-    (exclusion_bitmap): the result is that of the scores with the excluded
-    keys set to -inf (they are never selected; k must not exceed any row's
-    number of non-excluded keys).  The filter epilogue, the threshold sample
-    and both fallback paths drop them.
-    """
+    """Select keys from projected query–key scores and optionally return their scores."""
     if A.dtype != torch.float32 or kf.dtype != torch.float32 or not A.is_cuda:
         raise ValueError("fused_score_topk needs CUDA fp32 A and kf")
     return _fused_score_topk(
@@ -823,7 +806,7 @@ def fused_score_topk_u8(
     k, sorted=False)`` bitwise (indices and the scores at them) -- the exact
     int32 dot of the codes, (float32(acc) * scale_k) * scale_a.
     ``packed`` / ``out``: as fused_score_topk."""
-    from magi_attention.kernel.selection.score_filter_sm90 import (
+    from magi_attention.kernel.cutedsl.selection.score_filter_sm90 import (
         _DEFAULT_CLUSTER_U8,
         _DEFAULT_TILE_U8,
     )
@@ -882,7 +865,7 @@ def _fused_score_topk(
     if exclude is not None and lowprec:
         raise ValueError("fused_score_topk: exclude= is fp32-only")
     thresh_passes = _THRESH_PASSES if thresh_passes is None else int(thresh_passes)
-    from magi_attention.kernel.selection.score_filter_sm90 import (
+    from magi_attention.kernel.cutedsl.selection.score_filter_sm90 import (
         _DEFAULT_TILE_U8,
         score_filter_gemm,
     )
@@ -991,7 +974,7 @@ def _fused_score_topk(
             _fill_cols_kernel[(R,)](
                 sc_sub, cols, sc_sub.stride(0), cols.shape[1], BLOCK=256, num_warps=4
             )
-        from magi_attention.kernel.selection.row_select import row_kth_value
+        from magi_attention.kernel.cutedsl.selection.row_select import row_kth_value
 
         # the exact m-th largest of the sample (radix select, one CTA per row),
         # or its lower bound with fewer passes
@@ -1011,7 +994,7 @@ def _fused_score_topk(
     cute_sel = num_n <= max_cute_tiles
     records = not cute_sel or debug is not None
     if sm100:
-        from magi_attention.kernel.selection.score_filter_sm100 import (
+        from magi_attention.kernel.cutedsl.selection.score_filter_sm100 import (
             score_filter_gemm_sm100,
         )
 
@@ -1064,7 +1047,7 @@ def _fused_score_topk(
         R, dtype=torch.int32, device=dev
     )  # every flagged row, in slot order
     if cute_sel:
-        from magi_attention.kernel.selection.row_select import select_candidates
+        from magi_attention.kernel.cutedsl.selection.row_select import select_candidates
 
         select_candidates(
             cand,
@@ -1141,9 +1124,11 @@ def _fused_score_topk(
             slot_base=base,
             **lp_kw,
         )
-        from magi_attention.kernel.selection.row_select import fallback_select
+        from magi_attention.kernel.cutedsl.selection.row_select import (
+            select_spilled_rows,
+        )
 
-        fallback_select(
+        select_spilled_rows(
             scratch,
             slot,
             slot_row,

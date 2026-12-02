@@ -38,9 +38,7 @@ from cutlass import Int32, Int64, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 
-from magi_attention.utils import nvtx
-
-from .cutedsl_utils import (
+from magi_attention.kernel.cutedsl.cutedsl_utils import (
     _asm,
     cp_async_16_zfill,
     cp_async_bulk_g2s,
@@ -60,7 +58,8 @@ from .cutedsl_utils import (
     st_global_b64,
     st_shared_b32,
 )
-from .dsl_compat import SmemAllocator
+from magi_attention.kernel.cutedsl.dsl_compat import SmemAllocator
+from magi_attention.utils import nvtx
 
 # ---------------------------------------------------------------------------
 # Streaming layout and supported bounds

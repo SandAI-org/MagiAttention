@@ -19,14 +19,17 @@ from unittest import TestCase
 
 import torch
 
-from magi_attention.kernel.triton import selected_target_mass as target_kernel
+from magi_attention.functional.selection import selected_target_mass
+from magi_attention.kernel.triton.selection.target_mass import (
+    triton_selected_target_mass,
+)
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close
 from magi_attention.utils.arch import is_sm
 
 _IS_BLACKWELL = is_sm(100, 103)
 if _IS_BLACKWELL:
-    from magi_attention.kernel.cutedsl.selected_target_mass_sm100 import (
+    from magi_attention.kernel.cutedsl.selection.target_mass_sm100 import (
         selected_target_mass_sm100,
         selected_target_mass_sm100_supported,
     )
@@ -45,9 +48,7 @@ def _inputs(C, M, H, G, S, K, p_valid=0.8, h_alloc=None):
 
 
 def _triton(q, valid, k, idx):
-    return target_kernel.selected_target_mass(
-        q, valid, k, idx, block_k=target_kernel.TARGET_CFG["block_k"]
-    )
+    return triton_selected_target_mass(q, valid, k, idx)
 
 
 @unittest.skipUnless(_IS_BLACKWELL, "the CuTe-DSL target-mass kernel needs Blackwell")
@@ -85,5 +86,5 @@ class TestSelectedTargetMassSm100(TestCase):
     def test_head_slice_view(self):
         q, valid, k, idx = _inputs(6, 128, 3, 3, 4096, 512, h_alloc=6)
         self.assertFalse(q.is_contiguous())
-        out = target_kernel.selected_target_mass(q, valid, k, idx)
+        out = selected_target_mass(q, valid, k, idx)
         assert_close(out, _triton(q, valid, k, idx), atol=1e-5, rtol=1e-5)

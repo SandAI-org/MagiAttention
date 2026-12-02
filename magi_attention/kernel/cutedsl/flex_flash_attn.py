@@ -2291,7 +2291,6 @@ def flex_flash_attn_func(
         forward metadata. Backward, atomic merges and hole filling still
         retain the LSE they consume.
     """
-    # Backward still needs LSE when the caller only wants O.
     # Backward uses LSE even when the caller only requests the attention output.
     needs_lse = return_lse or (
         torch.is_grad_enabled()

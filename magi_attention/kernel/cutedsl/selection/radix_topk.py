@@ -50,18 +50,16 @@ from cutlass import BFloat16, Boolean, Float32, Int16, Int32, Int64, const_expr
 from quack.compile_utils import make_fake_tensor
 from quack.utils import elem_pointer, store_shared_remote
 
-from magi_attention.utils import nvtx
-
-from .cutedsl_utils import (
+from magi_attention.kernel.cutedsl.cutedsl_utils import (
     VEC_BF16,
     VEC_FP32,
     bf16_to_ordered16,
     float_to_ordered,
     gmem_atomic_add_relaxed,
 )
-from .cutedsl_utils import gmem_ld_acquire as ld_acquire
-from .cutedsl_utils import gmem_red_release as red_release
-from .cutedsl_utils import (
+from magi_attention.kernel.cutedsl.cutedsl_utils import gmem_ld_acquire as ld_acquire
+from magi_attention.kernel.cutedsl.cutedsl_utils import gmem_red_release as red_release
+from magi_attention.kernel.cutedsl.cutedsl_utils import (
     gmem_store_cs_i32,
     int16_zext_to_int32,
     st_release,
@@ -71,7 +69,8 @@ from .cutedsl_utils import (
     vec_load_bf16_to_ordered16,
     vec_load_fp32_to_ordered32,
 )
-from .dsl_compat import SmemAllocator
+from magi_attention.kernel.cutedsl.dsl_compat import SmemAllocator
+from magi_attention.utils import nvtx
 
 # ---------------------------------------------------------------------------
 # Constants

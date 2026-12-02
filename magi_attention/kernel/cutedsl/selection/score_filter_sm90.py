@@ -14,17 +14,17 @@
 
 """Compute tile scores on Hopper and emit candidates above each row threshold."""
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import NamedTuple, Optional, Tuple
 
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-import quack.sm90_utils as quack_sm90_utils
 import quack.utils as quack_utils
 import torch
 from cutlass import Boolean, Float32, Int32, TFloat32, const_expr
 from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
+from cutlass._mlir.dialects import llvm
 from cutlass.cute.atom import make_atom
 from cutlass.cute.core import _pack_shape
 from cutlass.cute.nvgpu.warpgroup.mma import (
@@ -32,6 +32,7 @@ from cutlass.cute.nvgpu.warpgroup.mma import (
     MmaTraits,
     OperandSource,
 )
+from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import LayoutEnum
 from quack import layout_utils
 from quack.compile_utils import make_fake_tensor as fake_tensor
@@ -45,6 +46,8 @@ from quack.gemm_sm90 import GemmSm90
 from quack.gemm_tvm_ffi_utils import make_fake_scheduler_args, make_scheduler_args
 from quack.tile_scheduler import TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments, VarlenManager
+
+from .bit_ops import _cttz, _or_lt
 
 
 class MmaTF32Trait(MmaTraits):
@@ -82,37 +85,6 @@ class MmaTF32Op(MmaOp):
         )
 
 
-def _partition_fragment_ABC(thr_mma, shape_mnk, sA, sB, swap_AB=False):
-    """QuACK's partition_fragment_ABC with the accumulator in the MMA atom's
-    accumulator dtype (Int32 for the u8 GEMM) instead of a hardcoded Float32."""
-    acc_dtype = thr_mma.op.acc_dtype
-    is_rs = thr_mma.op.a_src == OperandSource.RMEM
-    if const_expr(not swap_AB):
-        acc = cute.make_rmem_tensor(thr_mma.partition_shape_C(shape_mnk[:2]), acc_dtype)
-        if const_expr(not is_rs):
-            tCrA = thr_mma.make_fragment_A(thr_mma.partition_A(sA))
-        else:
-            tCrA = thr_mma.make_fragment_A(
-                thr_mma.partition_shape_A((shape_mnk[0], shape_mnk[2]))
-            )
-        tCrB = thr_mma.make_fragment_B(thr_mma.partition_B(sB))
-    else:
-        acc = cute.make_rmem_tensor(
-            thr_mma.partition_shape_C((shape_mnk[1], shape_mnk[0])), acc_dtype
-        )
-        if const_expr(not is_rs):
-            tCrB = thr_mma.make_fragment_A(thr_mma.partition_A(sB))
-        else:
-            tCrB = thr_mma.make_fragment_A(
-                thr_mma.partition_shape_A((shape_mnk[1], shape_mnk[2]))
-            )
-        tCrA = thr_mma.make_fragment_B(thr_mma.partition_B(sA))
-    return acc, tCrA, tCrB
-
-
-quack_sm90_utils.partition_fragment_ABC = _partition_fragment_ABC
-
-
 class GemmU8Sm90(GemmSm90):
     """QuACK's Hopper GEMM on uint8 x uint8 -> int32 (wgmma .u8, K = 32 per
     instruction; the default tile K of 128 bytes gives the 128B swizzle).
@@ -122,6 +94,32 @@ class GemmU8Sm90(GemmSm90):
     def __init__(self, acc_dtype, a_dtype, tile_shape_mnk, cluster_shape_mnk, **kw):
         kw.setdefault("fp8_fast_accum", True)
         super().__init__(acc_dtype, a_dtype, tile_shape_mnk, cluster_shape_mnk, **kw)
+
+    @cute.jit
+    def mma(
+        self,
+        ab_pipeline,
+        ab_read_state,
+        mma_fn,
+        acc,
+        acc_slow,
+        k_tile_cnt,
+        warp_group_idx,
+    ):
+        # QuACK allocates 32-bit floating-point registers for its SM90 mainloop.
+        # Integer WGMMA and the score epilogue use an integer view of the same registers.
+        int_acc = cute.recast_tensor(acc, Int32)
+        tiled_mma, _, fragment_a, fragment_b = mma_fn.args
+        int_mma = partial(mma_fn.func, tiled_mma, int_acc, fragment_a, fragment_b)
+        return super().mma(
+            ab_pipeline,
+            ab_read_state,
+            int_mma,
+            int_acc,
+            acc_slow,
+            k_tile_cnt,
+            warp_group_idx,
+        )
 
 
 class GemmTF32Sm90(GemmSm90):
@@ -375,46 +373,16 @@ class FilterParams(ParamsBase):
     nwr: Int32 = Int32(0)
 
 
-@cutlass.cutlass_dsl.dsl_user_op
+@dsl_user_op
 def _f32_bits(value: Float32, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import llvm
-    from cutlass.cutlass_dsl import T
-
     return Int32(
         llvm.bitcast(T.i32(), Float32(value).ir_value(loc=loc, ip=ip), loc=loc, ip=ip)
     )
 
 
-@cutlass.cutlass_dsl.dsl_user_op
-def _or_lt(w: Int32, a: Float32, t: Float32, imm: int, *, loc=None, ip=None) -> Int32:
-    """w | imm if a < t else w, as setp + a predicated or (two instructions)."""
-    from cutlass._mlir.dialects import llvm
-    from cutlass.cutlass_dsl import T
-
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Int32(w).ir_value(loc=loc, ip=ip),
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(t).ir_value(loc=loc, ip=ip),
-            ],
-            "{\n\t.reg .pred p;\n\tmov.b32 $0, $1;\n\tsetp.lt.f32 p, $2, $3;\n\t@p or.b32 $0, $0, %d;\n\t}"
-            % imm,
-            "=r,r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@cutlass.cutlass_dsl.dsl_user_op
+@dsl_user_op
 def _or_lt_s32(w: Int32, a: Int32, t: Int32, imm: int, *, loc=None, ip=None) -> Int32:
     """w | imm if a < t (signed int32) else w, as setp + a predicated or."""
-    from cutlass._mlir.dialects import llvm
-    from cutlass.cutlass_dsl import T
 
     return Int32(
         llvm.inline_asm(
@@ -435,12 +403,11 @@ def _or_lt_s32(w: Int32, a: Int32, t: Int32, imm: int, *, loc=None, ip=None) -> 
     )
 
 
-@cutlass.cutlass_dsl.dsl_user_op
+@dsl_user_op
 def _st_global_if(
     ptr: cute.Pointer, val: cutlass.Int64, cond: Int32, *, loc=None, ip=None
 ) -> None:
     """st.global.b64 [ptr], val predicated on cond != 0 (no branch region)."""
-    from cutlass._mlir.dialects import llvm
 
     llvm.inline_asm(
         None,
@@ -455,18 +422,6 @@ def _st_global_if(
         is_align_stack=False,
         loc=loc,
         ip=ip,
-    )
-
-
-@cutlass.cutlass_dsl.dsl_user_op
-def _cttz(value: Int32, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import llvm
-    from cutlass.cutlass_dsl import T
-
-    return Int32(
-        llvm.intr_cttz(
-            T.i32(), Int32(value).ir_value(loc=loc, ip=ip), False, loc=loc, ip=ip
-        )
     )
 
 
@@ -540,6 +495,8 @@ class FilterEpiMixin:
 
     @cute.jit
     def epi_visit_acc(self, params, acc, tiled_mma, tile_coord_mnkl, tidx):
+        if const_expr(self.acc_dtype == Int32):
+            acc = cute.recast_tensor(acc, Int32)
         if const_expr(self.epi_mode == "none"):
             return
         BM, BN = self.cta_tile_shape_mnk[0], self.cta_tile_shape_mnk[1]

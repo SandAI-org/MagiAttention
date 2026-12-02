@@ -16,44 +16,7 @@
 
 # pyright: reportInvalidTypeForm=false
 
-"""SM100 FFA backward for index-sparse (DSA) attention.
-
-Q tiles are the outer loop and gathered K tiles the inner loop.
-
-Sparsity semantics:
-
-- q block ``b`` covers q tokens
-  ``[b * q_block_size, min((b + 1) * q_block_size, total_q))`` of every q head;
-  there are no q/k ranges.
-- ``index_sparse_indices[b, h_kv, :]`` lists the global K token ids in
-  ``[0, total_k)`` attended by q block ``b`` for kv head ``h_kv`` (shared by all
-  q heads of that group). Valid ids come first and are pairwise distinct; the
-  tail is padded with -1, and ``topk_len[b, h_kv]`` counts the valid ids.
-- A Q tile is always ``tile_m`` consecutive q tokens of one q head. With
-  ``q_block_size < tile_m`` (or not a multiple of it) the tile overlaps several
-  q blocks ("segments"): its K loop runs every segment's gathered K tiles in
-  turn, and rows outside the current segment get P = dS = 0.
-
-Single CTA, CLC-persistent, warp specialized (20 warps / 640 threads):
-
-- warp 0-3   ``load_KV``: cp.async gather of the indexed K/V rows per K tile
-  (the V rows complete asynchronously when ``gather_V_async``, see ``load_KV``)
-- warp 4-7   ``compute``: T2R S/dP, softmax -> P / dS into smem, dQ epilogue per Q tile
-- warp 8-11  ``reduce`` dV: T2R dV^T, stage rows in smem, TMA reduce-add into the indexed fp32 dV rows
-- warp 12-15 ``reduce`` dK: T2R dK^T, stage rows in smem, TMA reduce-add into the indexed fp32 dK rows
-- warp 16    ``mma``: all tcgen05 GEMMs, TMEM alloc/free
-- warp 17    ``load``: TMA Q/dO and per-lane LSE/dPsum once per Q tile
-- warp 18    CLC scheduler producer
-- warp 19    empty (register donor)
-
-Per K tile the MMA warp issues S = Q @ K^T, dP = dO @ V^T, dV^T = dO^T @ P,
-dQ += dS @ K (then releases K), dK^T = Q^T @ dS, software pipelined by one
-K tile: S of tile n + 1 is issued before dQ / dK of tile n.
-
-S and dP read their A operand (Q / dO) from TMEM, copied there by tcgen05.cp
-once per Q tile: an N = tile_n = 64 MMA with both operands in smem is bound
-by the smem operand reads, not by the tensor core.
-"""
+"""Compute Q, K and V gradients for indexed KV tiles on SM100."""
 
 import math
 from functools import partial
@@ -74,6 +37,7 @@ from quack import copy_utils, layout_utils
 from quack.cute_dsl_utils import ParamsBase
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
+from magi_attention.kernel.cutedsl.ffa_utils import validate_index_rows
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import (
     normalize_index_sparse_lengths,
@@ -2783,15 +2747,7 @@ def _validate_backward_inputs(
     num_head_kv = v.shape[1]
     assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
     assert q_block_size >= 1
-    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
-    assert index_sparse_indices.dtype == torch.int32
-    assert index_sparse_indices.ndim == 3 and index_sparse_indices.shape[:2] == (
-        num_q_blocks,
-        num_head_kv,
-    ), (
-        f"index_sparse_indices must be (num_q_blocks={num_q_blocks}, "
-        f"num_heads_kv={num_head_kv}, topk), got {tuple(index_sparse_indices.shape)}"
-    )
+    validate_index_rows(index_sparse_indices, total_q, num_head_kv, q_block_size)
 
 
 def ffa_bwd_sm100_index(

@@ -692,18 +692,18 @@ def ragged_index_union(
 
 
 def grouped_index_union(
-    pools,
-    tables,
-    kv_starts,
-    row_starts,
-    pool_starts,
-    kv_heads,
-    seqlen_k,
-    max_run_length,
-    sort_indices,
-    out,
-    lens,
-):
+    pools: list[torch.Tensor],
+    tables: tuple[torch.Tensor, ...],
+    kv_starts: tuple[int, ...],
+    row_starts: tuple[int, ...],
+    pool_starts: tuple[tuple[int, ...], ...],
+    kv_heads: int,
+    seqlen_k: int,
+    max_run_length: int,
+    sort_indices: bool,
+    out: torch.Tensor,
+    lens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge selections with independent storage or multiple KV heads."""
     num_rows, width = out.shape
     ends = [0]

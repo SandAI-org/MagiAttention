@@ -40,8 +40,8 @@ from typing import Any, NamedTuple, Optional
 
 import torch
 
-from magi_attention.kernel.cutedsl.topk import cutedsl_topk
-from magi_attention.kernel.cutedsl.topk_stream import cutedsl_topk_stream
+from magi_attention.kernel.cutedsl.selection.radix_topk import cutedsl_topk
+from magi_attention.kernel.cutedsl.selection.streaming_topk import cutedsl_topk_stream
 
 # ---------------------------------------------------------------------------
 # Backend dispatch helpers (all return indices only)

@@ -34,6 +34,8 @@ from magi_attention.kernel.cutedsl import pipeline as ffa_pipeline
 from magi_attention.kernel.cutedsl import sm100_utils
 from magi_attention.kernel.cutedsl.cutedsl_utils import (
     ThreadCooperativeGroup,
+    cp_async_16_pred,
+    cp_async_16_unpred,
     cp_async_16_zfill,
     to_cute_tensor,
 )
@@ -94,58 +96,6 @@ def _round_bf16x2_f32(
     return (
         Float32(llvm.extractvalue(T.f32(), out, [0], loc=loc, ip=ip)),
         Float32(llvm.extractvalue(T.f32(), out, [1], loc=loc, ip=ip)),
-    )
-
-
-@dsl_user_op
-def _cp_async_16_pred(
-    dst_smem: Int32,
-    src_gmem: Int64,
-    valid: Boolean,
-    imm_off: int = 0,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """16-byte cp.async; zero-fills the destination when ``valid`` is false."""
-    llvm.inline_asm(
-        None,
-        [
-            Int32(dst_smem).ir_value(loc=loc, ip=ip),
-            Int64(src_gmem).ir_value(loc=loc, ip=ip),
-            Int32(valid).ir_value(loc=loc, ip=ip),
-        ],
-        "{\n\t"
-        ".reg .pred p;\n\t"
-        "setp.eq.b32 p, $2, 0;\n\t"
-        f"cp.async.cg.shared.global [$0 + {imm_off}], [$1], 16, p;\n\t"
-        "}",
-        "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def _cp_async_16_unpred(
-    dst_smem: Int32, src_gmem: Int64, imm_off: int = 0, *, loc=None, ip=None
-) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int32(dst_smem).ir_value(loc=loc, ip=ip),
-            Int64(src_gmem).ir_value(loc=loc, ip=ip),
-        ],
-        f"cp.async.cg.shared.global [$0 + {imm_off}], [$1], 16;",
-        "r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
     )
 
 
@@ -611,9 +561,7 @@ class SelectedTargetMassSm100:
                         src_q = (
                             q_c_base + Int64(mm) * sq_m_bytes + Int64(hl) * sq_h_bytes
                         )
-                        _cp_async_16_unpred(
-                            q_dsts[i % period], src_q, row_even_lo * 128
-                        )
+                        cp_async_16_unpred(q_dsts[i % period], src_q, row_even_lo * 128)
                     else:
                         valid_q = my_row < Int32(self.active_rows)
                         hl = my_row // Int32(self.m_queries)
@@ -622,7 +570,7 @@ class SelectedTargetMassSm100:
                             q_c_base + Int64(mm) * sq_m_bytes + Int64(hl) * sq_h_bytes
                         )
                         if Int32(row_even_lo) + two_w < Int32(self.tile_m):
-                            _cp_async_16_pred(
+                            cp_async_16_pred(
                                 q_dsts[i % period], src_q, valid_q, row_even_lo * 128
                             )
                 cute.arch.cp_async_commit_group()
@@ -714,7 +662,7 @@ class SelectedTargetMassSm100:
                                 k_row_bytes
                             )
                             if const_expr(self.ids_all_valid):
-                                _cp_async_16_unpred(
+                                cp_async_16_unpred(
                                     k_dsts[i % period], src_k, row_even_lo * 128
                                 )
                             else:

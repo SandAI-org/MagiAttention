@@ -39,7 +39,9 @@ from quack.gemm_tvm_ffi_utils import (
 from quack.utils import elem_pointer
 from quack.varlen_utils import VarlenArguments
 
-from magi_attention.kernel.selection.row_select import _f32_to_bits
+from magi_attention.kernel.cutedsl.selection.row_select import _f32_to_bits
+
+from .bit_ops import _cttz, _or_lt
 
 
 @mlir_namedtuple
@@ -64,49 +66,6 @@ class Params(ParamsBase):
     n: Int32
     cap: Int32
     panels: Optional[cute.Tensor] = None
-
-
-@cutlass.cutlass_dsl.dsl_user_op
-def _cttz(value: Int32, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import llvm
-    from cutlass.cutlass_dsl import T
-
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int32(value).ir_value(loc=loc, ip=ip)],
-            "{.reg .b32 r; brev.b32 r, $1; clz.b32 $0, r;}",
-            "=r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@cutlass.cutlass_dsl.dsl_user_op
-def _or_lt(w: Int32, a: Float32, t: Float32, imm: int, *, loc=None, ip=None) -> Int32:
-    from cutlass._mlir.dialects import llvm
-    from cutlass.cutlass_dsl import T
-
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Int32(w).ir_value(loc=loc, ip=ip),
-                Float32(a).ir_value(loc=loc, ip=ip),
-                Float32(t).ir_value(loc=loc, ip=ip),
-            ],
-            "{.reg .pred p; mov.b32 $0, $1; setp.lt.f32 p, $2, $3; @p or.b32 $0, $0, %d;}"
-            % imm,
-            "=r,r,f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @cute.struct
@@ -326,8 +285,17 @@ def _compile_score_filter(has_window: bool, batched: bool, ragged: bool, fp16: b
 
 
 def score_filter_gemm_sm100(
-    a, b, threshold, candidates, count, cap, window, *, panels=None, cu_rows=None
-):
+    a: torch.Tensor,
+    b: torch.Tensor,
+    threshold: torch.Tensor,
+    candidates: torch.Tensor,
+    count: torch.Tensor,
+    cap: int,
+    window: torch.Tensor | None,
+    *,
+    panels: torch.Tensor | None = None,
+    cu_rows: torch.Tensor | None = None
+) -> None:
     """Apply score filtering, optionally over equal-size pool batches.
 
     A batched call takes A [B, Q, F] and B [B, KV, F]; thresholds, candidate

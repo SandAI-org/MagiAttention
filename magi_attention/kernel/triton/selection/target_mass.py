@@ -13,23 +13,10 @@
 # limitations under the License.
 
 """Compute selected-key attention mass for the indexer KL target."""
-import functools
 
 import torch
 import triton
 import triton.language as tl
-
-from magi_attention.utils.arch import is_blackwell
-
-
-@functools.cache
-def _load_sm100_kernel():
-    """Load the CuTe-DSL kernel on supported devices."""
-    if not is_blackwell():
-        return None
-    from magi_attention.kernel.cutedsl import selected_target_mass_sm100
-
-    return selected_target_mass_sm100
 
 
 @triton.jit
@@ -173,7 +160,7 @@ TARGET_CFG = dict(block_k=64, num_warps=4, num_stages=3, fast=False)
 
 
 @torch.no_grad
-def selected_target_mass(
+def triton_selected_target_mass(
     q_cluster: torch.Tensor,  # [C, M, H, D]
     valid: torch.Tensor,  # [C, M] bool
     k: torch.Tensor,  # [S, H, D] or [S, G, D]
@@ -183,19 +170,7 @@ def selected_target_mass(
     num_stages: int | None = None,
     fast: bool | None = None,
 ) -> torch.Tensor:
-    """Sum selected-key softmax probabilities over valid queries and heads.
-
-    Returns FP32 mass of shape [clusters, KV groups, selected keys]. An explicit
-    Triton launch setting selects the Triton implementation.
-    """
-    triton_cfg = (block_k, num_warps, num_stages, fast)
-    sm100 = _load_sm100_kernel() if q_cluster.is_cuda else None
-    if (
-        sm100 is not None
-        and all(v is None for v in triton_cfg)
-        and sm100.selected_target_mass_sm100_supported(q_cluster, k, idx)
-    ):
-        return sm100.selected_target_mass_sm100(q_cluster, valid, k, idx)
+    """Accumulate per-key mass in FP32, optionally overriding the Triton launch settings."""
     block_k = block_k or TARGET_CFG["block_k"]
     num_warps = num_warps or TARGET_CFG["num_warps"]
     num_stages = num_stages or TARGET_CFG["num_stages"]

@@ -173,12 +173,14 @@ class _LSEMergeN(torch.autograd.Function):
         return (None, None, *d_outs, *d_lses)
 
 
-def lse_merge_n(
+def merge_attention_outputs(
     outs: list[torch.Tensor], lses: list[torch.Tensor], rows: int | None = None
 ) -> torch.Tensor:
     """Merge on the first ``rows`` rows (default: all) of outs[0]; see _LSEMergeN."""
     if len(outs) != len(lses) or not outs:
-        raise ValueError("lse_merge_n needs matching non-empty out / lse lists")
+        raise ValueError(
+            "merge_attention_outputs needs matching non-empty out / lse lists"
+        )
     if len(outs) == 1:
         return outs[0]
     V = outs[0].shape[0] if rows is None else int(rows)

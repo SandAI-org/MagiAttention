@@ -19,10 +19,6 @@ from magi_attention.functional import flex_flash_attn_func
 from magi_attention.kernel.triton import dsa_sparse_attn_bwd
 from magi_attention.utils import nvtx
 
-from .sparse_attention import (
-    flex_flash_attn_index_sparse_func,
-)
-
 
 def _index_map_to_ranges(
     index_map: torch.Tensor, skv: int
@@ -62,11 +58,13 @@ class _FFASparseAttnTritonBwd(torch.autograd.Function):
         if index_sparse_indices is not None:
             with torch.no_grad():
                 with nvtx.record("DSA/ffa_triton_index_sparse_forward"):
-                    out, meta = flex_flash_attn_index_sparse_func(
+                    out, meta = flex_flash_attn_func(
                         q,
                         k,
                         v,
-                        index_sparse_indices,
+                        index_sparse_indices=index_sparse_indices,
+                        merge_lse_grad=True,
+                        swap_bwd_qk_loop=None if pack_gqa else False,
                         softmax_scale=softmax_scale,
                         pack_gqa=pack_gqa,
                     )
@@ -119,7 +117,7 @@ class _FFASparseAttnTritonBwd(torch.autograd.Function):
         return dq, dk, dv, None, None, None, None, None, None, None
 
 
-def ffa_sparse_attn_triton_bwd(
+def _ffa_with_triton_backward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,

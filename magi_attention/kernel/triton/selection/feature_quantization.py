@@ -196,11 +196,7 @@ def _quantize_u8_block_kernel(
 def quantize_u8(
     x: torch.Tensor, block: int = 1, row_amax: torch.Tensor | None = None
 ) -> Quantized:
-    """quantize_u8_reference, with the Triton kernels for CUDA fp32 / bf16
-    inputs whose row length is a power of two in [16, 1024].  block > 1: the
-    block maxima come from ``row_amax`` ([N] fp32, the max of every row, e.g.
-    emitted by the key-feature kernel) when given, else from a first pass over
-    x; then one pass writes the codes."""
+    """Quantize feature rows to unsigned bytes using a scale shared by each row block."""
     N, F = x.shape
     if (
         not x.is_cuda

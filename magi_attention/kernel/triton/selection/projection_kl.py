@@ -20,16 +20,16 @@ import triton
 import triton.language as tl
 from quack.gemm_interface import gemm, gemm_add_inplace
 
-from magi_attention.kernel.cutedsl.selected_target_mass_sm100 import (
+from magi_attention.kernel.cutedsl.selection.target_mass_sm100 import (
     selected_target_mass_sm100,
 )
-from magi_attention.kernel.selection.features import (
+from magi_attention.kernel.triton.selection.indexer_projection import (
     key_features,
     key_features_backward,
     packed_projection_layouts,
     tile_features_backward,
 )
-from magi_attention.kernel.selection.ragged import RaggedPools, device_table
+from magi_attention.kernel.triton.selection.varlen_topk import RaggedPools, device_table
 
 
 @triton.jit(do_not_specialize=["first_col", "panel_width"])

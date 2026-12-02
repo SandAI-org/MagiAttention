@@ -533,26 +533,17 @@ def append_window_indices(
 
 
 # ---------------------------------------------------------------------------
-# fused unpack_packed_output + LSE merge
+# Per-row interval partitions
 # ---------------------------------------------------------------------------
-# Packed sparse output: out_flat [q_rows, QT(+pad), D], lse_flat [q_rows, QT],
-# q_row = c * nh_kv + g, tile row t = m * hpk + j for query head h = g * hpk + j
-# of the token at cluster position (c, m).  Per token s the maps hold
-# qrow0[s] = c * nh_kv and t0[s] = m * hpk (-1 / 0 for non-video tokens).
-#
-# Forward (per token s, head h): lse_v / out_v gathered from the packed tensors
-# (-inf / 0 for non-video tokens), then exactly the ops of
-# attention._compiled_lse_merge_forward.  Backward: _LSEMerge.backward with the
-# packed scatter of index_copy / index_select / permute folded in.
 
 
 @triton.jit
-def _own_split_kernel(
+def _partition_range_indices_kernel(
     src_ptr,  # [R, K] int32 (R = C * G), -1 = pad
-    rng_ptr,  # [C, 2] int32 [start, end) of the tile's own stream
-    own_ptr,  # [R, KO] int32
-    oth_ptr,  # [R, KO] int32
-    cnt_ptr,  # [R, 3] int32 (n_first, n_second, first_is_own)
+    rng_ptr,  # [C, 2] int32 [start, end) of the tile's in_range stream
+    first_ptr,  # [R, KO] int32
+    second_ptr,  # [R, KO] int32
+    cnt_ptr,  # [R, 3] int32 (n_first, n_second, first_is_in_range)
     K,
     KO,
     G,
@@ -571,34 +562,34 @@ def _own_split_kernel(
     x = tl.load(src_ptr + row.to(tl.int64) * K + i, mask=m, other=-1)
     valid = m & (x >= 0)
     key = x - g * src_goff
-    own = valid & (key >= lo) & (key < hi)
-    oth = valid & (~own)
-    own_i = own.to(tl.int32)
-    oth_i = oth.to(tl.int32)
-    po = tl.cumsum(own_i, axis=0) - 1
-    pt = tl.cumsum(oth_i, axis=0) - 1
-    n_own = tl.sum(own_i, axis=0)
-    n_oth = tl.sum(oth_i, axis=0)
+    in_range = valid & (key >= lo) & (key < hi)
+    outside = valid & (~in_range)
+    in_mask = in_range.to(tl.int32)
+    out_mask = outside.to(tl.int32)
+    in_rank = tl.cumsum(in_mask, axis=0) - 1
+    out_rank = tl.cumsum(out_mask, axis=0) - 1
+    in_count = tl.sum(in_mask, axis=0)
+    out_count = tl.sum(out_mask, axis=0)
     val = key + g * dst_goff
     base = row.to(tl.int64) * KO
-    # SWAP: the first output takes the row's larger part (own on a tie), the
+    # SWAP: the first output takes the row's larger part (in_range on a tie), the
     # second the smaller one (short -1 tails for the trimmed IndexSparse calls)
-    first_own = n_own >= n_oth
+    first_in_range = in_count >= out_count
     if not SWAP:
-        first_own = n_own >= 0
-    in_first = (own & first_own) | (oth & (~first_own))
-    in_second = (own & (~first_own)) | (oth & first_own)
-    pos = tl.where(own, po, pt)
-    tl.store(own_ptr + base + pos, val, mask=in_first)
-    tl.store(oth_ptr + base + pos, val, mask=in_second)
-    n1 = tl.where(first_own, n_own, n_oth)
-    n2 = tl.where(first_own, n_oth, n_own)
+        first_in_range = in_count >= 0
+    in_first = (in_range & first_in_range) | (outside & (~first_in_range))
+    in_second = (in_range & (~first_in_range)) | (outside & first_in_range)
+    pos = tl.where(in_range, in_rank, out_rank)
+    tl.store(first_ptr + base + pos, val, mask=in_first)
+    tl.store(second_ptr + base + pos, val, mask=in_second)
+    n1 = tl.where(first_in_range, in_count, out_count)
+    n2 = tl.where(first_in_range, out_count, in_count)
     mo = i < KO
-    tl.store(own_ptr + base + i, tl.full([BLOCK], -1, tl.int32), mask=mo & (i >= n1))
-    tl.store(oth_ptr + base + i, tl.full([BLOCK], -1, tl.int32), mask=mo & (i >= n2))
+    tl.store(first_ptr + base + i, tl.full([BLOCK], -1, tl.int32), mask=mo & (i >= n1))
+    tl.store(second_ptr + base + i, tl.full([BLOCK], -1, tl.int32), mask=mo & (i >= n2))
     tl.store(cnt_ptr + row * 3, n1)
     tl.store(cnt_ptr + row * 3 + 1, n2)
-    tl.store(cnt_ptr + row * 3 + 2, first_own.to(tl.int32))
+    tl.store(cnt_ptr + row * 3 + 2, first_in_range.to(tl.int32))
 
 
 def partition_index_rows(
@@ -613,30 +604,34 @@ def partition_index_rows(
     swap: bool = False,
 ):
     """-> (first [R, KO], second [R, KO], cnt [R, 3]) int32, KO = K rounded up
-    to ``pad_to``: the stable own-stream / other partition of every row, -1
-    tail, entries ``key + g * dst_goff``.  swap=False: first = own, second =
-    other; swap=True: per row, first = the larger part (own on a tie), second
-    = the smaller one.  cnt = (n_first, n_second, first_is_own)."""
+    to ``pad_to``: the stable in_range-stream / other partition of every row, -1
+    tail, entries ``key + g * dst_goff``.  swap=False: first = in_range, second =
+    other; swap=True: per row, first = the larger part (in_range on a tie), second
+    = the smaller one.  cnt = (n_first, n_second, first_is_in_range)."""
     R, K = src.shape
     KO = -(-K // pad_to) * pad_to
     if out is None:
-        own = torch.empty(R, KO, dtype=torch.int32, device=src.device)
-        oth = torch.empty(R, KO, dtype=torch.int32, device=src.device)
+        in_range = torch.empty(R, KO, dtype=torch.int32, device=src.device)
+        outside = torch.empty(R, KO, dtype=torch.int32, device=src.device)
         cnt = torch.empty(R, 3, dtype=torch.int32, device=src.device)
     else:
-        own, oth, cnt = out
-        assert own.shape == (R, KO) and oth.shape == (R, KO) and cnt.shape == (R, 3)
+        in_range, outside, cnt = out
+        assert (
+            in_range.shape == (R, KO)
+            and outside.shape == (R, KO)
+            and cnt.shape == (R, 3)
+        )
     if R == 0:
-        return own, oth, cnt
+        return in_range, outside, cnt
     src = src.contiguous()
     rng = stream_range.to(device=src.device, dtype=torch.int32).contiguous()
     assert rng.shape[0] * groups == R, (rng.shape, groups, R)
     BLOCK = triton.next_power_of_2(max(K, KO))
-    _own_split_kernel[(R,)](
+    _partition_range_indices_kernel[(R,)](
         src,
         rng,
-        own,
-        oth,
+        in_range,
+        outside,
         cnt,
         K,
         KO,
@@ -647,4 +642,4 @@ def partition_index_rows(
         SWAP=bool(swap),
         num_warps=8 if BLOCK >= 2048 else 4,
     )
-    return own, oth, cnt
+    return in_range, outside, cnt
