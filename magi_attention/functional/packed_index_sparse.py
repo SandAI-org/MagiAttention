@@ -1,0 +1,194 @@
+# Copyright (c) 2025-2026 SandAI. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Prepare packed query tiles and launch native indexed attention."""
+import torch
+import torch.nn.functional as F
+
+from magi_attention.kernel.cutedsl.ffa_bwd_sm100_index import (
+    ffa_bwd_sm100_index,
+    num_k_passes_default,
+)
+from magi_attention.kernel.cutedsl.ffa_fwd_sm100_index import (
+    FFAFwdSm100Index,
+    ffa_fwd_sm100_index,
+)
+
+from .sparse_attention import INDEX_SPARSE_TILE_SIZE
+
+
+def index_map_to_index_sparse_indices(index_map: torch.Tensor) -> torch.Tensor:
+    """Convert the packed DSA index_map into FFA IndexSparse indices.
+
+    index_map is [1, q_rows, topk] holding flat row offsets into the packed
+    k/v ([nh_kv * skv, 1, hd]).  The kernel sees a single KV head, so those
+    offsets are already the physical rows it needs; only the layout differs:
+    IndexSparse wants [total_q, num_kv_heads, max_topk] with ``-1`` padding
+    contiguous at the tail of each row.
+    """
+    idx = index_map.permute(1, 0, 2)  # [q_rows, 1, topk], kernel-side nhk == 1
+    pad = (-idx.shape[-1]) % INDEX_SPARSE_TILE_SIZE
+    if pad:
+        idx = F.pad(idx, (0, pad), value=-1)
+    return idx.to(torch.int32).contiguous()
+
+
+def cutedsl_index_sparse_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_sparse_indices: torch.Tensor,
+    softmax_scale: float,
+    index_sparse_lengths: torch.Tensor | None = None,
+    *,
+    assume_valid_prefix: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """IndexSparse forward on [q_rows, tile_m, hd] q, one index row per q row.
+
+    The 128 packed rows act as q heads (q_block_size=1).  Returns
+    (out [q_rows, tile_m, hd], lse fp32 [q_rows, tile_m]).
+    """
+    kwargs = (
+        {}
+        if index_sparse_lengths is None
+        else {"index_sparse_lengths": index_sparse_lengths}
+    )
+    if assume_valid_prefix:
+        kwargs["assume_valid_prefix"] = True
+    return ffa_fwd_sm100_index(
+        q,
+        k,
+        v,
+        index_sparse_indices,
+        softmax_scale=softmax_scale,
+        q_block_size=1,
+        **kwargs,
+    )
+
+
+def cutedsl_index_sparse_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    index_sparse_indices: torch.Tensor,
+    softmax_scale: float,
+    rows_sorted: bool,
+    dlse: torch.Tensor | None = None,
+    index_sparse_lengths: torch.Tensor | None = None,
+    *,
+    num_k_passes: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """IndexSparse backward matching `cutedsl_index_sparse_fwd`.
+
+    Folds the 128 packed heads into consecutive q rows and runs with
+    q_block_size=128.  ``out`` / ``lse`` may be those of a larger attention
+    this one is part of (disjoint KV); the gradients are then this part's
+    share.  dlse reaches the preprocess as dPsum = sum(out * dout) - dlse.
+    """
+    q_rows, q_tile, head_dim = q.shape
+    rows = q_rows * q_tile
+    kwargs = (
+        {}
+        if index_sparse_lengths is None
+        else {"index_sparse_lengths": index_sparse_lengths}
+    )
+    dq, dk, dv = ffa_bwd_sm100_index(
+        q.reshape(rows, 1, head_dim),
+        k,
+        v,
+        out.reshape(rows, 1, head_dim),
+        dout.to(out.dtype).reshape(rows, 1, head_dim),
+        lse.reshape(rows, 1),
+        index_sparse_indices,
+        softmax_scale=softmax_scale,
+        q_block_size=q_tile,
+        dlse=None if dlse is None else dlse.float().reshape(rows, 1),
+        index_sparse_rows_sorted=rows_sorted,
+        num_k_passes=num_k_passes if rows_sorted else 1,
+        **kwargs,
+    )
+    return dq.view(q_rows, q_tile, head_dim), dk, dv
+
+
+def cutedsl_index_sparse_inputs(
+    q: torch.Tensor, index_map: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed q / index_map -> the CuteDSL IndexSparse kernel inputs.
+
+    q          [q_rows, q_tile_padded, hd] -> [q_rows, tile_m, hd]
+    index_map  [1, q_rows, topk]           -> int32 [q_rows, 1, topk_aligned]
+    """
+    if torch.cuda.get_device_capability(q.device)[0] != 10:
+        raise RuntimeError(
+            "CuTeDSL indexed attention needs an SM100 GPU (B200/B300), got "
+            f"compute capability {torch.cuda.get_device_capability(q.device)}"
+        )
+    head_dim = FFAFwdSm100Index.head_dim
+    if q.shape[-1] != head_dim:
+        raise ValueError(
+            f"CuTeDSL indexed attention needs head_dim == head_dim_v == {head_dim}; "
+            f"got {q.shape[-1]}"
+        )
+    # One index row has to fill a whole 128-row Q tile.
+    return pad_rows_to_tile(q), cutedsl_index_sparse_indices(index_map)
+
+
+def cutedsl_index_sparse_indices(index_map: torch.Tensor) -> torch.Tensor:
+    """index_map [1, q_rows, topk] -> int32 [q_rows, 1, topk_aligned]."""
+    topk = index_map.shape[-1]
+    idx = index_map.permute(1, 0, 2)  # [q_rows, 1, topk], kernel-side nhk == 1
+    pad = (-topk) % FFAFwdSm100Index.topk_align
+    if pad:
+        idx = F.pad(idx, (0, pad), value=-1)
+    return idx.to(torch.int32).contiguous()
+
+
+def pad_rows_to_tile(x: torch.Tensor, value: float = 0.0) -> torch.Tensor:
+    """Pad dim 1 of a packed [q_rows, q_tile_padded, ...] tensor to tile_m."""
+    tile_m = FFAFwdSm100Index.tile_m
+    pad = tile_m - x.shape[1]
+    if pad <= 0:
+        return x
+    return F.pad(x, (0, 0) * (x.dim() - 2) + (0, pad), value=value)
+
+
+def choose_index_sparse_passes(
+    k: torch.Tensor, padded_topk: int, max_kv_span: int | None
+) -> int | None:
+    if max_kv_span is None:
+        return None
+    total_k, kv_heads, head_dim = k.shape
+    default_passes = num_k_passes_default(
+        total_k,
+        kv_heads,
+        head_dim,
+        k.element_size(),
+        padded_topk,
+        torch.cuda.get_device_properties(k.device).L2_cache_size,
+        rows_sorted=True,
+    )
+    # TODO: Improve the backward K-pass heuristic.
+    # - Default multi-pass: budget about half of L2 per sorted K/V chunk,
+    #   including FP32 dK/dV. Skip splitting when top-k per pass is too small.
+    #   Extra passes add launches, Q/dO reloads, and partial dQ accumulation.
+    # - Single-pass override: use one pass if every sample's KV span is at
+    #   most one chunk wide. Actual index locality and L2 contention between
+    #   concurrently processed samples can differ from that estimate.
+    # - Follow-up: estimate the active KV working set from both factors and
+    #   weigh the expected cache reuse against the cost of splitting.
+    chunk_size = (total_k + default_passes - 1) // default_passes
+    return 1 if default_passes > 1 and max_kv_span <= chunk_size else None

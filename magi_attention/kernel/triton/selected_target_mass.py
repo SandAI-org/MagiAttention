@@ -240,3 +240,20 @@ def selected_target_mass(
         num_stages=num_stages,
     )
     return out
+
+
+@triton.jit
+def _normalize_mass(mass, width, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    location = mass + row.to(tl.int64) * width + col
+    value = tl.load(location, mask=col < width, other=0.0)
+    total = tl.maximum(tl.sum(value, axis=0), 1e-30)
+    tl.store(location, value / total, mask=col < width)
+
+
+def normalize_target_mass_(mass: torch.Tensor, rows: int, width: int) -> None:
+    """Normalize contiguous rows of nonnegative mass in place."""
+    _normalize_mass[(rows,)](
+        mass, width, BLOCK=triton.next_power_of_2(width), num_warps=8
+    )

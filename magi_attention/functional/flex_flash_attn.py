@@ -1260,6 +1260,9 @@ def flex_flash_attn_func(
     k_ranges: torch.Tensor | None = None,
     attn_type_map: torch.Tensor | None = None,
     *,
+    bwd_q_ranges: torch.Tensor | None = None,
+    bwd_k_ranges: torch.Tensor | None = None,
+    bwd_attn_type_map: torch.Tensor | None = None,
     index_sparse_indices: torch.Tensor | None = None,
     q_block_size: int = 1,
     sparse_k_block_size: int = 1,
@@ -1296,6 +1299,10 @@ def flex_flash_attn_func(
             Mutually exclusive with ``index_sparse_indices``.
         k_ranges (torch.Tensor, optional): Key ranges tensor to represent the attn mask.
             Must be provided together with ``q_ranges``.
+
+        bwd_q_ranges, bwd_k_ranges (torch.Tensor, optional): Equivalent mask layout
+            to traverse in backward. Supply both when backward uses a different ordering.
+        bwd_attn_type_map (torch.Tensor, optional): Mask types in backward range order.
 
         index_sparse_indices (torch.Tensor, optional): IndexSparse token indices.
             Shape: ``(total_q, num_kv_heads, max_topk)``, dtype=int32.
@@ -1557,6 +1564,58 @@ def flex_flash_attn_func(
                 0 0 0 1 0
                 0 0 0 0 1
     """
+
+    if any(x is not None for x in (bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map)):
+        from .sparse_attention import RangeAttentionWithBackwardLayout
+
+        if (
+            q_ranges is None
+            or k_ranges is None
+            or index_sparse
+            or index_sparse_indices is not None
+        ):
+            raise ValueError("Backward range overrides require a forward range mask")
+        if q_block_size != 1:
+            raise ValueError("Backward range overrides require q_block_size=1")
+        if bwd_q_ranges is None or bwd_k_ranges is None:
+            raise ValueError("bwd_q_ranges and bwd_k_ranges must be provided together")
+        if return_max_logits:
+            raise ValueError("bwd range override only supports return_max_logits=False")
+        if block_sparse and not range_merge:
+            raise RuntimeError("When using sparse load, range merge must be enabled.")
+        if bwd_attn_type_map is None and attn_type_map is not None:
+            raise ValueError("bwd_attn_type_map is required when attn_type_map is set")
+
+        out, lse = RangeAttentionWithBackwardLayout.apply(
+            q,
+            k,
+            v,
+            sink,
+            sink_layout,
+            q_ranges,
+            k_ranges,
+            attn_type_map,
+            softmax_scale,
+            softcap,
+            deterministic,
+            sm_margin,
+            disable_fwd_atomic_reduction,
+            disable_bwd_dkv_atomic_reduction,
+            disable_bwd_dq_atomic_reduction,
+            ref_block_size,
+            max_seqlen_q,
+            range_merge,
+            swap_ab,
+            pack_gqa,
+            cat_gqa,
+            block_sparse,
+            sparse_k_block_size,
+            bool(swap_bwd_qk_loop),
+            bwd_q_ranges,
+            bwd_k_ranges,
+            bwd_attn_type_map,
+        )
+        return out, AttnForwardMeta(lse=lse, max_logits=None)
 
     bwd_inner_loop_k = swap_bwd_qk_loop
     max_outer_range_width = max_seqlen_q
