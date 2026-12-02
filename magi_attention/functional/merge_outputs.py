@@ -114,3 +114,72 @@ class MergeAttentionOutputs(torch.autograd.Function):
             dim=-1
         )
         return d_out * w_v, d_lse_v, d_out * w_t, d_lse_t, None
+
+
+class _LSEMergeN(torch.autograd.Function):
+    """N-way LSE-weighted merge on the first V rows.
+
+    outs[0] / lses[0] cover all S rows (the full-length branch, [S, H, D] / [S, H]);
+    outs[i>0] / lses[i>0] cover rows [0, V).  Returns [S, H, D]: rows < V are
+    sum_i exp(lse_i - logsumexp_j lse_j) * out_i, rows >= V are outs[0]'s.
+    Saves only the weights and the inputs (which their producers keep for
+    their own backward anyway); the merged rows are recomputed in backward.
+    """
+
+    @staticmethod
+    def _merged(w, outs, V):
+        acc = w[0, ..., None] * outs[0][:V].to(torch.float32)
+        for i in range(1, len(outs)):
+            acc = acc + w[i, ..., None] * outs[i].to(torch.float32)
+        return acc
+
+    @staticmethod
+    def forward(ctx, n: int, V: int, *tensors):
+        outs, lses = tensors[:n], tensors[n:]
+        lse = torch.stack(
+            [lses[0][:V].to(torch.float32)] + [x.to(torch.float32) for x in lses[1:]]
+        )  # [n, V, H]
+        lse_new = torch.logsumexp(lse, dim=0)
+        w = torch.exp(lse - lse_new)
+        w = torch.where(torch.isfinite(lse_new)[None], w, torch.zeros_like(w))
+        out = outs[0].clone()
+        out[:V] = _LSEMergeN._merged(w, outs, V).to(out.dtype)
+        ctx.n, ctx.V = n, V
+        ctx.save_for_backward(w, *outs)
+        return out
+
+    @staticmethod
+    def backward(ctx, d_out):
+        w, *outs = ctx.saved_tensors
+        n, V = ctx.n, ctx.V
+        merged = _LSEMergeN._merged(w, outs, V).to(outs[0].dtype).to(torch.float32)
+        d_v = d_out[:V].to(torch.float32)
+        d_outs, d_lses = [], []
+        for i in range(n):
+            o_i = (outs[i][:V] if i == 0 else outs[i]).to(torch.float32)
+            g_out = (d_v * w[i, ..., None]).to(outs[i].dtype)
+            g_lse = w[i] * (d_v * (o_i - merged)).sum(dim=-1)
+            if i == 0:
+                full = d_out.clone()
+                full[:V] = g_out
+                g_out = full
+                full_l = torch.zeros(
+                    d_out.shape[:2], dtype=torch.float32, device=d_out.device
+                )
+                full_l[:V] = g_lse
+                g_lse = full_l
+            d_outs.append(g_out)
+            d_lses.append(g_lse)
+        return (None, None, *d_outs, *d_lses)
+
+
+def lse_merge_n(
+    outs: list[torch.Tensor], lses: list[torch.Tensor], rows: int | None = None
+) -> torch.Tensor:
+    """Merge on the first ``rows`` rows (default: all) of outs[0]; see _LSEMergeN."""
+    if len(outs) != len(lses) or not outs:
+        raise ValueError("lse_merge_n needs matching non-empty out / lse lists")
+    if len(outs) == 1:
+        return outs[0]
+    V = outs[0].shape[0] if rows is None else int(rows)
+    return _LSEMergeN.apply(len(outs), V, *outs, *lses)

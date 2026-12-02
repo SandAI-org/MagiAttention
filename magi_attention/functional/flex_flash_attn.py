@@ -1565,7 +1565,11 @@ def flex_flash_attn_func(
                 0 0 0 0 1
     """
 
-    if any(x is not None for x in (bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map)):
+    if (
+        bwd_q_ranges is not None
+        or bwd_k_ranges is not None
+        or bwd_attn_type_map is not None
+    ):
         from .sparse_attention import RangeAttentionWithBackwardLayout
 
         if (

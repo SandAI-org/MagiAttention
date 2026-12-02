@@ -24,8 +24,12 @@ from magi_attention.kernel.cutedsl.ffa_fwd_sm100_index import (
     FFAFwdSm100Index,
     ffa_fwd_sm100_index,
 )
+from magi_attention.kernel.triton import sparse_gqa_packed_attn
+from magi_attention.utils import nvtx
 
-from .sparse_attention import INDEX_SPARSE_TILE_SIZE
+from .flex_flash_attn import flex_flash_attn_func
+from .index_sparse_triton import ffa_sparse_attn_triton_bwd
+from .sparse_attention import INDEX_SPARSE_TILE_SIZE, flex_flash_attn_index_sparse_func
 
 
 def index_map_to_index_sparse_indices(index_map: torch.Tensor) -> torch.Tensor:
@@ -192,3 +196,164 @@ def choose_index_sparse_passes(
     #   weigh the expected cache reuse against the cost of splitting.
     chunk_size = (total_k + default_passes - 1) // default_passes
     return 1 if default_passes > 1 and max_kv_span <= chunk_size else None
+
+
+def sparse_gqa_packed_torch_backend(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_map: torch.Tensor,
+    softmax_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Packed indexed GQA reference: gather selected KV, then SDPA in fp32.
+
+    q          [q_rows, q_tile, hd]
+    k / v      [sk, 1, hd]
+    index_map  [1, q_rows, topk]  (``-1`` = pad)
+
+    ``S = Q @ K^T * scale + bias``, ``LSE = logsumexp(S)``,
+    ``P = exp(S - LSE)``, ``O = P @ V``.
+    """
+    assert k.shape[1] == v.shape[1] == 1 and index_map.shape[0] == 1
+
+    idx = index_map[0]
+    sk = k.shape[0]
+    valid = (idx >= 0) & (idx < sk)
+    safe = idx.long().clamp(0, max(sk - 1, 0))
+    qf = q.float()
+    kf = k[safe, 0].float()
+    vf = v[safe, 0].float()
+
+    attn_bias = torch.zeros(
+        qf.shape[0], 1, idx.shape[-1], dtype=qf.dtype, device=q.device
+    )
+    attn_bias.masked_fill_(~valid[:, None, :], float("-inf"))
+
+    attn_weight = qf @ kf.transpose(-2, -1) * softmax_scale
+    attn_weight = attn_weight + attn_bias
+    lse = attn_weight.logsumexp(dim=-1, keepdim=True)
+    attn_weight = torch.exp(attn_weight - lse)
+    attn_weight = attn_weight.masked_fill(~valid[:, None, :], 0)
+    out = attn_weight @ vf
+    return out.to(q.dtype).contiguous(), lse.squeeze(-1).contiguous()
+
+
+def sparse_gqa_packed_triton_backend(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_map: torch.Tensor,
+    softmax_scale: float,
+    BK_FWD: int,
+    BK_BWD: int,
+    BWD_AUTOTUNE: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if v.shape[-1] != q.shape[-1]:
+        raise ValueError(
+            "Packed Triton DSA sparse backend requires head_dim_v == head_dim; "
+            f"got {v.shape[-1]} vs {q.shape[-1]}"
+        )
+    out, lse_log2 = sparse_gqa_packed_attn(
+        q, k, v, index_map, softmax_scale, BK_FWD, BK_BWD, BWD_AUTOTUNE
+    )
+    return out, lse_log2 * 0.6931471805599453
+
+
+def packed_ffa(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    index_map: torch.Tensor,
+    softmax_scale: float,
+    *,
+    use_index_sparse: bool,
+    triton_backward: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply FFA to packed query tiles and flattened KV rows selected by index_map."""
+    topk = index_map.shape[-1]
+    q_rows = q.shape[0]
+    q_tile_padded = q.shape[1]
+    if topk == 0:
+        out = q.new_zeros(q_rows, q_tile_padded, v.shape[-1])
+        lse = q.new_full((q_rows, q_tile_padded), float("-inf"), dtype=torch.float32)
+        return out, lse
+
+    pack_gqa = q_tile_padded > 1
+
+    if use_index_sparse:
+        with nvtx.record("DSA/index_sparse_convert"):
+            index_sparse_indices = index_map_to_index_sparse_indices(index_map)
+
+        if triton_backward:
+            return ffa_sparse_attn_triton_bwd(
+                q,
+                k,
+                v,
+                index_map,
+                softmax_scale=softmax_scale,
+                pack_gqa=pack_gqa,
+                index_sparse_indices=index_sparse_indices,
+            )
+
+        with nvtx.record("DSA/ffa_index_sparse_forward"):
+            out, meta = flex_flash_attn_index_sparse_func(
+                q,
+                k,
+                v,
+                index_sparse_indices,
+                softmax_scale=softmax_scale,
+                pack_gqa=pack_gqa,
+            )
+        assert meta.lse is not None
+        return out, meta.lse
+
+    ref_block_size = (64, 128) if q_tile_padded <= 64 else (128, 128)
+
+    if triton_backward:
+        return ffa_sparse_attn_triton_bwd(
+            q,
+            k,
+            v,
+            index_map,
+            softmax_scale=softmax_scale,
+            pack_gqa=pack_gqa,
+            ref_block_size=ref_block_size,
+        )
+
+    with nvtx.record("DSA/range_build"):
+        k_idx = index_map.reshape(-1)
+        q_idx = (
+            torch.arange(q_rows, device=q.device, dtype=torch.int32)
+            .view(-1, 1)
+            .expand(q_rows, topk)
+            .reshape(-1)
+        )
+
+        valid_k = (k_idx >= 0) & (k_idx < k.shape[0])
+        q_idx = q_idx[valid_k]
+        k_idx = k_idx[valid_k]
+    if q_idx.numel() == 0:
+        out = q.new_zeros(q_rows, q_tile_padded, v.shape[-1])
+        lse = q.new_full((q_rows, q_tile_padded), float("-inf"), dtype=torch.float32)
+        return out, lse
+
+    with nvtx.record("DSA/ffa_bwd_ranges_forward"):
+        q_ranges = torch.stack((q_idx, q_idx + 1), dim=-1).contiguous()
+        k_ranges = torch.stack((k_idx, k_idx + 1), dim=-1).contiguous()
+        out, meta = flex_flash_attn_func(
+            q,
+            k,
+            v,
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            softmax_scale=softmax_scale,
+            range_merge=True,
+            block_sparse=True,
+            sparse_k_block_size=1,
+            pack_gqa=pack_gqa,
+            ref_block_size=ref_block_size,
+            bwd_q_ranges=q_ranges,
+            bwd_k_ranges=k_ranges,
+        )
+    assert meta.lse is not None
+    return out, meta.lse
