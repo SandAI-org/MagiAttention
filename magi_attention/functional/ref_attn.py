@@ -17,7 +17,7 @@
 import torch
 
 
-def packed_index_attention(
+def packed_index_attn(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,

@@ -85,7 +85,7 @@ class PackedIndexRecompute:
 
 
 @dataclass(frozen=True)
-class MergedAttentionBackward:
+class MergedAttnBackward:
     """Connect this partial to the merge and read its final (out, lse, dout)."""
 
     join: Callable[[torch.Tensor], None]
@@ -108,7 +108,7 @@ class PackedIndexMask:
     valid_prefix: bool = False
     max_kv_span: int | None = None
     recompute: PackedIndexRecompute | None = None
-    merged: MergedAttentionBackward | None = None
+    merged: MergedAttnBackward | None = None
     triton_blocks: tuple[int, int] = (64, 64)
     triton_autotune: bool = True
     output_buffers: tuple[torch.Tensor, torch.Tensor] | None = None

@@ -1657,7 +1657,7 @@ def flex_flash_attn_func(
         or bwd_k_ranges is not None
         or bwd_attn_type_map is not None
     ):
-        from .sparse_attention import RangeAttentionWithBackwardLayout
+        from .sparse_attn import RangeAttnWithBackwardLayout
 
         if (
             q_ranges is None
@@ -1677,7 +1677,7 @@ def flex_flash_attn_func(
         if bwd_attn_type_map is None and attn_type_map is not None:
             raise ValueError("bwd_attn_type_map is required when attn_type_map is set")
 
-        out, lse = RangeAttentionWithBackwardLayout.apply(
+        out, lse = RangeAttnWithBackwardLayout.apply(
             q,
             k,
             v,

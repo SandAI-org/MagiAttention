@@ -65,7 +65,7 @@ def merge_outputs_with_lse(
     lse_t: torch.Tensor,
     use_compiled_lse_merge: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Forward of `MergeAttentionOutputs` that also returns the merged fp32 lse."""
+    """Forward of `MergeAttnOutputs` that also returns the merged fp32 lse."""
     lse_v, lse_t = lse_v.float(), lse_t.float()
     if use_compiled_lse_merge:
         return _compiled_lse_merge_out_lse(out_v, lse_v, out_t, lse_t)
@@ -73,7 +73,7 @@ def merge_outputs_with_lse(
     return correct_attn_out(out_v, lse_v, out_t, lse_t, lse_new), lse_new
 
 
-class MergeAttentionOutputs(torch.autograd.Function):
+class MergeAttnOutputs(torch.autograd.Function):
     """Merge two disjoint-KV attention outputs via LSE-weighted sum.
 
     Forward:
@@ -173,14 +173,12 @@ class _LSEMergeN(torch.autograd.Function):
         return (None, None, *d_outs, *d_lses)
 
 
-def merge_attention_outputs(
+def merge_attn_outputs(
     outs: list[torch.Tensor], lses: list[torch.Tensor], rows: int | None = None
 ) -> torch.Tensor:
     """Merge on the first ``rows`` rows (default: all) of outs[0]; see _LSEMergeN."""
     if len(outs) != len(lses) or not outs:
-        raise ValueError(
-            "merge_attention_outputs needs matching non-empty out / lse lists"
-        )
+        raise ValueError("merge_attn_outputs needs matching non-empty out / lse lists")
     if len(outs) == 1:
         return outs[0]
     V = outs[0].shape[0] if rows is None else int(rows)

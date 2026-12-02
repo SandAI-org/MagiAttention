@@ -967,7 +967,7 @@ class _PackedLSEMerge3(torch.autograd.Function):
         )
 
 
-def merge_partitioned_attention(
+def merge_partitioned_attn(
     out_w: torch.Tensor,
     lse_w: torch.Tensor,
     out_x: torch.Tensor,
@@ -989,16 +989,16 @@ def merge_partitioned_attention(
     rows of non-finite lse -> output 0 (autograd; out_y None = no Y call)."""
     D = out_w.shape[-1]
     if D & (D - 1):
-        raise ValueError(
-            f"merge_partitioned_attention: head_dim {D} must be a power of two"
-        )
+        raise ValueError(f"merge_partitioned_attn: head_dim {D} must be a power of two")
     # the backward writes the packed gradients with the inputs' strides into
     # zeros_like buffers: keep every packed input dense (FFA returns a row
     # slice when the q tile is padded)
     out_x, lse_x = out_x.contiguous(), lse_x.contiguous()
     if out_y is not None:
+        assert lse_y is not None
         out_y, lse_y = out_y.contiguous(), lse_y.contiguous()
     if out_z is not None:
+        assert lse_z is not None
         out_z, lse_z = out_z.contiguous(), lse_z.contiguous()
     return _PackedLSEMerge3.apply(
         out_w,
@@ -1019,7 +1019,7 @@ def merge_partitioned_attention(
     )
 
 
-def merge_partitioned_attention_with_lse(
+def merge_partitioned_attn_with_lse(
     out_w: torch.Tensor,
     lse_w: torch.Tensor,
     out_x: torch.Tensor,
@@ -1036,17 +1036,19 @@ def merge_partitioned_attention_with_lse(
     lse_z: torch.Tensor | None = None,
     zslot: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """merge_partitioned_attention's forward without autograd: new (out, fp32 lse)
+    """merge_partitioned_attn's forward without autograd: new (out, fp32 lse)
     tensors (the final merge of final_out.finish_final)."""
     D = out_w.shape[-1]
     if D & (D - 1):
         raise ValueError(
-            f"merge_partitioned_attention_with_lse: head_dim {D} must be a power of two"
+            f"merge_partitioned_attn_with_lse: head_dim {D} must be a power of two"
         )
     out_x, lse_x = out_x.detach().contiguous(), lse_x.detach().contiguous()
     if out_y is not None:
+        assert lse_y is not None
         out_y, lse_y = out_y.detach().contiguous(), lse_y.detach().contiguous()
     if out_z is not None:
+        assert lse_z is not None
         out_z, lse_z = out_z.detach().contiguous(), lse_z.detach().contiguous()
     out = out_w.detach().clone()
     lse_w = lse_w.detach().float().contiguous()

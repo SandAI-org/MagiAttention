@@ -33,8 +33,8 @@ from magi_attention.utils import nvtx
 
 from ._index_sparse_triton import _ffa_with_triton_backward
 from .flex_flash_attn import _flex_flash_attn_forward, flex_flash_attn_func
-from .ref_attention import packed_index_attention as reference_index_attention
-from .sparse_attention import INDEX_SPARSE_TILE_SIZE
+from .ref_attn import packed_index_attn as reference_index_attn
+from .sparse_attn import INDEX_SPARSE_TILE_SIZE
 
 
 def index_map_to_index_sparse_indices(index_map: torch.Tensor) -> torch.Tensor:
@@ -203,7 +203,7 @@ def choose_index_sparse_passes(
     return 1 if default_passes > 1 and max_kv_span <= chunk_size else None
 
 
-def packed_ffa_attention(
+def packed_ffa_attn(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
@@ -584,7 +584,7 @@ def attend_packed_indices(q, k, v, mask: PackedIndexMask, softmax_scale):
             f"{backend} does not support packed backward policies or row lengths"
         )
     if backend == "torch":
-        return reference_index_attention(q, k, v, mask.indices, softmax_scale)
+        return reference_index_attn(q, k, v, mask.indices, softmax_scale)
     if backend == "triton":
         if v.shape[-1] != q.shape[-1]:
             raise ValueError(
@@ -600,7 +600,7 @@ def attend_packed_indices(q, k, v, mask: PackedIndexMask, softmax_scale):
             mask.triton_autotune,
         )
         return out, lse_log2 * math.log(2)
-    return packed_ffa_attention(
+    return packed_ffa_attn(
         q,
         k,
         v,

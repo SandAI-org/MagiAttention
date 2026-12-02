@@ -28,7 +28,7 @@ from magi_attention.functional.flex_flash_attn import (
 INDEX_SPARSE_TILE_SIZE = 128
 
 
-class RangeAttentionWithBackwardLayout(torch.autograd.Function):
+class RangeAttnWithBackwardLayout(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
