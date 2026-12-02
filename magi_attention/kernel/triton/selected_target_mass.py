@@ -12,24 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Fused Triton kernel for the sparse-stage teacher target (exact_selected_target).
-
-One program per (tile c, KV group g): the tile's query rows are loaded once,
-the selected keys idx[c, g, :] are streamed in blocks straight from K (no
-gathered copy, no [rows, K] logits round trip), the softmax over the selected
-keys is taken per query row in fp32 in two passes (pass 1: online row max and
-row sum; pass 2: recompute the logits, exp, weight each row by
-valid / row_sum, column-sum into out[c, g, :]).  Logits are rounded to the
-input dtype before the fp32 scale, as the eager bmm path does.  Lists and
-key blocks load unmasked when K is a multiple of the block (EVEN_K).  Rows are
-grouped by key head: with one key head per group all the group's query heads
-form one [hpg * M, D] block; with per-head keys each query head is its own
-block.  Output is the unnormalized mass [C, G, K] fp32; the caller normalizes.
-
-On Blackwell selected_target_mass runs the CuTe-DSL tcgen05 kernel of
-selected_target_mass_sm100.py instead when the shape allows it (bf16, D = 128, one
-key head per group, M * hpg <= 128).
-"""
+"""Compute selected-key attention mass for the indexer KL target."""
 import functools
 
 import torch
@@ -200,10 +183,10 @@ def selected_target_mass(
     num_stages: int | None = None,
     fast: bool | None = None,
 ) -> torch.Tensor:
-    """Unnormalized selected-key attention mass [C, G, K] fp32 (see module doc).
+    """Sum selected-key softmax probabilities over valid queries and heads.
 
-    The Triton launch settings, when given, select this kernel over the
-    Blackwell one.
+    Returns FP32 mass of shape [clusters, KV groups, selected keys]. An explicit
+    Triton launch setting selects the Triton implementation.
     """
     triton_cfg = (block_k, num_warps, num_stages, fast)
     sm100 = _load_sm100_kernel() if q_cluster.is_cuda else None

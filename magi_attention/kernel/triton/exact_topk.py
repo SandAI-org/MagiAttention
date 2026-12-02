@@ -300,14 +300,7 @@ _CAND_WARPS = 16  # per 8192 candidates
 
 
 def candidate_cap(k: int) -> int:
-    """Candidate buffer width per row: >= 4k and >= 8192, a power of two.
-
-    The expected candidate count is (1 + alpha) k = 1.5 k, so 4 k leaves a
-    2.7x margin for the count (2 k, the former cap at k = 4096, left 1.33x:
-    8055-8132 of 8192 were observed with spatially smooth scores); the rows
-    with at most cap / 2 candidates (all of them, normally) run the selection
-    on cap / 2 lanes, so the wider buffer costs no time, only memory
-    (4320 x 16384 x 8 B = 566 MB at k = 4096 instead of 283 MB)."""
+    """Reserve a power-of-two candidate buffer with headroom for threshold error."""
     return max(4 * triton.next_power_of_2(k), 8192)
 
 
@@ -320,16 +313,15 @@ def exact_filter_topk_indices(
     debug: dict | None = None,
     threshold_bits: int | None = None,
 ) -> torch.Tensor:
-    """== ``x.topk(k, dim=-1, sorted=False).indices`` for a CUDA fp32 or bf16 [R, S] matrix.
+    """Return unsorted top-k column indices for each row of a CUDA score matrix.
 
-    ``alpha``: candidate over-sampling (expected candidates ~ (1 + alpha) k);
-    a negative value forces the fallback (test hook).  ``cap``: candidate
-    buffer width (default candidate_cap(k)).  ``debug``: receives the
-    per-row thresholds, candidate counts and fallback flags (device tensors,
-    no sync).  ``threshold_bits``: magnitude bits decided by the threshold
-    bisection (31 = the exact m-th largest of the sample; fewer bits take
-    the lower edge of its bucket, a slightly lower threshold, for a cheaper
-    estimate -- the result is exact either way; default DEFAULT_THRESHOLD_BITS).
+    Args:
+        x: FP32 or BF16 scores of shape [rows, keys].
+        k: Number of selected keys per row.
+        alpha: Candidate oversampling factor. Negative values force exact fallback.
+        cap: Optional candidate capacity per row.
+        debug: Optional output dictionary for device-side filter diagnostics.
+        threshold_bits: Number of ordered score bits used to estimate the cutoff.
     """
     if threshold_bits is None:
         threshold_bits = DEFAULT_THRESHOLD_BITS

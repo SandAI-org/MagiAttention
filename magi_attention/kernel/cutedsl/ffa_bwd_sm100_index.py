@@ -2752,6 +2752,48 @@ def _plan_index_sparse_passes(
     return indices, starts, ends - starts
 
 
+def _validate_backward_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    dlse: torch.Tensor | None,
+    index_sparse_indices: torch.Tensor,
+    q_block_size: int,
+) -> None:
+    head_dim = FFABwdSm100Index.head_dim
+    assert (
+        q.shape[-1] == k.shape[-1] == v.shape[-1] == head_dim
+    ), f"only head_dim == {head_dim} is supported"
+    assert q.ndim == k.ndim == v.ndim == 3
+    assert out.shape == dout.shape == q.shape
+    assert q.dtype in (torch.float16, torch.bfloat16)
+    assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype
+    assert all(
+        t.device == q.device for t in (k, v, out, dout, lse, index_sparse_indices)
+    )
+    assert lse.shape == (q.shape[0], q.shape[1]) and lse.dtype == torch.float32
+    assert lse.stride(-1) == 1
+    if dlse is not None:
+        assert dlse.shape == lse.shape and dlse.dtype == torch.float32
+        assert dlse.device == q.device
+    total_q, num_head, _ = q.shape
+    num_head_kv = v.shape[1]
+    assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
+    assert q_block_size >= 1
+    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
+    assert index_sparse_indices.dtype == torch.int32
+    assert index_sparse_indices.ndim == 3 and index_sparse_indices.shape[:2] == (
+        num_q_blocks,
+        num_head_kv,
+    ), (
+        f"index_sparse_indices must be (num_q_blocks={num_q_blocks}, "
+        f"num_heads_kv={num_head_kv}, topk), got {tuple(index_sparse_indices.shape)}"
+    )
+
+
 def ffa_bwd_sm100_index(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2808,22 +2850,13 @@ def ffa_bwd_sm100_index(
     Returns:
         A tuple of (dQ, dK, dV) with the same shapes and dtypes as q, k, v.
     """
-    head_dim = FFABwdSm100Index.head_dim
-    assert (
-        q.shape[-1] == k.shape[-1] == v.shape[-1] == head_dim
-    ), f"only head_dim == {head_dim} is supported"
-    assert q.ndim == k.ndim == v.ndim == 3
-    assert out.shape == dout.shape == q.shape
-    assert q.dtype in (torch.float16, torch.bfloat16)
-    assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype
-    assert all(
-        t.device == q.device for t in (k, v, out, dout, lse, index_sparse_indices)
+    if q_block_size is None:
+        q_block_size = tile_m
+    _validate_backward_inputs(
+        q, k, v, out, dout, lse, dlse, index_sparse_indices, q_block_size
     )
-    assert lse.shape == (q.shape[0], q.shape[1]) and lse.dtype == torch.float32
-    assert lse.stride(-1) == 1
+    head_dim = FFABwdSm100Index.head_dim
     if dlse is not None:
-        assert dlse.shape == lse.shape and dlse.dtype == torch.float32
-        assert dlse.device == q.device
         dlse = dlse.contiguous()
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
@@ -2833,21 +2866,8 @@ def ffa_bwd_sm100_index(
     ]
     total_q, num_head, _ = q.shape
     total_k, num_head_kv, _ = v.shape
-    assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
     qhead_per_kvhead = num_head // num_head_kv
-    if q_block_size is None:
-        q_block_size = tile_m
-    assert q_block_size >= 1
     num_q_tiles = (total_q + tile_m - 1) // tile_m
-    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
-    assert index_sparse_indices.dtype == torch.int32
-    assert index_sparse_indices.ndim == 3 and index_sparse_indices.shape[:2] == (
-        num_q_blocks,
-        num_head_kv,
-    ), (
-        f"index_sparse_indices must be (num_q_blocks={num_q_blocks}, "
-        f"num_heads_kv={num_head_kv}, topk), got {tuple(index_sparse_indices.shape)}"
-    )
     device = q.device
     index_sparse_lengths = normalize_index_sparse_lengths(
         index_sparse_indices, index_sparse_lengths, device

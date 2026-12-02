@@ -12,29 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Selected-key target mass on Blackwell (CuTe-DSL, tcgen05).
-
-Same contract as the Triton selected_target_mass: for tile c and KV group
-g, the sum over the tile's valid queries and the group's query heads of the
-softmax over the selected keys idx[c, g, :] of q . k_j / sqrt(D) (logits
-rounded to bf16, then scaled in fp32) -> the unnormalized mass [C, G, K] fp32.
-
-One persistent CTA walks (tile, group) items; the M * hpg query rows of an
-item form one 128-row MMA tile (rows past M * hpg are zero), the selected keys
-stream through 128-key tiles:
-
-* warps 8..11 gather the item's Q rows and the selected K rows (cp.async,
-  SW128 layout, ``kv_stage``-deep ring);
-* warp 12 issues the UMMAs: pass 1 S = Q K^T, pass 2 S^T = K Q^T (the same
-  K tiles in reverse pair order, still in L2), into two TMEM accumulators;
-* warps 0..3 / 4..7 take the even / odd key tiles: pass 1 the online row max
-  and row sum, pass 2 the per-key column sums of exp(s - lse) of the valid
-  rows, written to the output.
-
-Requirements (selected_target_mass_sm100_supported): bf16 q / k, D = 128, one
-key head per group (k [S, G, D]), M * hpg <= 128, real key ids in idx.  With K
-a multiple of 256 the gather and both passes run unpredicated.
-"""
+"""Accumulate selected-key softmax mass over valid queries and grouped heads on SM100."""
 
 import math
 from typing import Optional, Tuple
