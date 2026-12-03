@@ -1633,9 +1633,9 @@ def cp_async_bulk_prefetch_l2(
     )
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Shared-memory helpers (from smem_ops)
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 @dsl_user_op
@@ -1669,9 +1669,9 @@ def u32_eq(a: Int32, b: Int32, *, loc=None, ip=None) -> Boolean:
     return Boolean(a == b)
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Float <-> Ordered uint conversion (DSL)
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 @dsl_user_op
@@ -1688,9 +1688,9 @@ def float_to_ordered(val: Float32, *, loc=None, ip=None) -> Int32:
     return bits ^ (sign_mask | Int32(0x80000000))
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # BFloat16 <-> Ordered uint16 conversion (DSL)
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 @dsl_user_op
@@ -1716,9 +1716,9 @@ def int16_zext_to_int32(val: Int16, *, loc=None, ip=None) -> Int32:
     )
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Vectorized GMEM -> SMEM load helpers
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 VEC_BF16 = 8
 VEC_FP32 = 4
@@ -1804,66 +1804,19 @@ def vec_load_fp32_to_ordered32(
         smem_tensor[smem_base + Int32(j_val)] = ordered
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # GMEM synchronization primitives
-# ---------------------------------------------------------------------------
-
-
-@dsl_user_op
-def cp_async_16_pred(
-    dst_smem: Int32,
-    src_gmem: Int64,
-    valid: Boolean,
-    imm_off: int = 0,
-    *,
-    loc=None,
-    ip=None,
-) -> None:
-    """16-byte cp.async; zero-fills the destination when ``valid`` is false."""
-    llvm.inline_asm(
-        None,
-        [
-            Int32(dst_smem).ir_value(loc=loc, ip=ip),
-            Int64(src_gmem).ir_value(loc=loc, ip=ip),
-            Int32(valid).ir_value(loc=loc, ip=ip),
-        ],
-        "{\n\t"
-        ".reg .pred p;\n\t"
-        "setp.eq.b32 p, $2, 0;\n\t"
-        f"cp.async.cg.shared.global [$0 + {imm_off}], [$1], 16, p;\n\t"
-        "}",
-        "r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-
-
-@dsl_user_op
-def cp_async_16_unpred(
-    dst_smem: Int32, src_gmem: Int64, imm_off: int = 0, *, loc=None, ip=None
-) -> None:
-    llvm.inline_asm(
-        None,
-        [
-            Int32(dst_smem).ir_value(loc=loc, ip=ip),
-            Int64(src_gmem).ir_value(loc=loc, ip=ip),
-        ],
-        f"cp.async.cg.shared.global [$0 + {imm_off}], [$1], 16;",
-        "r,l",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
+# ====================================================================
+# gmem_ld_acquire / gmem_red_release are prefixed so they do not shadow the
+# pointer-based ld_acquire / red_release barrier helpers above.
+#
+# cute.arch.load / store / atomic_* get the raw LLVM pointer: they normalize a
+# cute pointer through `to_llvm_ptr`, which the CUDA 13 build of CuTeDSL does
+# not provide.
 
 
 @dsl_user_op
 def gmem_ld_acquire(tensor: cute.Tensor, idx: Int32, *, loc=None, ip=None) -> Int32:
-    """Load a tensor element with device-scope acquire semantics."""
     ptr = elem_pointer(tensor, idx, loc=loc, ip=ip)
     return cute.arch.load(
         ptr.llvm_ptr, Int32, sem="acquire", scope="gpu", loc=loc, ip=ip

@@ -63,11 +63,12 @@ class FFABwdDSink:
         mdSink: cute.Tensor,  # (n_sink, num_head) fp32, arbitrary strides
         mPartial: cute.Tensor,  # (num_m_blocks, n_sink, num_head) fp32
         mCounter: cute.Tensor,  # (num_head,) int32, initially zero
+        mdLSE: Optional[cute.Tensor],  # same shape as mLSE
         stream: cuda.CUstream = None,
     ):
         # Cover every query row once, independent of attention ranges.
         grid = (cute.ceil_div(mO.shape[0], self.tile_m), mO.shape[1], 1)
-        self.kernel(mO, mdO, mLSE, mSink, mdSink, mPartial, mCounter).launch(
+        self.kernel(mO, mdO, mLSE, mSink, mdSink, mPartial, mCounter, mdLSE).launch(
             grid=grid, block=[self.tile_m, 1, 1], stream=stream
         )
 
@@ -97,6 +98,7 @@ class FFABwdDSink:
         mdSink: cute.Tensor,
         mPartial: cute.Tensor,
         mCounter: cute.Tensor,
+        mdLSE: Optional[cute.Tensor],
     ):
         tidx = cute.arch.thread_idx()[0]
         m_block, head_idx = cute.arch.block_idx()[0], cute.arch.block_idx()[1]
@@ -129,6 +131,10 @@ class FFABwdDSink:
                     cute.autovec_copy(gdO_vec, rdO)
                     for elem_idx in cutlass.range(self.vec_elems, unroll_full=True):
                         delta += Float32(rO[elem_idx]) * Float32(rdO[elem_idx])
+
+                if cutlass.const_expr(mdLSE is not None):
+                    assert mdLSE is not None
+                    delta -= Float32(mdLSE[row, head_idx])
 
         for sink_idx in cutlass.range(n_sink):
             row_grad = Float32(0.0)
@@ -172,8 +178,8 @@ class FFABwdDSink:
 _COMPILE_CACHE = get_jit_cache("bwd_dsink")
 
 
-def _compile_bwd_dsink(o_torch_dtype: torch.dtype, head_dim_v: int):
-    cache_key = (o_torch_dtype, head_dim_v)
+def _compile_bwd_dsink(o_torch_dtype: torch.dtype, head_dim_v: int, has_dlse: bool):
+    cache_key = (o_torch_dtype, head_dim_v, has_dlse)
     cache = _COMPILE_CACHE
     if cache_key not in cache:
         o_dtype = to_cute_dtype(o_torch_dtype)
@@ -206,6 +212,7 @@ def _compile_bwd_dsink(o_torch_dtype: torch.dtype, head_dim_v: int):
             mdSink,
             mPartial,
             mCounter,
+            mLSE if has_dlse else None,
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
@@ -218,6 +225,8 @@ def bwd_dsink(
     lse: torch.Tensor,
     sink: torch.Tensor,
     dsink: Optional[torch.Tensor] = None,
+    *,
+    dlse: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute FP32 sink gradients of shape ``[n_sink, num_head]``.
 
@@ -226,7 +235,7 @@ def bwd_dsink(
     ``sink`` is FP32 ``[n_sink, num_head]`` with any ``n_sink``. Rows with
     ``lse == -inf`` contribute zero and their ``out``/``dout`` are not read.
     A head whose sink logits are all ``-inf`` gets a zero gradient. A supplied
-    ``dsink`` is overwritten.
+    ``dsink`` is overwritten. An optional ``dlse`` has the same layout as ``lse``.
     """
     total_q, num_head, head_dim_v = out.shape
     n_sink = sink.shape[0]
@@ -255,6 +264,15 @@ def bwd_dsink(
     counter = torch.zeros(
         num_head if num_m_blocks > 1 else 0, dtype=torch.int32, device=out.device
     )
-    compiled = _compile_bwd_dsink(out.dtype, head_dim_v)
-    compiled(out, dout, lse, sink, dsink, partial, counter)
+    compiled = _compile_bwd_dsink(out.dtype, head_dim_v, dlse is not None)
+    compiled(
+        out,
+        dout,
+        lse,
+        sink,
+        dsink,
+        partial,
+        counter,
+        dlse.contiguous() if dlse is not None else None,
+    )
     return dsink

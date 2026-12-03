@@ -920,11 +920,13 @@ def _flex_flash_attn_bwd(
     dsink: torch.Tensor | None = None,
     sm_margin: int = 0,
     cat_gqa: bool = False,
+    dlse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Backward pass for FlexFlashAttention.
 
     Args:
         sink: the forward's ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
+        dlse: optional FP32 adjoint of the natural-log LSE, with the same shape.
         dsink: optional fp32 ``[n_sink, num_head]`` buffer, overwritten.
         bwd_pack_factor: number of q heads of one kv head that share the rows
             of one Q tile; with fewer than ``qhead_per_kvhead`` the tile also
@@ -1322,16 +1324,24 @@ def _flex_flash_attn_bwd(
     else:
         validate_tensor(dv, "dv", v.shape, dv_dtype, device)
 
+    if dlse is not None:
+        validate_tensor(dlse, "dlse", lse.shape, torch.float32, device)
+        dlse = dlse.contiguous()
+
     if sink is None:
         dsink = None
     else:
         lse_rows = lse if has_ranges else lse.transpose(1, 2).reshape(-1, num_head)
+        dlse_rows = dlse
+        if dlse is not None and not has_ranges:
+            dlse_rows = dlse.transpose(1, 2).reshape(-1, num_head)
         dsink = bwd_dsink(
             out.reshape(-1, num_head, head_dim_v),
             dout.reshape(-1, num_head, head_dim_v),
             lse_rows,
             sink.float(),
             dsink=dsink,
+            dlse=dlse_rows,
         )
 
     if total_q == 0 or total_k == 0:
@@ -1530,7 +1540,7 @@ def _flex_flash_attn_bwd(
         dq_accum if direct_dq_init or pre_post_q_ranges is None else None,
         cu_seqlens_q,
         None,  # seqused_q
-        None,  # dlse
+        dlse,
         dtype,
         head_dim,
         head_dim_v,
@@ -2010,6 +2020,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         return_lse: bool = True,
         cat_gqa: bool = False,
         bwd_pack_factor: int = 1,
+        lse_requires_grad: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         mask_types = normalize_mask_types(mask_types)
         flex_attn_args = flex_attn_args or TorchFlexAttnArgs()
@@ -2083,11 +2094,13 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             flex_attn_args.drop_aux_tensors() if flex_attn_args is not None else None
         )
         ctx.set_materialize_grads(False)
+        if lse is not None and not lse_requires_grad:
+            ctx.mark_non_differentiable(lse)
 
         return out, lse, max_logits
 
     @staticmethod
-    def backward(ctx, dout, *args):  # pragma: no cover
+    def backward(ctx, dout, dlse, _dmax_logits):  # pragma: no cover
         (
             q,
             k,
@@ -2140,12 +2153,13 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dq_type=q.dtype,
             dk_type=k.dtype,
             dv_type=v.dtype,
+            dlse=dlse,
         )
 
         if dsink is not None:
             dsink = dsink.to(sink.dtype)
         # NOTE: `sink` is the 11th positional input of `forward`
-        return dq, dk, dv, *((None,) * 7), dsink, *((None,) * 13)
+        return dq, dk, dv, *((None,) * 7), dsink, *((None,) * 14)
 
 
 def flex_flash_attn_func(
@@ -2174,6 +2188,7 @@ def flex_flash_attn_func(
     return_lse: bool = True,
     cat_gqa: bool = False,
     bwd_pack_factor: int = 1,
+    lse_requires_grad: bool = False,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """Flex-flash-attention interface (dense / ranges).
 
@@ -2290,7 +2305,13 @@ def flex_flash_attn_func(
     return_lse: if False, return only O and any requested max logits in the
         forward metadata. Backward, atomic merges and hole filling still
         retain the LSE they consume.
+
+    lse_requires_grad: differentiate the returned FP32 log-sum-exp.
+        Requires return_lse=True.
     """
+    if lse_requires_grad and not return_lse:
+        raise ValueError("lse_requires_grad requires return_lse=True")
+
     # Backward uses LSE even when the caller only requests the attention output.
     needs_lse = return_lse or (
         torch.is_grad_enabled()
@@ -2321,6 +2342,7 @@ def flex_flash_attn_func(
         needs_lse,
         cat_gqa,
         bwd_pack_factor,
+        lse_requires_grad,
     )
 
     return out, AttnForwardMeta(lse=lse if return_lse else None, max_logits=max_logits)

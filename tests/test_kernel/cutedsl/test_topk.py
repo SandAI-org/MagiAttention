@@ -27,7 +27,7 @@ from itertools import product
 import torch
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl.selection.radix_topk import cutedsl_topk
+from magi_attention.kernel.cutedsl.topk import cutedsl_topk
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close, assert_equal
 

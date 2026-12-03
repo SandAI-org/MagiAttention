@@ -68,6 +68,7 @@ void run_flash_bwd_pre_process(Flash_bwd_params& params, cudaStream_t stream) {
       static_cast<float*>(params.softmax_lse_ptr),
       {params.total_q, params.h_qo}, // shape_LSE: [sq, nhq]
       {params.h_qo, _1{}}, // stride_LSE: [nhq, 1]
+      params.dlse_ptr, // optional contiguous [sq, nhq]
       // LSE_log2
       static_cast<float*>(params.softmax_lse_log2_ptr),
       {_1{}, _4{}, params.total_q_rounded * 4}, // stride_LSE_log2: [1, 4, sq_rounded*4]

@@ -30,11 +30,7 @@ from itertools import product
 import torch
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl.selection.streaming_topk import (
-    MAX_K,
-    MAX_N,
-    cutedsl_topk_stream,
-)
+from magi_attention.kernel.cutedsl.topk_stream import MAX_K, MAX_N, cutedsl_topk_stream
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close, assert_equal
 

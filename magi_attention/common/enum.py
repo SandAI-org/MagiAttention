@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
 from enum import Enum
-from typing import ClassVar, Literal, TypeAlias
+from typing import Literal, TypeAlias
 
 import torch
 
@@ -23,18 +22,6 @@ GroupReduceOp: TypeAlias = Literal["sum", "avg", "lse"]
 OutMaybeWithLSE: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 AttnSinkLayout: TypeAlias = Literal["sh", "shd", "ssh"]
-
-
-@dataclass(frozen=True)
-class _AttnSinkLayoutKeys:
-    __slots__ = ()
-
-    sh: ClassVar[Literal["sh"]] = "sh"
-    shd: ClassVar[Literal["shd"]] = "shd"
-    ssh: ClassVar[Literal["ssh"]] = "ssh"
-
-
-SINK_LAYOUT = _AttnSinkLayoutKeys()
 
 
 class AttnType(Enum):

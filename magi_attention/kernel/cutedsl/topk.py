@@ -50,16 +50,18 @@ from cutlass import BFloat16, Boolean, Float32, Int16, Int32, Int64, const_expr
 from quack.compile_utils import make_fake_tensor
 from quack.utils import elem_pointer, store_shared_remote
 
-from magi_attention.kernel.cutedsl.cutedsl_utils import (
+from magi_attention.utils import nvtx
+
+from .cutedsl_utils import (
     VEC_BF16,
     VEC_FP32,
     bf16_to_ordered16,
     float_to_ordered,
     gmem_atomic_add_relaxed,
 )
-from magi_attention.kernel.cutedsl.cutedsl_utils import gmem_ld_acquire as ld_acquire
-from magi_attention.kernel.cutedsl.cutedsl_utils import gmem_red_release as red_release
-from magi_attention.kernel.cutedsl.cutedsl_utils import (
+from .cutedsl_utils import gmem_ld_acquire as ld_acquire
+from .cutedsl_utils import gmem_red_release as red_release
+from .cutedsl_utils import (
     gmem_store_cs_i32,
     int16_zext_to_int32,
     st_release,
@@ -69,12 +71,11 @@ from magi_attention.kernel.cutedsl.cutedsl_utils import (
     vec_load_bf16_to_ordered16,
     vec_load_fp32_to_ordered32,
 )
-from magi_attention.kernel.cutedsl.dsl_compat import SmemAllocator
-from magi_attention.utils import nvtx
+from .dsl_compat import SmemAllocator
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Constants
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 RADIX = 256
 BLOCK_THREADS = 1024
@@ -109,9 +110,9 @@ SCAN_TOTAL = 2 * SCAN_WARPS
 SCAN_BASE = SCAN_TOTAL + 2
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Common radix routines
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 @cute.jit
@@ -268,9 +269,9 @@ def _compute_smem_cap(is_bf16: bool) -> int:
     return avail // elem_bytes
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Unified RadixTopK kernel
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 class RadixTopK:
@@ -843,9 +844,9 @@ class RadixTopK:
             )
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Compilation
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 _compiled_cache: dict[tuple[bool, bool], object] = {}
 
@@ -894,9 +895,9 @@ def _compile(is_bf16: bool, is_multi_cta: bool):
     return compiled
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Python entry: cute_topk (internal)
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 def _get_num_sms() -> int:
@@ -1037,9 +1038,9 @@ def _cute_topk_indices(
     return out_indices.to(out_dtype).reshape(out_shape)
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Public API
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 def cutedsl_topk(

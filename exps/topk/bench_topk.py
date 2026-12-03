@@ -40,30 +40,30 @@ from typing import Any, NamedTuple, Optional
 
 import torch
 
-from magi_attention.kernel.cutedsl.selection.radix_topk import cutedsl_topk
-from magi_attention.kernel.cutedsl.selection.streaming_topk import cutedsl_topk_stream
+from magi_attention.kernel.cutedsl.topk import cutedsl_topk
+from magi_attention.kernel.cutedsl.topk_stream import cutedsl_topk_stream
 
 # ---------------------------------------------------------------------------
 # Backend dispatch helpers (all return indices only)
 # ---------------------------------------------------------------------------
 
 
-def _torch_topk_fn(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
+def _torch_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
     return torch.topk(x, k, dim=-1, sorted=sorted).indices
 
 
-def _cutedsl_topk_fn(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
+def _radix_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
     return cutedsl_topk(x, k, sorted=sorted)
 
 
-def _cutedsl_stream_topk_fn(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
+def _streaming_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
     return cutedsl_topk_stream(x, k, sorted=sorted)
 
 
 BACKENDS = {
-    "torch": _torch_topk_fn,
-    "cutedsl": _cutedsl_topk_fn,
-    "cutedsl_stream": _cutedsl_stream_topk_fn,
+    "torch": _torch_topk,
+    "cutedsl": _radix_topk,
+    "cutedsl_stream": _streaming_topk,
 }
 
 

@@ -38,7 +38,9 @@ from cutlass import Int32, Int64, const_expr
 from cutlass.cutlass_dsl import T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 
-from magi_attention.kernel.cutedsl.cutedsl_utils import (
+from magi_attention.utils import nvtx
+
+from .cutedsl_utils import (
     _asm,
     cp_async_16_zfill,
     cp_async_bulk_g2s,
@@ -58,12 +60,11 @@ from magi_attention.kernel.cutedsl.cutedsl_utils import (
     st_global_b64,
     st_shared_b32,
 )
-from magi_attention.kernel.cutedsl.dsl_compat import SmemAllocator
-from magi_attention.utils import nvtx
+from .dsl_compat import SmemAllocator
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Streaming layout and supported bounds
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 # Each ring stage holds one 8 KiB tile of 16-bit elements.
 TILE_ELEMS = 4096
@@ -87,9 +88,9 @@ INDEX_SEGMENTS = 32
 MAX_K = CAND_CAPACITY - ROUND_ELEMS
 MAX_N = INDEX_SEGMENTS * INDEX_SEGMENT_ELEMS
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # PTX helpers
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 def _cmp_nibble(op: str, ty: str):
@@ -152,9 +153,9 @@ def to_key_x2(w: Int32, *, loc=None, ip=None) -> Int32:
     )
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Kernel
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 # Shared-storage layouts: 256 key-byte bins and an unused sink, padded to 16 B.
 HIST_BINS = 256
@@ -1166,9 +1167,9 @@ class StreamTopK:
         return total
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Host entry
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 _compiled_cache: dict[tuple, Any] = {}
 
@@ -1225,9 +1226,9 @@ def stream_topk_indices(
     return out
 
 
-# ---------------------------------------------------------------------------
+# ====================================================================
 # Public API
-# ---------------------------------------------------------------------------
+# ====================================================================
 
 
 def cutedsl_topk_stream(
