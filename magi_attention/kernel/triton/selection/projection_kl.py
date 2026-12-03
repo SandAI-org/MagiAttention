@@ -14,6 +14,7 @@
 
 """Compute selected KL and projection gradients over ragged query and key rows."""
 
+from typing import TypeAlias
 
 import torch
 import triton
@@ -365,10 +366,20 @@ def packed_weight_gradients(
     return dwq, dwk, dwq2, dwk2
 
 
-def make_grad_layout(plan, device):
+PackedProjectionGradLayout: TypeAlias = tuple[
+    torch.Tensor,
+    torch.Tensor,
+    tuple[tuple[torch.Tensor, int], tuple[torch.Tensor, int]],
+]
+
+
+def make_grad_layout(
+    plan: RaggedPools, device: torch.device
+) -> PackedProjectionGradLayout:
+    """Build panel indices and packed Q/K projection reduction tables."""
     cumulative = 0
-    pids = []
-    parts = []
+    pids: list[torch.Tensor] = []
+    parts: list[tuple[int, int, int]] = []
     for r, n in zip(plan.rows, plan.keys, strict=True):
         count = triton.cdiv(n, plan.panel_width)
         parts.append((cumulative, count, r))
