@@ -14,6 +14,7 @@
 
 import unittest
 from collections.abc import Callable
+from functools import partial
 
 import torch
 
@@ -93,6 +94,22 @@ class TestNativeLSEGrad(_LSEGradientChecks):
     def test_output_and_lse_with_sink(self) -> None:
         self.check_lse_gradient(
             native_ffa,
+            use_sink=True,
+            include_out_gradient=True,
+        )
+
+    def test_separate_backward_ranges_with_lse_gradient(self) -> None:
+        self.check_lse_gradient(
+            partial(
+                native_ffa,
+                bwd_q_ranges=torch.tensor(
+                    [[0, 33], [0, 33]], dtype=torch.int32, device="cuda"
+                ),
+                bwd_k_ranges=torch.tensor(
+                    [[0, 23], [23, 47]], dtype=torch.int32, device="cuda"
+                ),
+                range_merge=True,
+            ),
             use_sink=True,
             include_out_gradient=True,
         )

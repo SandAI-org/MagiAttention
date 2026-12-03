@@ -815,6 +815,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         inner_indices_cnt: int = 0,
         sparse_k_block_size: int = 1,
         lse_requires_grad: bool = False,
+        bwd_q_ranges: torch.Tensor | None = None,
+        bwd_k_ranges: torch.Tensor | None = None,
+        bwd_attn_type_map: torch.Tensor | None = None,
     ):
         ctx.set_materialize_grads(False)
         softmax_scale = (
@@ -848,6 +851,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         # ---- FA4 backend fast path ---- #
         if (
             not lse_requires_grad
+            and bwd_q_ranges is None
             and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
         ):
             q_ranges_list = q_ranges.cpu().tolist()
@@ -963,7 +967,15 @@ class FlexFlashAttnFunc(torch.autograd.Function):
 
         if not lse_requires_grad:
             ctx.mark_non_differentiable(lse)
-        save_merge_info = (bwd_inner_loop_k is True) and range_merge
+        if bwd_q_ranges is not None:
+            q_ranges, k_ranges, attn_type_map = (
+                bwd_q_ranges,
+                bwd_k_ranges,
+                bwd_attn_type_map,
+            )
+        save_merge_info = (
+            bwd_q_ranges is None and bwd_inner_loop_k is True and range_merge
+        )
 
         tensors_to_save = [
             # 1. Base Tensors
@@ -1063,6 +1075,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
                 None,  # inner_indices_cnt
                 None,  # sparse_k_block_size
                 None,  # lse_requires_grad
+                None,  # bwd_q_ranges
+                None,  # bwd_k_ranges
+                None,  # bwd_attn_type_map
             )
 
         # ---- FFA (native) backend backward ---- #
@@ -1272,6 +1287,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             None,  # inner_indices_cnt
             None,  # sparse_k_block_size
             None,  # lse_requires_grad
+            None,  # bwd_q_ranges
+            None,  # bwd_k_ranges
+            None,  # bwd_attn_type_map
         )
 
 
@@ -1309,6 +1327,9 @@ def flex_flash_attn_func(
     swap_bwd_qk_loop: bool | None = None,
     return_max_logits: bool = False,
     lse_requires_grad: bool = False,
+    bwd_q_ranges: torch.Tensor | None = None,
+    bwd_k_ranges: torch.Tensor | None = None,
+    bwd_attn_type_map: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """
     An interface similar to flash attention that doesn't require distributed environment, dispatch or undispatch.
@@ -1345,8 +1366,9 @@ def flex_flash_attn_func(
             ``sparse_k_block_size`` tokens). When ``sparse_k_block_size >= 128``, inner KV loads use TMA 2D;
             when ``sparse_k_block_size < 128``, inner KV loads use CpAsync scatter with per-token
             gather. Both paths are correct; TMA 2D is faster for large contiguous blocks.
-            For ``block_sparse``: auto-derived from the uniform k_range size if left at
-            default. When k_range_size >= 128, inner loads use TMA 2D for best perf.
+            For ``block_sparse``: with a shared range layout, the default is inferred
+            from the uniform K range size. With separate backward ranges, the default
+            of 1 uses scatter loads because the two layouts can have different widths.
             Not compatible with ``swap_ab``.
 
         max_seqlen_q (int | None, optional): Maximum sequence length for query. Defaults to ``None``.
@@ -1425,6 +1447,15 @@ def flex_flash_attn_func(
             Whether to automatically merge k_ranges for the same q_range. Defaults to ``False``.
             **Note:** This flag is useful for sparse attention scenarios but still under development.
 
+        bwd_q_ranges (torch.Tensor, optional):
+            Query ranges for a separate backward traversal. Together with
+            ``bwd_k_ranges`` and ``bwd_attn_type_map``, these must describe the
+            same mask as the forward ranges. A separate layout selects native FFA.
+        bwd_k_ranges (torch.Tensor, optional):
+            Key ranges paired with ``bwd_q_ranges``.
+        bwd_attn_type_map (torch.Tensor, optional):
+            Mask type per backward range. Required if the forward type map is set.
+
         swap_ab (bool, optional): Whether to swap the order of A and B operands for the matmul operation
             (i.e. transpose `C=A x B^T` to `C^T= B x A^T`) in attention forward passes. Defaults to ``False``.
             **Not compatible with sparse attention** (``block_sparse`` or ``index_sparse``).
@@ -1445,9 +1476,8 @@ def flex_flash_attn_func(
             Whether to enable sparse load mode for optimizing performance when k_range size is small (< 64).
             Automatically enables ``range_merge``. Defaults to ``False``.
             Mutually exclusive with ``index_sparse_indices``.
-            When enabled, ``sparse_k_block_size`` is auto-set to ``tile_N`` (128)
-            so that inner KV loads use TMA 2D — without this, the kernel falls back to CpAsync
-            scatter load with ~40% performance loss.
+            Uniform inner ranges at least one K tile wide can use TMA 2D loads.
+            Smaller blocks use CpAsync scatter loads.
             **Contract:** all k_ranges (and, for ``swap_bwd_qk_loop=False`` backward, all q_ranges)
             must have one uniform size — the kernel relies on it for O(1) cursor seeks.
             Block-mask generated ranges satisfy this by construction; it is verified when
@@ -1616,15 +1646,12 @@ def flex_flash_attn_func(
             "load modes that are incompatible with the swapped matmul layout."
         )
         # BlockSparse uses the same sparse_k_block_size mechanism as IndexSparse to
-        # tell the kernel that inner KV tiles are contiguous (KBlockSize >= kBlockN
-        # → TMA 2D load). When sparse_k_block_size is left at default (1), derive it
-        # from the actual k_ranges uniform size. If the k_range size >= kBlockN,
-        # the kernel uses TMA 2D; otherwise it falls back to CpAsync scatter.
+        # tell the kernel whether inner tiles can use contiguous TMA loads.
+        # With separate layouts, the forward range widths cannot be used to
+        # infer the backward contiguity or the backward tile schedule.
         assert k_ranges is not None, "block_sparse requires k_ranges"
-        if sparse_k_block_size <= 1:
-            k_sizes = k_ranges[:, 1] - k_ranges[:, 0]
-            _bs_k_size = k_sizes[0].item()
-            sparse_k_block_size = _bs_k_size
+        if sparse_k_block_size <= 1 and bwd_q_ranges is None:
+            sparse_k_block_size = (k_ranges[0, 1] - k_ranges[0, 0]).item()
 
         assert (
             sparse_k_block_size >= 1
@@ -1641,7 +1668,7 @@ def flex_flash_attn_func(
                     stacklevel=2,
                 )
 
-        if max_outer_range_width is None:
+        if max_outer_range_width is None and bwd_q_ranges is None:
             max_outer_range_width = q_block_size
 
     # ── index_sparse_indices direct path: kernel reads indices directly ──
@@ -1701,8 +1728,29 @@ def flex_flash_attn_func(
         bwd_inner_loop_k is True and deterministic
     ), "Deterministic mode is not supported when bwd_inner_loop_k is True."
 
+    if (bwd_q_ranges is None) != (bwd_k_ranges is None):
+        raise ValueError("bwd_q_ranges and bwd_k_ranges must be provided together")
+    if bwd_q_ranges is None:
+        if bwd_attn_type_map is not None:
+            raise ValueError("bwd_attn_type_map requires backward Q and K ranges")
+    else:
+        assert bwd_k_ranges is not None
+        if q_ranges is None or k_ranges is None or index_sparse:
+            raise ValueError(
+                "A separate backward layout requires an attention range mask"
+            )
+        if bwd_q_ranges.shape != bwd_k_ranges.shape:
+            raise ValueError("Backward Q and K ranges must have the same shape")
+        if bwd_attn_type_map is None and attn_type_map is not None:
+            raise ValueError("bwd_attn_type_map is required when attn_type_map is set")
+        if bwd_attn_type_map is not None and bwd_attn_type_map.shape != (
+            bwd_q_ranges.size(0),
+        ):
+            raise ValueError("bwd_attn_type_map must have one entry per backward range")
+
     if (
         not lse_requires_grad
+        and bwd_q_ranges is None
         and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
     ):
         check_fa4_installation()
@@ -1813,5 +1861,8 @@ def flex_flash_attn_func(
         inner_indices_cnt,
         sparse_k_block_size,
         lse_requires_grad,
+        bwd_q_ranges,
+        bwd_k_ranges,
+        bwd_attn_type_map,
     )
     return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
