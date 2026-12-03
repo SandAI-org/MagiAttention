@@ -24,6 +24,7 @@ import torch.distributed as dist
 import magi_attention.magi_attn_comm_symm as symm
 from magi_attention import env
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
+from magi_attention.common.enum import GroupReduceOp
 from magi_attention.magi_attn_ext import KernelBarrier
 
 from ._config import GrpCollConfig
@@ -213,6 +214,30 @@ class SymmGrpCollBuffer:
         self._buffer.destroy()
         self._plan_cache.clear()
 
+    def _ensure_handle_subcache(
+        self, handle: GrpCollSymmHandle
+    ) -> dict[tuple[Any, ...], symm.TransferPlan]:
+        handle_id = id(handle)
+        entry = self._plan_cache.get(handle_id)
+        if entry is not None and entry[0]() is handle:
+            return entry[1]
+
+        sub_cache: dict[tuple[Any, ...], symm.TransferPlan] = {}
+
+        def _evict_dead_handle(
+            dead_ref: weakref.ReferenceType[GrpCollSymmHandle],
+            hid: int = handle_id,
+        ) -> None:
+            cur = self._plan_cache.get(hid)
+            if cur is not None and cur[0] is dead_ref:
+                self._plan_cache.pop(hid, None)
+
+        self._plan_cache[handle_id] = (
+            weakref.ref(handle, _evict_dead_handle),
+            sub_cache,
+        )
+        return sub_cache
+
     def _get_or_compile_cast_plan(
         self,
         handle: GrpCollSymmHandle,
@@ -220,30 +245,11 @@ class SymmGrpCollBuffer:
         num_heads: int,
         lse_elem_bytes: int,
     ) -> symm.TransferPlan:
-        handle_id = id(handle)
+        sub_cache = self._ensure_handle_subcache(handle)
         sub_key = ("cast", input_tb, num_heads, lse_elem_bytes)
-
-        entry = self._plan_cache.get(handle_id)
-        if entry is not None and entry[0]() is handle:
-            sub_cache = entry[1]
-            cached_plan = sub_cache.get(sub_key)
-            if cached_plan is not None:
-                return cached_plan
-        else:
-            sub_cache = {}
-
-            def _evict_dead_handle(
-                dead_ref: weakref.ReferenceType[GrpCollSymmHandle],
-                hid: int = handle_id,
-            ) -> None:
-                cur = self._plan_cache.get(hid)
-                if cur is not None and cur[0] is dead_ref:
-                    self._plan_cache.pop(hid, None)
-
-            self._plan_cache[handle_id] = (
-                weakref.ref(handle, _evict_dead_handle),
-                sub_cache,
-            )
+        cached_plan = sub_cache.get(sub_key)
+        if cached_plan is not None:
+            return cached_plan
 
         (
             in_splits_per_rank,
@@ -263,6 +269,53 @@ class SymmGrpCollBuffer:
             output_tb=None,
             num_heads=num_heads,
             lse_elem_bytes=lse_elem_bytes,
+        )
+        sub_cache[sub_key] = plan
+        return plan
+
+    def _get_or_compile_reduce_plan(
+        self,
+        handle: GrpCollSymmHandle,
+        input_tb: tuple[int, ...],
+        comm_tb: tuple[int, ...],
+        output_tb: tuple[int, ...],
+        num_heads: int,
+        lse_elem_bytes: int,
+        requires_dtype_cast: bool,
+    ) -> symm.TransferPlan:
+        sub_cache = self._ensure_handle_subcache(handle)
+        sub_key = (
+            "reduce",
+            input_tb,
+            comm_tb,
+            output_tb,
+            num_heads,
+            lse_elem_bytes,
+            requires_dtype_cast,
+        )
+        cached_plan = sub_cache.get(sub_key)
+        if cached_plan is not None:
+            return cached_plan
+
+        (
+            in_splits_per_rank,
+            out_splits_per_rank,
+            dst_index_per_rank,
+            src_indices_per_rank,
+        ) = handle.snapshot_reduce_routing_tables()
+        plan = symm.compile_group_reduce_plan(
+            rank=self._rank,
+            world_size=self._world_size,
+            input_split_sizes_per_rank=in_splits_per_rank,
+            output_split_sizes_per_rank=out_splits_per_rank,
+            dst_index_per_rank=dst_index_per_rank,
+            src_indices_per_rank=src_indices_per_rank,
+            input_tb=list(input_tb),
+            comm_tb=list(comm_tb),
+            output_tb=list(output_tb),
+            num_heads=num_heads,
+            lse_elem_bytes=lse_elem_bytes,
+            requires_dtype_cast=requires_dtype_cast,
         )
         sub_cache[sub_key] = plan
         return plan
@@ -371,4 +424,114 @@ class SymmGrpCollBuffer:
             slot_idx=slot_idx,
             epoch=epoch_val,
             zero_copy=zero_copy,
+        )
+
+    def group_reduce(
+        self,
+        inputs: list[torch.Tensor],
+        handle: GrpCollSymmHandle,
+        outputs: list[torch.Tensor] | None = None,
+        reduce_op: GroupReduceOp = "sum",
+        acc_reduce: bool = True,
+        comm_dtype: torch.dtype | None = None,
+        input_lse: torch.Tensor | None = None,
+        output_lse: torch.Tensor | None = None,
+        async_op: bool = False,
+        force_sm_send: bool = False,
+        kernel_barrier: KernelBarrier | None = None,
+    ) -> WorkWithPostProcessFn:
+        """Compile or fetch the cached ``TransferPlan`` and run dual-stream symmetric ``group_reduce``."""
+        input_tb = self._compute_input_tb(inputs)
+        in0 = inputs[0]
+        for idx in range(1, len(inputs)):
+            if inputs[idx].dtype != in0.dtype or inputs[idx].shape[1:] != in0.shape[1:]:
+                raise RuntimeError(
+                    "SymmGrpCollBuffer.group_reduce requires identical dtype and trailing shape across all input groups"
+                )
+
+        trailing_elems = math.prod(int(d) for d in in0.shape[1:])
+        eff_comm_dtype = in0.dtype if comm_dtype is None else comm_dtype
+        comm_elem_bytes = int(torch.empty((), dtype=eff_comm_dtype).element_size())
+        comm_tb_single = trailing_elems * comm_elem_bytes
+        if comm_tb_single <= 0 or comm_tb_single % symm.kDataUnitBytes != 0:
+            raise RuntimeError(
+                f"comm_dtype ({eff_comm_dtype}) per-token byte size ({comm_tb_single}) must be divisible by 16"
+            )
+        comm_tb = (comm_tb_single,) * len(inputs)
+
+        if outputs is not None and len(outputs) > 0:
+            out_elem_bytes = int(outputs[0].element_size())
+            out_tb_single = trailing_elems * out_elem_bytes
+            if out_tb_single <= 0 or out_tb_single % symm.kDataUnitBytes != 0:
+                raise RuntimeError(
+                    f"output per-token byte size ({out_tb_single}) must be divisible by 16"
+                )
+            output_tb = (out_tb_single,) * len(inputs)
+        else:
+            output_tb = input_tb
+
+        requires_dtype_cast = eff_comm_dtype != in0.dtype
+
+        if reduce_op == "lse":
+            if input_lse is None:
+                raise RuntimeError("reduce_op='lse' requires non-None input_lse")
+            if input_lse.ndim != 2:
+                raise RuntimeError(
+                    f"input_lse must be 2D [tokens, num_heads], got shape {tuple(input_lse.shape)}"
+                )
+            num_heads = int(input_lse.size(1))
+            lse_elem_bytes = int(input_lse.element_size())
+            eff_input_lse: torch.Tensor | None = input_lse
+            eff_output_lse: torch.Tensor | None = output_lse
+        else:
+            num_heads = 0
+            lse_elem_bytes = 0
+            eff_input_lse = None
+            eff_output_lse = None
+
+        plan = self._get_or_compile_reduce_plan(
+            handle=handle,
+            input_tb=input_tb,
+            comm_tb=comm_tb,
+            output_tb=output_tb,
+            num_heads=num_heads,
+            lse_elem_bytes=lse_elem_bytes,
+            requires_dtype_cast=requires_dtype_cast,
+        )
+        debug_timeout_ms = env.comm.grpcoll_symm_debug_wait_timeout_ms()
+
+        reduced_outputs, reduced_lse, done_ev = self._buffer.group_reduce(
+            inputs=inputs,
+            plan=plan,
+            outputs=outputs,
+            reduce_op=reduce_op,
+            acc_reduce=acc_reduce,
+            comm_dtype=eff_comm_dtype,
+            input_lse=eff_input_lse,
+            output_lse=eff_output_lse,
+            async_op=async_op,
+            force_sm_send=force_sm_send,
+            kernel_barrier=kernel_barrier,
+            debug_wait_timeout_ms=debug_timeout_ms,
+        )
+
+        ret_x: torch.Tensor | list[torch.Tensor] = (
+            reduced_outputs[0] if len(reduced_outputs) == 1 else reduced_outputs
+        )
+
+        if async_op:
+            work_obj: GeneralWork = GeneralWork(SymmEventWork(done_ev))
+        else:
+            done_ev.release()
+            work_obj = GeneralWork(work=None)
+
+        if reduce_op == "lse":
+            post_fn: Callable[..., Any] = lambda *args, **kwargs: (ret_x, reduced_lse)
+        else:
+            post_fn = lambda *args, **kwargs: ret_x
+
+        return WorkWithPostProcessFn(
+            work=work_obj,
+            post_process_fn=post_fn,
+            async_op=async_op,
         )

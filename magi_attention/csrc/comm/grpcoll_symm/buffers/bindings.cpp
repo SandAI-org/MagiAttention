@@ -56,6 +56,21 @@ void register_buffers(py::module_& m) {
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0)
       .def(
+          "group_reduce",
+          &SymmBuffer::group_reduce,
+          py::arg("inputs"),
+          py::arg("plan"),
+          py::arg("outputs") = py::none(),
+          py::arg("reduce_op") = "sum",
+          py::arg("acc_reduce") = true,
+          py::arg("comm_dtype") = py::none(),
+          py::arg("input_lse") = py::none(),
+          py::arg("output_lse") = py::none(),
+          py::arg("async_op") = false,
+          py::arg("force_sm_send") = false,
+          py::arg("kernel_barrier") = py::none(),
+          py::arg("debug_wait_timeout_ms") = 0)
+      .def(
           "release_slot",
           [](SymmBuffer& self, int slot_idx, uint64_t expected_epoch, uintptr_t release_stream) {
             self.release_slot(slot_idx, expected_epoch, reinterpret_cast<cudaStream_t>(release_stream));

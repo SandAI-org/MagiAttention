@@ -23,11 +23,13 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
 #include <grpcoll_symm/common/config.cuh>
 #include <grpcoll_symm/common/exception.cuh>
+#include <grpcoll_symm/layout/descriptors.cuh>
 
 #include "../comm/context.hpp"
 #include "../plan/plan.hpp"
@@ -41,6 +43,7 @@ namespace magi_attn_comm::grpcoll_symm {
 class SymmBuffer {
  public:
   using CastReturnTuple = std::tuple<std::vector<at::Tensor>, std::optional<at::Tensor>, int, uint64_t, std::shared_ptr<PooledCudaEvent>>;
+  using ReduceReturnTuple = std::tuple<std::vector<at::Tensor>, std::optional<at::Tensor>, std::shared_ptr<PooledCudaEvent>>;
 
   SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_slots);
 
@@ -98,6 +101,22 @@ class SymmBuffer {
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0);
 
+  // Executes Phases A-I of dual-stream symmetric group_reduce across comm_stream and
+  // reduce_stream bridged by ev_sent_, returning (outputs, output_lse, done_event).
+  ReduceReturnTuple group_reduce(
+      const std::vector<at::Tensor>& inputs,
+      const TransferPlan& plan,
+      const std::optional<std::vector<at::Tensor>>& outputs = std::nullopt,
+      const std::string& reduce_op = "sum",
+      bool acc_reduce = true,
+      std::optional<at::ScalarType> comm_dtype = std::nullopt,
+      const std::optional<at::Tensor>& input_lse = std::nullopt,
+      const std::optional<at::Tensor>& output_lse = std::nullopt,
+      bool async_op = false,
+      bool force_sm_send = false,
+      std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
+      int64_t debug_wait_timeout_ms = 0);
+
   // Releases a zero-copy receive slot on release_stream (including legacy NULL stream 0)
   // and pushes released_from = expected_epoch to all world_size - 1 remote peers.
   void release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_t release_stream = nullptr);
@@ -108,6 +127,12 @@ class SymmBuffer {
     void* dev_ptr = nullptr;
     size_t capacity_bytes = 0;
     PooledCudaEvent h2d_done_event;
+  };
+
+  struct StagedReduceDescriptors {
+    const ChunkTask* d_tasks = nullptr;
+    const ReduceSplitDesc* d_splits = nullptr;
+    const ReduceSrcEntry* d_entries = nullptr;
   };
 
   void check_alive() const {
@@ -121,6 +146,15 @@ class SymmBuffer {
   void destroy_impl(bool from_dtor);
   void reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStream_t stream);
   void* stage_descriptors(int slot_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
+  StagedReduceDescriptors stage_reduce_descriptors(
+      int slot_idx,
+      const ChunkTask* host_tasks,
+      size_t tasks_bytes,
+      const ReduceSplitDesc* host_splits,
+      size_t splits_bytes,
+      const ReduceSrcEntry* host_entries,
+      size_t entries_bytes,
+      cudaStream_t stream);
   void release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream);
 
   std::shared_ptr<SymmContext> ctx_;
@@ -131,6 +165,7 @@ class SymmBuffer {
   bool destroyed_ = true;
 
   PooledCudaEvent ev_in_;
+  PooledCudaEvent ev_sent_;
   std::array<bool, kMaxSlots> slot_in_use_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};
