@@ -117,6 +117,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
         return_max_logits: bool = False,
         extra_env: dict[str, str] | None = None,
         steady_no_sync_and_no_all_gather: bool = False,
+        scalar_sum_backward: bool = False,
     ) -> dict[str, Any]:
         env_map: dict[str, str] = {"MAGI_ATTENTION_NATIVE_GRPCOLL": native_mode}
         if extra_env is not None:
@@ -195,7 +196,10 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 )
                 if native_mode == "symm":
                     self._assert_all_symm_slots_idle()
-                local_out.backward(ldo)
+                if scalar_sum_backward:
+                    local_out.sum().backward()
+                else:
+                    local_out.backward(ldo)
                 if native_mode == "symm":
                     self._assert_all_symm_slots_idle()
             finally:
@@ -397,6 +401,34 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 atol=1e-3,
                 rtol=1e-3,
                 test_case=f"{case_name} => max_logits",
+            )
+
+    def _assert_matches_a2av_only(
+        self,
+        *,
+        case_name: str,
+        symm_res: dict[str, Any],
+        a2av_res: dict[str, Any],
+    ) -> None:
+        tol_map = {
+            "out": (2e-2, 0.05),
+            "lse": (2e-2, 0.02),
+            "dq": (3e-2, 0.08),
+            "dk": (4e-2, 0.15),
+            "dv": (3e-2, 0.06),
+        }
+        for field, (atol, rtol) in tol_map.items():
+            self.assertTrue(
+                torch.isfinite(symm_res[field]).all(),
+                msg=f"Non-finite values in {field} for {case_name}",
+            )
+            assert_close(
+                symm_res[field],
+                a2av_res[field],
+                atol=atol,
+                rtol=rtol,
+                mismatch_threshold=0.02,
+                test_case=f"{case_name} symm_vs_a2av_only => {field}",
             )
 
     def _make_inputs(
@@ -737,6 +769,125 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                     mask_types=[AttnMaskType.FULL],
                 )
 
+        # Varlen multi-document routing ([CAUSAL, FULL, CAUSAL]) at degree >= 4 (4, 6, 8)
+        # including steady-state zero-sync and debug watchdog verification.
+        d1 = 128 * ws
+        d2 = 384 * ws
+        q_r_doc = AttnRanges.from_ranges([[0, d1], [d1, d2], [d2, total_sq]])
+        k_r_doc = AttnRanges.from_ranges([[0, d1], [d1, d2], [d2, total_sq]])
+        doc_masks = [AttnMaskType.CAUSAL, AttnMaskType.FULL, AttnMaskType.CAUSAL]
+        for hide_tail in ("0", "1"):
+            for degree in (4, 6, 8):
+                ov_doc = OverlapConfig(
+                    mode=AttnOverlapMode.STATIC,
+                    degree=degree,
+                    min_chunk_size=16,
+                    max_num_chunks=64,
+                )
+                extra = {"MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": hide_tail}
+                a2av_doc = self._run_dist_attn_step(
+                    native_mode="0",
+                    q_global=q,
+                    k_global=k,
+                    v_global=v,
+                    do_global=do,
+                    q_ranges=q_r_doc,
+                    k_ranges=k_r_doc,
+                    mask_types=doc_masks,
+                    chunk_size=64,
+                    overlap_config=ov_doc,
+                    extra_env=extra,
+                )
+                epoch_before = gc_def_buf.epoch
+                symm_doc = self._run_dist_attn_step(
+                    native_mode="symm",
+                    q_global=q,
+                    k_global=k,
+                    v_global=v,
+                    do_global=do,
+                    q_ranges=q_r_doc,
+                    k_ranges=k_r_doc,
+                    mask_types=doc_masks,
+                    chunk_size=64,
+                    overlap_config=ov_doc,
+                    extra_env=extra,
+                )
+                self.assertEqual(
+                    symm_doc["mgr"].dist_attn_runtime.overlap_degree, degree
+                )
+                expected_epoch_delta = (
+                    (3 * degree - 1) if hide_tail == "1" else (3 * degree)
+                )
+                self.assertEqual(gc_def_buf.epoch - epoch_before, expected_epoch_delta)
+                self._assert_matches_a2av_and_reference(
+                    case_name=f"ws{ws}_varlen_doc_d{degree}_tail{hide_tail}",
+                    symm_res=symm_doc,
+                    a2av_res=a2av_doc,
+                    q_global=q,
+                    k_global=k,
+                    v_global=v,
+                    do_global=do,
+                    q_ranges=q_r_doc,
+                    k_ranges=k_r_doc,
+                    mask_types=doc_masks,
+                )
+
+                if degree == 4:
+                    symm_doc_steady = self._run_dist_attn_step(
+                        native_mode="symm",
+                        q_global=q,
+                        k_global=k,
+                        v_global=v,
+                        do_global=do,
+                        q_ranges=q_r_doc,
+                        k_ranges=k_r_doc,
+                        mask_types=doc_masks,
+                        chunk_size=64,
+                        overlap_config=ov_doc,
+                        extra_env=extra,
+                        steady_no_sync_and_no_all_gather=True,
+                    )
+                    self._assert_matches_a2av_and_reference(
+                        case_name=f"ws{ws}_varlen_doc_d4_tail{hide_tail}_steady",
+                        symm_res=symm_doc_steady,
+                        a2av_res=a2av_doc,
+                        q_global=q,
+                        k_global=k,
+                        v_global=v,
+                        do_global=do,
+                        q_ranges=q_r_doc,
+                        k_ranges=k_r_doc,
+                        mask_types=doc_masks,
+                    )
+                    symm_doc_watchdog = self._run_dist_attn_step(
+                        native_mode="symm",
+                        q_global=q,
+                        k_global=k,
+                        v_global=v,
+                        do_global=do,
+                        q_ranges=q_r_doc,
+                        k_ranges=k_r_doc,
+                        mask_types=doc_masks,
+                        chunk_size=64,
+                        overlap_config=ov_doc,
+                        extra_env={
+                            **extra,
+                            "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS": "5000",
+                        },
+                    )
+                    self._assert_matches_a2av_and_reference(
+                        case_name=f"ws{ws}_varlen_doc_d4_tail{hide_tail}_watchdog",
+                        symm_res=symm_doc_watchdog,
+                        a2av_res=a2av_doc,
+                        q_global=q,
+                        k_global=k,
+                        v_global=v,
+                        do_global=do,
+                        q_ranges=q_r_doc,
+                        k_ranges=k_r_doc,
+                        mask_types=doc_masks,
+                    )
+
     def _check_masks_qo_comm_no_overlap_and_head_flatten(self) -> None:
         ws = self.world_size
         self._log(
@@ -927,6 +1078,110 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
             )
 
+            symm_qo_steady = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q,
+                k_global=k,
+                v_global=v,
+                do_global=do,
+                q_ranges=q_r_doc,
+                k_ranges=k_r_doc,
+                mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+                chunk_size=64,
+                overlap_config=OverlapConfig(degree=1),
+                extra_env=qo_env,
+                steady_no_sync_and_no_all_gather=True,
+            )
+            self._assert_matches_a2av_and_reference(
+                case_name=f"ws{ws}_qo_comm_hp{hp_flag}_steady",
+                symm_res=symm_qo_steady,
+                a2av_res=a2av_qo,
+                q_global=q,
+                k_global=k,
+                v_global=v,
+                do_global=do,
+                q_ranges=q_r_doc,
+                k_ranges=k_r_doc,
+                mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+            )
+
+            symm_qo_watchdog = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q,
+                k_global=k,
+                v_global=v,
+                do_global=do,
+                q_ranges=q_r_doc,
+                k_ranges=k_r_doc,
+                mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+                chunk_size=64,
+                overlap_config=OverlapConfig(degree=1),
+                extra_env={
+                    **qo_env,
+                    "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS": "5000",
+                },
+            )
+            self._assert_matches_a2av_and_reference(
+                case_name=f"ws{ws}_qo_comm_hp{hp_flag}_watchdog",
+                symm_res=symm_qo_watchdog,
+                a2av_res=a2av_qo,
+                q_global=q,
+                k_global=k,
+                v_global=v,
+                do_global=do,
+                q_ranges=q_r_doc,
+                k_ranges=k_r_doc,
+                mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+            )
+
+        # Scalar-loss backward (local_out.sum().backward()) supplies an expanded zero-stride
+        # grad_output; verify qo_comm=1 with flatten_head_groups=0 normalizes contiguity cleanly.
+        do_ones = torch.ones_like(do)
+        scalar_qo_env = {
+            "MAGI_ATTENTION_QO_COMM": "1",
+            "MAGI_ATTENTION_FLATTEN_HEAD_GROUPS": "0",
+        }
+        a2av_scalar_qo = self._run_dist_attn_step(
+            native_mode="0",
+            q_global=q,
+            k_global=k,
+            v_global=v,
+            do_global=do_ones,
+            q_ranges=q_r_doc,
+            k_ranges=k_r_doc,
+            mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+            chunk_size=64,
+            overlap_config=OverlapConfig(degree=1),
+            extra_env=scalar_qo_env,
+            scalar_sum_backward=True,
+        )
+        symm_scalar_qo = self._run_dist_attn_step(
+            native_mode="symm",
+            q_global=q,
+            k_global=k,
+            v_global=v,
+            do_global=do_ones,
+            q_ranges=q_r_doc,
+            k_ranges=k_r_doc,
+            mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+            chunk_size=64,
+            overlap_config=OverlapConfig(degree=1),
+            extra_env=scalar_qo_env,
+            scalar_sum_backward=True,
+        )
+        self._assert_matches_a2av_and_reference(
+            case_name=f"ws{ws}_qo_comm_scalar_sum_backward",
+            symm_res=symm_scalar_qo,
+            a2av_res=a2av_scalar_qo,
+            q_global=q,
+            k_global=k,
+            v_global=v,
+            do_global=do_ones,
+            q_ranges=q_r_doc,
+            k_ranges=k_r_doc,
+            mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+        )
+
         with switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
             gr_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
                 self.process_group, GrpCollBufferName.GroupReduceDefault
@@ -969,6 +1224,177 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             q_ranges=q_r_doc,
             k_ranges=k_r_doc,
             mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
+        )
+
+    def _check_no_grad_and_empty_route_presizing(self) -> None:
+        ws = self.world_size
+        self._log(
+            f"[RUNNING] symm_dist_attn_sequence no_grad_and_empty_route_presizing ws={ws}"
+        )
+        total_sq = 256 * ws
+        q, k, v, do = self._make_inputs(total_seqlen=total_sq, seed_offset=55 + ws)
+        qr = AttnRanges.from_ranges([[0, total_sq]])
+        kr = AttnRanges.from_ranges([[0, total_sq]])
+
+        # 1. Under torch.no_grad(), leaf inputs with requires_grad=True must NOT allocate
+        # GroupReduceDefault on no_overlap or compile backward plans under qo_comm=1.
+        dist_attn_runtime_dict_mgr.clear()
+        grpcoll_buffer_mgr.release_group(self.process_group)
+
+        sized_buf_indices: list[int] = []
+        orig_ensure = SymmGrpCollBuffer.ensure_window_capacity
+
+        def _spying_ensure_window_capacity(
+            self: SymmGrpCollBuffer, min_slot_bytes: int
+        ) -> int:
+            sized_buf_indices.append(self.buf_idx)
+            return orig_ensure(self, min_slot_bytes)
+
+        SymmGrpCollBuffer.ensure_window_capacity = _spying_ensure_window_capacity  # type: ignore[method-assign]
+        try:
+            with switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
+                q_leaf = q.detach().clone().requires_grad_(True)
+                k_leaf = k.detach().clone().requires_grad_(True)
+                v_leaf = v.detach().clone().requires_grad_(True)
+                cfg_no_ov = DistAttnConfig(
+                    dispatch_config=DispatchConfig(chunk_size=32),
+                    overlap_config=OverlapConfig(degree=0),
+                    grpcoll_config=GrpCollConfig(),
+                )
+                key_no_ov = magi_attn_flex_key(
+                    q_ranges=qr,
+                    k_ranges=kr,
+                    attn_mask_type=[AttnMaskType.FULL],
+                    total_seqlen_q=total_sq,
+                    total_seqlen_k=total_sq,
+                    num_heads_q=int(q.size(1)),
+                    num_heads_kv=int(k.size(1)),
+                    head_dim=int(q.size(2)),
+                    pad_size=0,
+                    cp_group_or_mesh=self.process_group,
+                    dist_attn_config=cfg_no_ov,
+                )
+                lq = dispatch(q_leaf, key_no_ov)
+                lk = dispatch(k_leaf, key_no_ov)
+                lv = dispatch(v_leaf, key_no_ov)
+                with torch.no_grad():
+                    out_ng, _ = calc_attn(lq, lk, lv, key_no_ov)
+                self.assertFalse(out_ng.requires_grad)
+                self._assert_all_symm_slots_idle()
+
+            gr_def_key = (
+                self.process_group,
+                NativeGrpCollImpl.SYMM,
+                GrpCollBufferName.GroupReduceDefault.value,
+            )
+            self.assertNotIn(gr_def_key, grpcoll_buffer_mgr._buffers)
+            self.assertNotIn(1, sized_buf_indices)
+
+            with switch_env(
+                {
+                    "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm",
+                    "MAGI_ATTENTION_QO_COMM": "1",
+                }
+            ):
+                q_leaf_qo = q.detach().clone().requires_grad_(True)
+                k_leaf_qo = k.detach().clone().requires_grad_(True)
+                v_leaf_qo = v.detach().clone().requires_grad_(True)
+                cfg_qo = DistAttnConfig(
+                    dispatch_config=DispatchConfig(chunk_size=32),
+                    overlap_config=OverlapConfig(degree=1),
+                    grpcoll_config=GrpCollConfig(),
+                )
+                key_qo = magi_attn_flex_key(
+                    q_ranges=qr,
+                    k_ranges=kr,
+                    attn_mask_type=[AttnMaskType.CAUSAL],
+                    total_seqlen_q=total_sq,
+                    total_seqlen_k=total_sq,
+                    num_heads_q=int(q.size(1)),
+                    num_heads_kv=int(k.size(1)),
+                    head_dim=int(q.size(2)),
+                    pad_size=0,
+                    cp_group_or_mesh=self.process_group,
+                    dist_attn_config=cfg_qo,
+                )
+                lq_qo = dispatch(q_leaf_qo, key_qo)
+                lk_qo = dispatch(k_leaf_qo, key_qo)
+                lv_qo = dispatch(v_leaf_qo, key_qo)
+                with torch.no_grad():
+                    out_qo_ng, _ = calc_attn(lq_qo, lk_qo, lv_qo, key_qo)
+                self.assertFalse(out_qo_ng.requires_grad)
+                self._assert_all_symm_slots_idle()
+
+                gc_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                    self.process_group, GrpCollBufferName.GroupCastDefault
+                )
+                gc_qo_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                    self.process_group, GrpCollBufferName.GroupCastQO
+                )
+                for _, sub_cache in gc_def_buf._plan_cache.values():
+                    for sub_key in sub_cache:
+                        self.assertEqual(sub_key[0], "cast")
+                qo_sub_keys = [
+                    sub_key
+                    for _, sub_cache in gc_qo_buf._plan_cache.values()
+                    for sub_key in sub_cache
+                ]
+                self.assertGreater(len(qo_sub_keys), 0)
+                for sub_key in qo_sub_keys:
+                    self.assertEqual(sub_key[0], "cast")
+                    self.assertEqual(len(sub_key[1]), 1)
+                    self.assertEqual(sub_key[2], 0)
+        finally:
+            SymmGrpCollBuffer.ensure_window_capacity = orig_ensure  # type: ignore[method-assign]
+
+        # 2. Globally empty remote route (single chunk [0, 32) owned by one rank, so zero
+        # cross-rank tokens and max_slot_bytes == 0 across all stages) must still pre-register
+        # active buffer windows up front so steady-state runs are sync-free.
+        dist_attn_runtime_dict_mgr.clear()
+        grpcoll_buffer_mgr.release_group(self.process_group)
+
+        empty_qr = AttnRanges.from_ranges([[0, 32]])
+        empty_kr = AttnRanges.from_ranges([[0, 32]])
+        ov1 = OverlapConfig(
+            mode=AttnOverlapMode.STATIC,
+            degree=1,
+            min_chunk_size=16,
+            max_num_chunks=64,
+        )
+        empty_res = self._run_dist_attn_step(
+            native_mode="symm",
+            q_global=q,
+            k_global=k,
+            v_global=v,
+            do_global=do,
+            q_ranges=empty_qr,
+            k_ranges=empty_kr,
+            mask_types=[AttnMaskType.FULL],
+            chunk_size=32,
+            overlap_config=ov1,
+        )
+        for kv_arg in empty_res[
+            "mgr"
+        ].dist_attn_runtime.comm_meta.kv_group_collective_args_list:
+            self.assertEqual(sum(kv_arg.output_split_size_list), 0)
+        with switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
+            gc_empty_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                self.process_group, GrpCollBufferName.GroupCastDefault
+            )
+        self.assertGreater(gc_empty_buf.slot_stride_bytes, 0)
+
+        self._run_dist_attn_step(
+            native_mode="symm",
+            q_global=q,
+            k_global=k,
+            v_global=v,
+            do_global=do,
+            q_ranges=empty_qr,
+            k_ranges=empty_kr,
+            mask_types=[AttnMaskType.FULL],
+            chunk_size=32,
+            overlap_config=ov1,
+            steady_no_sync_and_no_all_gather=True,
         )
 
     def _check_fp64_exact_and_asymmetric_mla(self) -> None:
@@ -1091,6 +1517,87 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 mask_types=[AttnMaskType.CAUSAL, AttnMaskType.FULL],
             )
 
+        # MLA (d_qk=192, d_v=128) + qo_comm=1 with skipped remote stages on upper CP ranks
+        # and multi-document active stages, plus copy-mode _fetch_remote_qo_do_lse shape check.
+        mla_qo_env = {
+            "MAGI_ATTENTION_KERNEL_BACKEND": "sdpa",
+            "MAGI_ATTENTION_QO_COMM": "1",
+        }
+        qr_mla_skip = AttnRanges.from_ranges([[0, 64]])
+        kr_mla_skip = AttnRanges.from_ranges([[0, 64]])
+        for case_suffix, q_r_case, k_r_case, m_case in [
+            ("skip_stage", qr_mla_skip, kr_mla_skip, [AttnMaskType.CAUSAL]),
+            ("multi_doc", qr_m, kr_m, [AttnMaskType.CAUSAL, AttnMaskType.FULL]),
+        ]:
+            a2av_m_qo = self._run_dist_attn_step(
+                native_mode="0",
+                q_global=q_m,
+                k_global=k_m,
+                v_global=v_m,
+                do_global=do_m,
+                q_ranges=q_r_case,
+                k_ranges=k_r_case,
+                mask_types=m_case,
+                chunk_size=32,
+                overlap_config=OverlapConfig(degree=1),
+                extra_env={"MAGI_ATTENTION_KERNEL_BACKEND": "sdpa"},
+            )
+            symm_m_qo = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q_m,
+                k_global=k_m,
+                v_global=v_m,
+                do_global=do_m,
+                q_ranges=q_r_case,
+                k_ranges=k_r_case,
+                mask_types=m_case,
+                chunk_size=32,
+                overlap_config=OverlapConfig(degree=1),
+                extra_env=mla_qo_env,
+            )
+            self._assert_matches_a2av_and_reference(
+                case_name=f"ws{ws}_mla_192_128_qo_{case_suffix}",
+                symm_res=symm_m_qo,
+                a2av_res=a2av_m_qo,
+                q_global=q_m,
+                k_global=k_m,
+                v_global=v_m,
+                do_global=do_m,
+                q_ranges=q_r_case,
+                k_ranges=k_r_case,
+                mask_types=m_case,
+            )
+
+            if case_suffix == "multi_doc":
+                mla_rt = symm_m_qo["mgr"].dist_attn_runtime
+                local_sq = sq_mla // ws
+                with switch_env(
+                    {"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm", **mla_qo_env}
+                ):
+                    sample_q = torch.zeros(
+                        (local_sq, 8, 192), device=self.device, dtype=torch.bfloat16
+                    )
+                    sample_o = torch.zeros(
+                        (local_sq, 8, 128), device=self.device, dtype=torch.bfloat16
+                    )
+                    sample_do = torch.zeros(
+                        (local_sq, 8, 128), device=self.device, dtype=torch.bfloat16
+                    )
+                    sample_lse = torch.zeros(
+                        (local_sq, 8), device=self.device, dtype=torch.float32
+                    )
+                    copy_work, copy_buf = mla_rt._fetch_remote_qo_do_lse(
+                        local_qo_do=(sample_q, sample_o, sample_do),
+                        local_lse=sample_lse,
+                        overlap_stage=0,
+                        zero_copy=False,
+                        buffer_name=GrpCollBufferName.GroupCastQO,
+                    )
+                    ready_qo_do, _ = copy_work.wait_post_process(copy_buf)
+                    self.assertEqual(
+                        [int(t.size(-1)) for t in ready_qo_do], [192, 128, 128]
+                    )
+
     def _check_deterministic_mode(self) -> None:
         ws = self.world_size
         self._log(f"[RUNNING] symm_dist_attn_sequence deterministic_bitwise ws={ws}")
@@ -1144,20 +1651,52 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             mode=AttnOverlapMode.STATIC,
             degree=3,
             min_chunk_size=16,
-            max_num_chunks=64,
+            max_num_chunks=128,
         )
         prev_stride = 0
         last_inputs: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None
-        for idx, mult in enumerate((256, 512, 1024)):
+        last_a2av_res: dict[str, Any] | None = None
+        # With nhk=8, d_qk=d_v=128 (4 KiB per KV token in bf16), mult=(128, 512, 1024)
+        # crosses the 2 MiB window floor on step 1 (>2.25 MiB at ws=2) and doubles again
+        # on step 2 (>4.1 MiB at ws=2), forcing genuine window re-registration at every ws>=2.
+        for idx, mult in enumerate((128, 512, 1024)):
             sq = mult * ws
             q, k, v, do = self._make_inputs(
-                total_seqlen=sq, seed_offset=120 + ws * 10 + idx
+                total_seqlen=sq,
+                nhq=16,
+                nhk=8,
+                d_qk=128,
+                d_v=128,
+                seed_offset=120 + ws * 10 + idx,
             )
             last_inputs = (q, k, v, do)
             qr = AttnRanges.from_ranges([[0, sq]])
             kr = AttnRanges.from_ranges([[0, sq]])
+
+            a2av_growth = self._run_dist_attn_step(
+                native_mode="0",
+                q_global=q,
+                k_global=k,
+                v_global=v,
+                do_global=do,
+                q_ranges=qr,
+                k_ranges=kr,
+                mask_types=[AttnMaskType.FULL],
+                chunk_size=32,
+                overlap_config=ov3,
+            )
+            last_a2av_res = a2av_growth
+
+            epoch_before = 0
+            if idx > 0:
+                with switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
+                    gc_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                        self.process_group, GrpCollBufferName.GroupCastDefault
+                    )
+                epoch_before = gc_def_buf.epoch
+
             symm_res = self._run_dist_attn_step(
                 native_mode="symm",
                 q_global=q,
@@ -1176,11 +1715,26 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                     self.process_group, GrpCollBufferName.GroupCastDefault
                 )
             cur_stride = gc_def_buf.slot_stride_bytes
-            self.assertGreaterEqual(cur_stride, prev_stride)
             self.assertGreater(cur_stride, 0)
+            if idx > 0:
+                self.assertGreater(cur_stride, prev_stride)
+                expected_delta = (3 * 3 - 1) if symm_res["save_tail_stage"] else (3 * 3)
+                self.assertEqual(gc_def_buf.epoch - epoch_before, expected_delta)
+            self._assert_matches_a2av_and_reference(
+                case_name=f"ws{ws}_window_growth_step{idx}",
+                symm_res=symm_res,
+                a2av_res=a2av_growth,
+                q_global=q,
+                k_global=k,
+                v_global=v,
+                do_global=do,
+                q_ranges=qr,
+                k_ranges=kr,
+                mask_types=[AttnMaskType.FULL],
+            )
             prev_stride = cur_stride
 
-        assert last_inputs is not None
+        assert last_inputs is not None and last_a2av_res is not None
         q_last, k_last, v_last, do_last = last_inputs
         sq_last = int(q_last.size(0))
         qr_last = AttnRanges.from_ranges([[0, sq_last]])
@@ -1199,22 +1753,10 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             overlap_config=ov3,
             steady_no_sync_and_no_all_gather=True,
         )
-        a2av_last = self._run_dist_attn_step(
-            native_mode="0",
-            q_global=q_last,
-            k_global=k_last,
-            v_global=v_last,
-            do_global=do_last,
-            q_ranges=qr_last,
-            k_ranges=kr_last,
-            mask_types=[AttnMaskType.FULL],
-            chunk_size=32,
-            overlap_config=ov3,
-        )
         self._assert_matches_a2av_and_reference(
             case_name=f"ws{ws}_steady_no_sync",
             symm_res=steady_res,
-            a2av_res=a2av_last,
+            a2av_res=last_a2av_res,
             q_global=q_last,
             k_global=k_last,
             v_global=v_last,
@@ -1240,7 +1782,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
         self._assert_matches_a2av_and_reference(
             case_name=f"ws{ws}_debug_watchdog",
             symm_res=watchdog_res,
-            a2av_res=a2av_last,
+            a2av_res=last_a2av_res,
             q_global=q_last,
             k_global=k_last,
             v_global=v_last,
@@ -1249,6 +1791,203 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             k_ranges=kr_last,
             mask_types=[AttnMaskType.FULL],
         )
+
+        # Long-sequence multi-document acceptance cases (8,192 tokens/rank FULL_DOCUMENT &
+        # CAUSAL_DOCUMENT at degree 2/3/4 with runtime-key transitions, plus 32,768 tokens/rank
+        # CAUSAL_DOCUMENT at degree 6/8 and qo_comm=1, verified in normal and watchdog modes).
+        sq_8k = 8192 * ws
+        q_8k, k_8k, v_8k, do_8k = self._make_inputs(
+            total_seqlen=sq_8k,
+            nhq=4,
+            nhk=1,
+            d_qk=128,
+            d_v=128,
+            seed_offset=160 + ws,
+        )
+        b1_8k = sq_8k // 4
+        b2_8k = (3 * sq_8k) // 4
+        doc_r_8k = AttnRanges.from_ranges([[0, b1_8k], [b1_8k, b2_8k], [b2_8k, sq_8k]])
+        alt_r_8k = AttnRanges.from_ranges([[0, sq_8k // 2], [sq_8k // 2, sq_8k]])
+        for label_8k, qr_8, kr_8, masks_8, deg_8 in [
+            (
+                "d2_key_a",
+                alt_r_8k,
+                alt_r_8k,
+                [AttnMaskType.CAUSAL, AttnMaskType.FULL],
+                2,
+            ),
+            (
+                "d2_key_b",
+                doc_r_8k,
+                doc_r_8k,
+                [AttnMaskType.CAUSAL, AttnMaskType.CAUSAL, AttnMaskType.CAUSAL],
+                2,
+            ),
+            (
+                "full_doc_8k_d3",
+                doc_r_8k,
+                doc_r_8k,
+                [AttnMaskType.FULL, AttnMaskType.FULL, AttnMaskType.FULL],
+                3,
+            ),
+            (
+                "full_doc_8k_d4",
+                doc_r_8k,
+                doc_r_8k,
+                [AttnMaskType.FULL, AttnMaskType.FULL, AttnMaskType.FULL],
+                4,
+            ),
+            (
+                "causal_doc_8k_d3",
+                doc_r_8k,
+                doc_r_8k,
+                [AttnMaskType.CAUSAL, AttnMaskType.CAUSAL, AttnMaskType.CAUSAL],
+                3,
+            ),
+            (
+                "causal_doc_8k_d4",
+                doc_r_8k,
+                doc_r_8k,
+                [AttnMaskType.CAUSAL, AttnMaskType.CAUSAL, AttnMaskType.CAUSAL],
+                4,
+            ),
+        ]:
+            ov_8 = OverlapConfig(
+                mode=AttnOverlapMode.STATIC,
+                degree=deg_8,
+                min_chunk_size=16,
+                max_num_chunks=128,
+            )
+            a2av_8 = self._run_dist_attn_step(
+                native_mode="0",
+                q_global=q_8k,
+                k_global=k_8k,
+                v_global=v_8k,
+                do_global=do_8k,
+                q_ranges=qr_8,
+                k_ranges=kr_8,
+                mask_types=masks_8,
+                chunk_size=256,
+                overlap_config=ov_8,
+            )
+            symm_8 = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q_8k,
+                k_global=k_8k,
+                v_global=v_8k,
+                do_global=do_8k,
+                q_ranges=qr_8,
+                k_ranges=kr_8,
+                mask_types=masks_8,
+                chunk_size=256,
+                overlap_config=ov_8,
+            )
+            self._assert_matches_a2av_only(
+                case_name=f"ws{ws}_{label_8k}",
+                symm_res=symm_8,
+                a2av_res=a2av_8,
+            )
+            symm_8_wd = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q_8k,
+                k_global=k_8k,
+                v_global=v_8k,
+                do_global=do_8k,
+                q_ranges=qr_8,
+                k_ranges=kr_8,
+                mask_types=masks_8,
+                chunk_size=256,
+                overlap_config=ov_8,
+                extra_env={"MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS": "5000"},
+            )
+            self._assert_matches_a2av_only(
+                case_name=f"ws{ws}_{label_8k}_watchdog",
+                symm_res=symm_8_wd,
+                a2av_res=a2av_8,
+            )
+
+        sq_32k = 32768 * ws
+        q_32k, k_32k, v_32k, do_32k = self._make_inputs(
+            total_seqlen=sq_32k,
+            nhq=4,
+            nhk=1,
+            d_qk=128,
+            d_v=128,
+            seed_offset=180 + ws,
+        )
+        c1_32k = sq_32k // 4
+        c2_32k = (3 * sq_32k) // 4
+        doc_r_32k = AttnRanges.from_ranges(
+            [[0, c1_32k], [c1_32k, c2_32k], [c2_32k, sq_32k]]
+        )
+        causal_masks_32k = [
+            AttnMaskType.CAUSAL,
+            AttnMaskType.CAUSAL,
+            AttnMaskType.CAUSAL,
+        ]
+        for label_32k, deg_32, extra_32 in [
+            ("causal_doc_32k_d6", 6, {}),
+            ("causal_doc_32k_d8", 8, {}),
+            ("causal_doc_32k_qo", 1, {"MAGI_ATTENTION_QO_COMM": "1"}),
+        ]:
+            ov_32 = OverlapConfig(
+                mode=AttnOverlapMode.STATIC,
+                degree=deg_32,
+                min_chunk_size=16,
+                max_num_chunks=256,
+            )
+            a2av_32 = self._run_dist_attn_step(
+                native_mode="0",
+                q_global=q_32k,
+                k_global=k_32k,
+                v_global=v_32k,
+                do_global=do_32k,
+                q_ranges=doc_r_32k,
+                k_ranges=doc_r_32k,
+                mask_types=causal_masks_32k,
+                chunk_size=512,
+                overlap_config=ov_32,
+                extra_env=extra_32,
+            )
+            symm_32 = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q_32k,
+                k_global=k_32k,
+                v_global=v_32k,
+                do_global=do_32k,
+                q_ranges=doc_r_32k,
+                k_ranges=doc_r_32k,
+                mask_types=causal_masks_32k,
+                chunk_size=512,
+                overlap_config=ov_32,
+                extra_env=extra_32,
+            )
+            self._assert_matches_a2av_only(
+                case_name=f"ws{ws}_{label_32k}",
+                symm_res=symm_32,
+                a2av_res=a2av_32,
+            )
+            symm_32_wd = self._run_dist_attn_step(
+                native_mode="symm",
+                q_global=q_32k,
+                k_global=k_32k,
+                v_global=v_32k,
+                do_global=do_32k,
+                q_ranges=doc_r_32k,
+                k_ranges=doc_r_32k,
+                mask_types=causal_masks_32k,
+                chunk_size=512,
+                overlap_config=ov_32,
+                extra_env={
+                    **extra_32,
+                    "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS": "5000",
+                },
+            )
+            self._assert_matches_a2av_only(
+                case_name=f"ws{ws}_{label_32k}_watchdog",
+                symm_res=symm_32_wd,
+                a2av_res=a2av_32,
+            )
 
     def _run_full_symm_sequence_suite(self) -> None:
         ws = self.world_size
@@ -1260,6 +1999,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
         else:
             self._check_overlap_degrees_and_tail_reduce()
             self._check_masks_qo_comm_no_overlap_and_head_flatten()
+            self._check_no_grad_and_empty_route_presizing()
             self._check_fp64_exact_and_asymmetric_mla()
             self._check_window_growth_zero_sync_and_watchdog()
         self._check_deterministic_mode()
