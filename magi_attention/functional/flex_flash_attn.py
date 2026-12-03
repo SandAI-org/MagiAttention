@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import NamedTuple
+
 import torch
+from torch.autograd.function import FunctionCtx
 
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta
@@ -24,7 +27,7 @@ from magi_attention.utils.arch import is_blackwell
 
 from ._flex_flash_attn_jit import _snapshot_env, get_ffa_jit_mod
 from .fa4 import fa4_bwd, fa4_fwd
-from .ffa_utils import (
+from .utils import (
     FFARanges,
     contiguous_ffa_inputs,
     maybe_profile_ffa_ctx,
@@ -675,6 +678,26 @@ def flex_flash_attn_range_bwd(
 # -------------------       ffa autograd   ------------------- #
 
 
+class _NativeFFABwdConfig(NamedTuple):
+    """Non-tensor launch options carried from native FFA forward to backward."""
+
+    sink_layout: AttnSinkLayout
+    softmax_scale: float
+    softcap: float
+    deterministic: bool
+    sm_margin: int
+    range_merge: bool
+    block_sparse: bool
+    index_sparse: bool
+    inner_indices_cnt: int
+    sparse_k_block_size: int
+    bwd_inner_loop_k: bool
+    disable_bwd_dkv_atomic_reduction: bool
+    disable_bwd_dq_atomic_reduction: bool
+    pack_gqa: bool
+    cat_gqa: bool
+
+
 class FlexFlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -762,8 +785,6 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             return out, lse, None
 
         # ---- FFA (native) backend ---- #
-        ctx.use_fa4_backend = False
-
         fwd_ranges = prepare_ffa_ranges(
             q_ranges,
             k_ranges,
@@ -820,6 +841,65 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         with maybe_profile_ffa_ctx("fwd_cast"):
             out = out.to(q.dtype)
 
+        FlexFlashAttnFunc._prepare_save_for_bwd(
+            ctx,
+            q=q,
+            k=k,
+            v=v,
+            sink=sink,
+            out=out,
+            lse=lse,
+            lse_requires_grad=lse_requires_grad,
+            forward_ranges=FFARanges(q_ranges, k_ranges, attn_type_map),
+            backward_ranges=FFARanges(bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map),
+            prepared_forward=fwd_ranges,
+            index_sparse_indices=index_sparse_indices,
+            config=_NativeFFABwdConfig(
+                sink_layout=sink_layout,
+                softmax_scale=softmax_scale,
+                softcap=softcap,
+                deterministic=deterministic,
+                sm_margin=sm_margin,
+                range_merge=range_merge,
+                block_sparse=block_sparse,
+                index_sparse=index_sparse,
+                inner_indices_cnt=inner_indices_cnt,
+                sparse_k_block_size=sparse_k_block_size,
+                bwd_inner_loop_k=bwd_inner_loop_k is True,
+                disable_bwd_dkv_atomic_reduction=disable_bwd_dkv_atomic_reduction,
+                disable_bwd_dq_atomic_reduction=disable_bwd_dq_atomic_reduction,
+                pack_gqa=pack_gqa,
+                cat_gqa=cat_gqa,
+            ),
+        )
+
+        return out, lse, max_logits
+
+    @staticmethod
+    def _prepare_save_for_bwd(
+        ctx: FunctionCtx,
+        *,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        sink: torch.Tensor | None,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        lse_requires_grad: bool,
+        forward_ranges: FFARanges,
+        backward_ranges: FFARanges,
+        prepared_forward: FFARanges,
+        index_sparse_indices: torch.Tensor | None,
+        config: _NativeFFABwdConfig,
+    ) -> None:
+        """Save the selected range layout and launch state for the native backward."""
+        if backward_ranges.q is not None:
+            ranges = backward_ranges
+        elif config.bwd_inner_loop_k and prepared_forward.outer is not None:
+            ranges = prepared_forward
+        else:
+            ranges = forward_ranges
+
         if not lse_requires_grad:
             ctx.mark_non_differentiable(lse)
         ctx.save_for_backward(
@@ -829,50 +909,11 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             sink,
             out,
             lse,
-            *FlexFlashAttnFunc._prepare_bwd_range_tensors(
-                forward=FFARanges(q_ranges, k_ranges, attn_type_map),
-                backward=FFARanges(bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map),
-                prepared_forward=fwd_ranges,
-                inner_loop_k=bwd_inner_loop_k,
-            ),
-            index_sparse_indices if index_sparse else None,
+            *ranges,
+            index_sparse_indices if config.index_sparse else None,
         )
-
-        ctx.sink_layout = sink_layout
-        ctx.softmax_scale = softmax_scale
-        ctx.softcap = softcap
-        ctx.deterministic = deterministic
-        ctx.sm_margin = sm_margin
-        ctx.ref_block_size = ref_block_size
-        ctx.range_merge = range_merge
-        ctx.swap_ab = swap_ab
-        ctx.block_sparse = block_sparse
-        ctx.index_sparse = index_sparse
-        ctx.inner_indices_cnt = inner_indices_cnt
-        ctx.sparse_k_block_size = sparse_k_block_size
-        ctx.bwd_inner_loop_k = bwd_inner_loop_k
-        ctx.disable_bwd_dkv_atomic_reduction = disable_bwd_dkv_atomic_reduction
-        ctx.disable_bwd_dq_atomic_reduction = disable_bwd_dq_atomic_reduction
-        ctx.pack_gqa = pack_gqa
-        ctx.cat_gqa = cat_gqa
-
-        return out, lse, max_logits
-
-    @staticmethod
-    def _prepare_bwd_range_tensors(
-        *,
-        forward: FFARanges,
-        backward: FFARanges,
-        prepared_forward: FFARanges,
-        inner_loop_k: bool | None,
-    ) -> FFARanges:
-        """Keep the explicit backward ranges or reuse the prepared Q-ordered ranges."""
-        if backward.q is not None:
-            return backward
-        if inner_loop_k and prepared_forward.outer is not None:
-            return prepared_forward
-
-        return forward
+        ctx.use_fa4_backend = False
+        ctx.native_bwd_config = config
 
     @staticmethod
     def backward(
@@ -924,23 +965,21 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             index_sparse_indices,
         ) = ctx.saved_tensors
 
-        bwd_inner_loop_k = (
-            ctx.bwd_inner_loop_k if ctx.bwd_inner_loop_k is not None else False
-        )
+        config: _NativeFFABwdConfig = ctx.native_bwd_config
 
         if dout is None:
             dout = torch.zeros_like(out)
 
-        inner_indices_cnt = ctx.inner_indices_cnt
-        if ctx.index_sparse:
+        inner_indices_cnt = config.inner_indices_cnt
+        if config.index_sparse:
             assert index_sparse_indices is not None
             index_sparse_indices, inner_indices_cnt = prepare_index_sparse_bwd(
                 index_sparse_indices,
-                inner_loop_k=bwd_inner_loop_k,
+                inner_loop_k=config.bwd_inner_loop_k,
                 inner_indices_cnt=inner_indices_cnt,
                 num_kv_heads=k.size(1),
                 seqlen_k=v.size(0),
-                sparse_k_block_size=ctx.sparse_k_block_size,
+                sparse_k_block_size=config.sparse_k_block_size,
             )
 
         dq, dk, dv, dsink = _flex_flash_attn_backward(
@@ -949,7 +988,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             k=k,
             v=v,
             sink=sink,
-            sink_layout=ctx.sink_layout,
+            sink_layout=config.sink_layout,
             out=out,
             lse=lse,
             dq=None,
@@ -959,27 +998,33 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             q_ranges=q_ranges,
             k_ranges=k_ranges,
             attn_type_map=attn_type_map,
-            softmax_scale=ctx.softmax_scale,
-            softcap=ctx.softcap,
-            dq_type=q.dtype if ctx.disable_bwd_dq_atomic_reduction else torch.float32,
-            dk_type=k.dtype if ctx.disable_bwd_dkv_atomic_reduction else torch.float32,
-            dv_type=v.dtype if ctx.disable_bwd_dkv_atomic_reduction else torch.float32,
-            disable_bwd_dkv_atomic_reduction=ctx.disable_bwd_dkv_atomic_reduction,
-            disable_bwd_dq_atomic_reduction=ctx.disable_bwd_dq_atomic_reduction,
-            deterministic=ctx.deterministic,
-            sm_margin=ctx.sm_margin,
-            range_merge=ctx.range_merge and not ctx.index_sparse,
+            softmax_scale=config.softmax_scale,
+            softcap=config.softcap,
+            dq_type=q.dtype
+            if config.disable_bwd_dq_atomic_reduction
+            else torch.float32,
+            dk_type=k.dtype
+            if config.disable_bwd_dkv_atomic_reduction
+            else torch.float32,
+            dv_type=v.dtype
+            if config.disable_bwd_dkv_atomic_reduction
+            else torch.float32,
+            disable_bwd_dkv_atomic_reduction=config.disable_bwd_dkv_atomic_reduction,
+            disable_bwd_dq_atomic_reduction=config.disable_bwd_dq_atomic_reduction,
+            deterministic=config.deterministic,
+            sm_margin=config.sm_margin,
+            range_merge=config.range_merge and not config.index_sparse,
             merge_k_ranges=merge_q_ranges,
             bwd_kq_map=fwd_qk_map,
             bwd_unique_count=fwd_unique_count,
-            bwd_inner_loop_k=bwd_inner_loop_k,
-            pack_gqa=ctx.pack_gqa,
-            cat_gqa=ctx.cat_gqa,
-            block_sparse=ctx.block_sparse,
-            index_sparse=ctx.index_sparse,
+            bwd_inner_loop_k=config.bwd_inner_loop_k,
+            pack_gqa=config.pack_gqa,
+            cat_gqa=config.cat_gqa,
+            block_sparse=config.block_sparse,
+            index_sparse=config.index_sparse,
             index_sparse_indices=index_sparse_indices,
             inner_indices_cnt=inner_indices_cnt,
-            sparse_k_block_size=ctx.sparse_k_block_size,
+            sparse_k_block_size=config.sparse_k_block_size,
             dlse=dlse,
         )
 
