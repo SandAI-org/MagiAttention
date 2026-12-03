@@ -140,8 +140,11 @@ def group_cast(
 
         input_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the input tensor,
             only required and used when ``cast_lse`` is ``True``,
-        output_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the output tensor,
-            only required and used when ``cast_lse`` is ``True``
+        output_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the output tensor
+            when ``cast_lse`` is ``True``: may be ``None`` when ``output`` is ``None`` (or in
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` copy mode ``zero_copy=False``, where it is allocated
+            automatically), must be ``None`` in ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` ``zero_copy=True`` mode,
+            and is required when ``output`` is provided in non-zero-copy modes
 
             NOTE:
                 1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
@@ -363,8 +366,10 @@ def group_reduce(
 
         input_lse (torch.Tensor | None): the log-sum-exp tensor for the input tensor,
             only required and used if reduce_op is "lse"
-        output_lse (torch.Tensor | None): the log-sum-exp tensor for the output tensor,
-            only required and used if reduce_op is "lse"
+        output_lse (torch.Tensor | None): the log-sum-exp tensor for the output tensor
+            when ``reduce_op`` is ``"lse"``: required when ``acc_reduce=True`` (and on non-``symm``
+            backends), and optional when ``acc_reduce=False`` under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``
+            (allocated automatically if omitted)
 
             NOTE:
                 1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:

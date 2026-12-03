@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 
@@ -385,12 +386,17 @@ size_t SymmBuffer::acquire_pinned_staging(size_t nbytes) {
     auto& entry = pinned_staging_pool_[*first_idle_idx];
     const size_t doubled = entry.capacity_bytes <= (std::numeric_limits<size_t>::max() / 2) ? entry.capacity_bytes * 2 : std::numeric_limits<size_t>::max();
     const size_t new_cap = std::max(doubled, align_up(nbytes, kSlotAlignBytes));
-    void* new_pinned = nullptr;
-    CUDA_RUNTIME_CHECK(cudaHostAlloc(&new_pinned, new_cap, cudaHostAllocDefault));
+    void* raw_pinned = nullptr;
+    CUDA_RUNTIME_CHECK(cudaHostAlloc(&raw_pinned, new_cap, cudaHostAllocDefault));
+    auto pinned_guard = std::unique_ptr<void, void (*)(void*)>(raw_pinned, [](void* p) {
+      if (p != nullptr) {
+        (void)cudaFreeHost(p);
+      }
+    });
     if (entry.pinned_ptr != nullptr) {
       CUDA_RUNTIME_CHECK(cudaFreeHost(entry.pinned_ptr));
     }
-    entry.pinned_ptr = new_pinned;
+    entry.pinned_ptr = pinned_guard.release();
     entry.capacity_bytes = new_cap;
     return *first_idle_idx;
   }
@@ -433,12 +439,17 @@ void SymmBuffer::reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStr
   const size_t doubled = staging.capacity_bytes <= (std::numeric_limits<size_t>::max() / 2) ? staging.capacity_bytes * 2 : std::numeric_limits<size_t>::max();
   const size_t new_cap = std::max(doubled, align_up(nbytes, kSlotAlignBytes));
 
-  void* new_dev = nullptr;
-  CUDA_RUNTIME_CHECK(cudaMalloc(&new_dev, new_cap));
+  void* raw_dev = nullptr;
+  CUDA_RUNTIME_CHECK(cudaMalloc(&raw_dev, new_cap));
+  auto dev_guard = std::unique_ptr<void, void (*)(void*)>(raw_dev, [](void* p) {
+    if (p != nullptr) {
+      (void)cudaFree(p);
+    }
+  });
   if (staging.dev_ptr != nullptr) {
     CUDA_RUNTIME_CHECK(cudaFree(staging.dev_ptr));
   }
-  staging.dev_ptr = new_dev;
+  staging.dev_ptr = dev_guard.release();
   staging.capacity_bytes = new_cap;
 }
 

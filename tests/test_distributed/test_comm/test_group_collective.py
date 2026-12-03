@@ -3567,7 +3567,11 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     else 0.0
                 )
                 self.assertTrue(
-                    torch.equal(got_slice, ref_g),
+                    torch.equal(got_slice, ref_g)
+                    and torch.equal(
+                        got_slice.contiguous().view(torch.uint8),
+                        ref_g.contiguous().view(torch.uint8),
+                    ),
                     msg=(
                         f"Bitwise mismatch in {context} group={g_idx} "
                         f"on rank={self.rank}: max_diff={max_diff}"
@@ -3588,7 +3592,11 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             self.assertEqual(got_lse_slice.dtype, ref_lse.dtype, msg=f"{context} lse")
             if bitwise:
                 self.assertTrue(
-                    torch.equal(got_lse_slice, ref_lse),
+                    torch.equal(got_lse_slice, ref_lse)
+                    and torch.equal(
+                        got_lse_slice.contiguous().view(torch.uint8),
+                        ref_lse.contiguous().view(torch.uint8),
+                    ),
                     msg=f"Bitwise LSE mismatch in {context} on rank={self.rank}",
                 )
             else:
