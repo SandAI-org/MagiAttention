@@ -26,6 +26,8 @@
 
 #include <grpcoll_symm/common/config.cuh>
 #include <grpcoll_symm/common/exception.cuh>
+#include <grpcoll_symm/impls/reduce_cast_send.cuh>
+#include <grpcoll_symm/impls/reduce_owner.cuh>
 #include <grpcoll_symm/layout/descriptors.cuh>
 
 #ifndef CUDA_KERNEL_LAUNCH_CHECK
@@ -35,6 +37,8 @@
 namespace magi_attn_comm::grpcoll_symm {
 
 constexpr int kDefaultCastSendMaxCtas = 16;
+constexpr int kDefaultReduceSendMaxCtas = 32;
+constexpr int kDefaultReduceOwnerMaxCtas = 128;
 
 void launch_cast_tma_send(
     cudaStream_t stream,
@@ -52,6 +56,46 @@ void launch_cast_tma_send(
     uint8_t remote_notify_mask,
     uint64_t epoch,
     int max_ctas = kDefaultCastSendMaxCtas);
+
+void launch_reduce_cast_send(
+    cudaStream_t stream,
+    const ChunkTask* d_tasks,
+    size_t num_tasks,
+    const std::array<const void*, kMaxDataGroups>& input_ptrs,
+    const void* input_lse_ptr,
+    SymmDType input_dtype,
+    SymmDType comm_dtype,
+    const LsaPeerAddrs& slot_peer_addrs,
+    const LsaPeerAddrs& peer_ws_addrs,
+    uint32_t* cta_done_counter,
+    int* kernel_barrier_d_val,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    uint8_t remote_notify_mask,
+    uint64_t epoch,
+    int max_ctas = kDefaultReduceSendMaxCtas);
+
+void launch_reduce_owner(
+    cudaStream_t stream,
+    const ReduceSplitDesc* d_splits,
+    size_t num_splits,
+    const ReduceSrcEntry* d_entries,
+    size_t num_entries,
+    const void* local_slot_base,
+    const std::array<void*, kMaxDataGroups>& output_ptrs,
+    void* output_lse_ptr,
+    int num_groups,
+    size_t out_num_tokens,
+    size_t elems_per_token,
+    size_t num_heads,
+    size_t head_dim,
+    SymmDType output_dtype,
+    SymmDType comm_dtype,
+    SymmDType lse_dtype,
+    SymmReduceOp reduce_op,
+    bool acc_reduce,
+    int max_ctas = kDefaultReduceOwnerMaxCtas);
 
 void launch_debug_wait(
     cudaStream_t stream,
