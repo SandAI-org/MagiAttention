@@ -1,0 +1,352 @@
+# Copyright (c) 2025-2026 SandAI. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from __future__ import annotations
+
+import math
+import weakref
+from typing import Any, Callable
+
+import torch
+import torch.distributed as dist
+
+import magi_attention.magi_attn_comm_symm as symm
+from magi_attention import env
+from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
+from magi_attention.magi_attn_ext import KernelBarrier
+
+from ._config import GrpCollConfig
+from ._handle import GrpCollSymmHandle
+
+__all__ = [
+    "SymmEventWork",
+    "GrpCollSymmCastResult",
+    "SymmGrpCollBuffer",
+]
+
+
+class SymmEventWork(GeneralWork):
+    """Stream-wait adapter wrapping a leased ``PooledCudaEvent`` into ``GeneralWork``."""
+
+    def __init__(self, event: symm.PooledCudaEvent | None = None) -> None:
+        self._event: symm.PooledCudaEvent | None = event
+        super().__init__(work=None)
+
+    def wait(self) -> None:
+        if self._event is not None:
+            ev = self._event
+            self._event = None
+            stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+            ev.wait(stream_ptr)
+            ev.release()
+
+
+class GrpCollSymmCastResult(WorkWithPostProcessFn):
+    """Completion handle for symmetric ``group_cast`` supporting explicit zero-copy slot release."""
+
+    def __init__(
+        self,
+        work: GeneralWork | None,
+        post_process_fn: Callable[..., Any],
+        async_op: bool,
+        symm_buffer: symm.SymmBuffer | None,
+        slot_idx: int,
+        epoch: int,
+        zero_copy: bool,
+    ) -> None:
+        self._symm_buffer: symm.SymmBuffer | None = symm_buffer
+        self._slot_idx: int = int(slot_idx)
+        self._epoch: int = int(epoch)
+        self._zero_copy: bool = bool(zero_copy)
+        self._released: bool = False
+        super().__init__(
+            work=work,
+            post_process_fn=post_process_fn,
+            async_op=async_op,
+        )
+
+    @property
+    def slot_idx(self) -> int:
+        return self._slot_idx
+
+    @property
+    def epoch(self) -> int:
+        return self._epoch
+
+    @property
+    def zero_copy(self) -> bool:
+        return self._zero_copy
+
+    @property
+    def is_released(self) -> bool:
+        return self._released
+
+    def release(self, stream: torch.cuda.Stream | None = None) -> None:
+        """Release a zero-copy receive slot on ``stream`` (defaults to ``torch.cuda.current_stream()``)."""
+        if not self._zero_copy:
+            raise RuntimeError(
+                "GrpCollSymmCastResult.release() is only valid when zero_copy=True"
+            )
+        if self._released or self._symm_buffer is None:
+            raise RuntimeError(
+                f"Duplicate release() on GrpCollSymmCastResult "
+                f"(slot_idx={self._slot_idx}, epoch={self._epoch})"
+            )
+
+        target_stream = torch.cuda.current_stream() if stream is None else stream
+        stream_ptr = int(target_stream.cuda_stream)
+        self._symm_buffer.release_slot(self._slot_idx, self._epoch, stream_ptr)
+        self._released = True
+
+
+class SymmGrpCollBuffer:
+    """Multi-slot symmetric-memory buffer wrapper with weakref-guarded ``TransferPlan`` caching."""
+
+    def __init__(
+        self,
+        group: dist.ProcessGroup,
+        ctx: symm.SymmContext,
+        buf_idx: int,
+        num_slots: int,
+        config: GrpCollConfig | None = None,
+        **kwargs: Any,
+    ) -> None:
+        # DEVIATION: V1 GrpCollConfig fields (num_sms, nvl_chunk_size, nvl_buffer_size,
+        # rdma_chunk_size, rdma_buffer_size, num_nvl_bytes, num_rdma_bytes) configure NVSHMEM/IPC
+        # ring channels and are intentionally ignored by SymmGrpCollBuffer, which manages its
+        # intra-node NCCL symmetric data window monotonically via ensure_window_capacity().
+        del config, kwargs
+        self._group: dist.ProcessGroup = group
+        self._ctx: symm.SymmContext = ctx
+        self._buf_idx: int = int(buf_idx)
+        self._num_slots: int = int(num_slots)
+        self._rank: int = int(ctx.group_rank)
+        self._world_size: int = int(ctx.group_size)
+        self._buffer: symm.SymmBuffer = symm.SymmBuffer(
+            ctx, self._buf_idx, self._num_slots
+        )
+        self._plan_cache: dict[
+            int,
+            tuple[
+                weakref.ReferenceType[GrpCollSymmHandle],
+                dict[tuple[Any, ...], symm.TransferPlan],
+            ],
+        ] = {}
+
+    @property
+    def group(self) -> dist.ProcessGroup:
+        return self._group
+
+    @property
+    def context(self) -> symm.SymmContext:
+        return self._ctx
+
+    @property
+    def native_buffer(self) -> symm.SymmBuffer:
+        return self._buffer
+
+    @property
+    def buf_idx(self) -> int:
+        return self._buf_idx
+
+    @property
+    def num_slots(self) -> int:
+        return self._num_slots
+
+    @property
+    def epoch(self) -> int:
+        return int(self._buffer.epoch)
+
+    @property
+    def slot_stride_bytes(self) -> int:
+        return int(self._buffer.slot_stride_bytes)
+
+    @property
+    def is_destroyed(self) -> bool:
+        return bool(self._buffer.is_destroyed)
+
+    def ensure_window_capacity(self, min_slot_bytes: int) -> int:
+        """Ensure each slot in this buffer's symmetric window can hold ``min_slot_bytes`` bytes."""
+        if min_slot_bytes < 0:
+            raise ValueError(f"min_slot_bytes must be >= 0, got {min_slot_bytes}")
+        return int(self._buffer.ensure_capacity(int(min_slot_bytes)))
+
+    def release_slot(
+        self,
+        slot_idx: int,
+        expected_epoch: int,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        target_stream = torch.cuda.current_stream() if stream is None else stream
+        self._buffer.release_slot(
+            int(slot_idx), int(expected_epoch), int(target_stream.cuda_stream)
+        )
+
+    def destroy(self) -> None:
+        self._plan_cache.clear()
+        self._buffer.destroy()
+
+    def _get_or_compile_cast_plan(
+        self,
+        handle: GrpCollSymmHandle,
+        input_tb: tuple[int, ...],
+        num_heads: int,
+        lse_elem_bytes: int,
+    ) -> symm.TransferPlan:
+        handle_id = id(handle)
+        sub_key = ("cast", input_tb, num_heads, lse_elem_bytes)
+
+        entry = self._plan_cache.get(handle_id)
+        if entry is not None and entry[0]() is handle:
+            sub_cache = entry[1]
+            cached_plan = sub_cache.get(sub_key)
+            if cached_plan is not None:
+                return cached_plan
+        else:
+            sub_cache = {}
+
+            def _evict_dead_handle(
+                dead_ref: weakref.ReferenceType[GrpCollSymmHandle],
+                hid: int = handle_id,
+            ) -> None:
+                cur = self._plan_cache.get(hid)
+                if cur is not None and cur[0] is dead_ref:
+                    self._plan_cache.pop(hid, None)
+
+            self._plan_cache[handle_id] = (
+                weakref.ref(handle, _evict_dead_handle),
+                sub_cache,
+            )
+
+        plan = symm.compile_group_cast_plan(
+            rank=self._rank,
+            world_size=self._world_size,
+            input_split_sizes_per_rank=handle.input_split_sizes_per_rank,
+            output_split_sizes_per_rank=handle.output_split_sizes_per_rank,
+            dst_indices_per_rank=handle.dst_indices_per_rank,
+            src_index_per_rank=handle.src_index_per_rank,
+            input_tb=list(input_tb),
+            comm_tb=None,
+            output_tb=None,
+            num_heads=num_heads,
+            lse_elem_bytes=lse_elem_bytes,
+        )
+        sub_cache[sub_key] = plan
+        return plan
+
+    @staticmethod
+    def _compute_input_tb(inputs: list[torch.Tensor]) -> tuple[int, ...]:
+        if not (1 <= len(inputs) <= 3):
+            raise RuntimeError(
+                f"SymmGrpCollBuffer.group_cast requires 1..3 input groups, got {len(inputs)}"
+            )
+        tbs: list[int] = []
+        for idx, tensor in enumerate(inputs):
+            if tensor.ndim < 2:
+                raise RuntimeError(
+                    f"input[{idx}] must have at least 2 dimensions [tokens, ...], "
+                    f"got shape {tuple(tensor.shape)}"
+                )
+            trailing_elems = math.prod(int(d) for d in tensor.shape[1:])
+            if trailing_elems <= 0:
+                raise RuntimeError(
+                    f"input[{idx}] trailing dimensions must be strictly positive, "
+                    f"got shape {tuple(tensor.shape)}"
+                )
+            tb = trailing_elems * int(tensor.element_size())
+            if tb % symm.kDataUnitBytes != 0:
+                raise RuntimeError(
+                    f"input[{idx}] per-token byte size ({tb}) must be divisible by 16"
+                )
+            tbs.append(tb)
+        return tuple(tbs)
+
+    def group_cast(
+        self,
+        inputs: list[torch.Tensor],
+        handle: GrpCollSymmHandle,
+        outputs: list[torch.Tensor] | None = None,
+        cast_lse: bool = False,
+        input_lse: torch.Tensor | None = None,
+        output_lse: torch.Tensor | None = None,
+        zero_copy: bool = False,
+        async_op: bool = False,
+        force_sm_send: bool = False,
+        kernel_barrier: KernelBarrier | None = None,
+    ) -> GrpCollSymmCastResult:
+        """Compile or fetch the cached ``TransferPlan`` and run symmetric ``group_cast``."""
+        input_tb = self._compute_input_tb(inputs)
+
+        if cast_lse:
+            if input_lse is None:
+                raise RuntimeError("cast_lse=True requires non-None input_lse")
+            if input_lse.ndim != 2:
+                raise RuntimeError(
+                    f"input_lse must be 2D [tokens, num_heads], got shape {tuple(input_lse.shape)}"
+                )
+            num_heads = int(input_lse.size(1))
+            lse_elem_bytes = int(input_lse.element_size())
+            eff_input_lse: torch.Tensor | None = input_lse
+            eff_output_lse: torch.Tensor | None = output_lse
+        else:
+            num_heads = 0
+            lse_elem_bytes = 0
+            eff_input_lse = None
+            eff_output_lse = None
+
+        plan = self._get_or_compile_cast_plan(
+            handle=handle,
+            input_tb=input_tb,
+            num_heads=num_heads,
+            lse_elem_bytes=lse_elem_bytes,
+        )
+        debug_timeout_ms = env.comm.grpcoll_symm_debug_wait_timeout_ms()
+
+        recv_outputs, recv_lse, slot_idx, epoch_val, done_ev = self._buffer.group_cast(
+            inputs=inputs,
+            plan=plan,
+            outputs=outputs,
+            input_lse=eff_input_lse,
+            output_lse=eff_output_lse,
+            zero_copy=zero_copy,
+            async_op=async_op,
+            force_sm_send=force_sm_send,
+            kernel_barrier=kernel_barrier,
+            debug_wait_timeout_ms=debug_timeout_ms,
+        )
+
+        recv_x: torch.Tensor | list[torch.Tensor] = (
+            recv_outputs[0] if len(recv_outputs) == 1 else recv_outputs
+        )
+
+        if async_op:
+            work_obj: GeneralWork = SymmEventWork(done_ev)
+        else:
+            done_ev.release()
+            work_obj = GeneralWork(work=None)
+
+        if cast_lse:
+            post_fn: Callable[..., Any] = lambda *args, **kwargs: (recv_x, recv_lse)
+        else:
+            post_fn = lambda *args, **kwargs: recv_x
+
+        return GrpCollSymmCastResult(
+            work=work_obj,
+            post_process_fn=post_fn,
+            async_op=async_op,
+            symm_buffer=self._buffer if zero_copy else None,
+            slot_idx=slot_idx,
+            epoch=epoch_val,
+            zero_copy=zero_copy,
+        )
