@@ -19,7 +19,6 @@ import math
 import torch
 import torch.nn.functional as F
 
-from magi_attention.common.packed_index import PackedIndexMask
 from magi_attention.kernel.cutedsl.ffa_bwd_sm100_index import (
     ffa_bwd_sm100_index,
     num_k_passes_default,
@@ -33,6 +32,7 @@ from magi_attention.utils import nvtx
 
 from ._index_sparse_triton import _ffa_with_triton_backward
 from .flex_flash_attn import _flex_flash_attn_forward, flex_flash_attn_func
+from .packed_index import NATIVE_INDEX_BACKENDS, PackedIndexMask
 from .ref_attn import packed_index_attn as reference_index_attn
 from .sparse_attn import INDEX_SPARSE_TILE_SIZE
 
@@ -210,7 +210,6 @@ def packed_ffa_attn(
     index_map: torch.Tensor,
     softmax_scale: float,
     *,
-    use_index_sparse: bool,
     triton_backward: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply FFA to packed query tiles and flattened KV rows selected by index_map."""
@@ -224,36 +223,8 @@ def packed_ffa_attn(
 
     pack_gqa = q_tile_padded > 1
 
-    if use_index_sparse:
-        with nvtx.record("DSA/index_sparse_convert"):
-            index_sparse_indices = index_map_to_index_sparse_indices(index_map)
-
-        if triton_backward:
-            return _ffa_with_triton_backward(
-                q,
-                k,
-                v,
-                index_map,
-                softmax_scale=softmax_scale,
-                pack_gqa=pack_gqa,
-                index_sparse_indices=index_sparse_indices,
-            )
-
-        with nvtx.record("DSA/ffa_index_sparse_forward"):
-            out, meta = flex_flash_attn_func(
-                q,
-                k,
-                v,
-                index_sparse_indices=index_sparse_indices,
-                merge_lse_grad=True,
-                swap_bwd_qk_loop=None if pack_gqa else False,
-                softmax_scale=softmax_scale,
-                pack_gqa=pack_gqa,
-            )
-        assert meta.lse is not None
-        return out, meta.lse
-
-    ref_block_size = (64, 128) if q_tile_padded <= 64 else (128, 128)
+    with nvtx.record("DSA/index_sparse_convert"):
+        index_sparse_indices = index_map_to_index_sparse_indices(index_map)
 
     if triton_backward:
         return _ffa_with_triton_backward(
@@ -263,43 +234,19 @@ def packed_ffa_attn(
             index_map,
             softmax_scale=softmax_scale,
             pack_gqa=pack_gqa,
-            ref_block_size=ref_block_size,
+            index_sparse_indices=index_sparse_indices,
         )
 
-    with nvtx.record("DSA/range_build"):
-        k_idx = index_map.reshape(-1)
-        q_idx = (
-            torch.arange(q_rows, device=q.device, dtype=torch.int32)
-            .view(-1, 1)
-            .expand(q_rows, topk)
-            .reshape(-1)
-        )
-
-        valid_k = (k_idx >= 0) & (k_idx < k.shape[0])
-        q_idx = q_idx[valid_k]
-        k_idx = k_idx[valid_k]
-    if q_idx.numel() == 0:
-        out = q.new_zeros(q_rows, q_tile_padded, v.shape[-1])
-        lse = q.new_full((q_rows, q_tile_padded), float("-inf"), dtype=torch.float32)
-        return out, lse
-
-    with nvtx.record("DSA/ffa_bwd_ranges_forward"):
-        q_ranges = torch.stack((q_idx, q_idx + 1), dim=-1).contiguous()
-        k_ranges = torch.stack((k_idx, k_idx + 1), dim=-1).contiguous()
+    with nvtx.record("DSA/ffa_index_sparse_forward"):
         out, meta = flex_flash_attn_func(
             q,
             k,
             v,
-            q_ranges=q_ranges,
-            k_ranges=k_ranges,
+            index_sparse_indices=index_sparse_indices,
+            merge_lse_grad=True,
+            swap_bwd_qk_loop=None if pack_gqa else False,
             softmax_scale=softmax_scale,
-            range_merge=True,
-            block_sparse=True,
-            sparse_k_block_size=1,
             pack_gqa=pack_gqa,
-            ref_block_size=ref_block_size,
-            bwd_q_ranges=q_ranges,
-            bwd_k_ranges=k_ranges,
         )
     assert meta.lse is not None
     return out, meta.lse
@@ -566,7 +513,7 @@ def attend_packed_indices(q, k, v, mask: PackedIndexMask, softmax_scale):
     if mask.output_buffers is not None:
         if (
             torch.is_grad_enabled()
-            or backend not in ("ffa", "ffa_triton_bwd")
+            or backend not in NATIVE_INDEX_BACKENDS
             or mask.recompute is not None
             or mask.merged is not None
             or mask.lengths is not None
@@ -581,7 +528,7 @@ def attend_packed_indices(q, k, v, mask: PackedIndexMask, softmax_scale):
         or mask.lengths is not None
     ):
         raise ValueError(
-            f"{backend} does not support packed backward policies or row lengths"
+            f"{backend!r} does not support packed backward policies or row lengths"
         )
     if backend == "torch":
         return reference_index_attn(q, k, v, mask.indices, softmax_scale)
@@ -606,8 +553,7 @@ def attend_packed_indices(q, k, v, mask: PackedIndexMask, softmax_scale):
         v,
         mask.indices,
         softmax_scale,
-        use_index_sparse=backend in ("ffa", "ffa_triton_bwd"),
-        triton_backward=backend in ("ffa_triton_bwd", "ffa_triton_bwd_ranges"),
+        triton_backward=backend == "ffa_triton_bwd",
     )
 
 

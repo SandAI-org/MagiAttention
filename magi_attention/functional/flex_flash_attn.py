@@ -21,7 +21,6 @@ from packaging import version
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import AttnSinkLayout, MagiAttentionKernelBackend
-from magi_attention.common.packed_index import PackedIndexMask
 from magi_attention.common.ranges import AttnRanges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
 from magi_attention.meta.collection.calc_meta import FA4AttnArg, check_fa4_installation
@@ -30,6 +29,7 @@ from magi_attention.utils.sparse_utils import invert_index_sparse_indices
 
 from ._flex_flash_attn_jit import _snapshot_env, get_ffa_jit_mod
 from .fa4 import fa4_bwd, fa4_fwd
+from .packed_index import PackedIndexMask
 
 try:
     from magi_attention import magi_attn_ext  # type: ignore[attr-defined]

@@ -15,61 +15,35 @@
 """Packed index masks and optional backward storage policies for FFA."""
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Literal, TypeAlias, cast, get_args
 
 import torch
 
 from magi_attention.utils.arch import is_blackwell
 
-_FFA_BACKENDS = (
-    # FFA IndexSparse: the kernel reads the DSA index map directly
-    "ffa",
-    "ffa_triton_bwd",
-    # legacy FFA paths that convert the index map into one-wide q/k ranges
-    "ffa_ranges",
-    "ffa_triton_bwd_ranges",
-)
+PackedIndexBackend: TypeAlias = Literal[
+    "ffa", "ffa_triton_bwd", "cutedsl", "triton", "torch"
+]
 NATIVE_INDEX_BACKENDS = ("ffa", "ffa_triton_bwd")
-
-_SPARSE_BACKENDS = (
-    "triton",
-    "torch",
-    # SM100 CuteDSL IndexSparse forward + backward (ffa_{fwd,bwd}_sm100_index)
-    "cutedsl",
-    *_FFA_BACKENDS,
-)
+_PACKED_INDEX_BACKENDS = get_args(PackedIndexBackend)
 
 
-def normalize_sparse_backend(backend: str) -> str:
-    backend = str(backend).lower()
-    if backend in (
-        "magiattention",
-        "magiattention_ffa",
-        "flex_flash",
-        "flex_flash_attn",
-    ):
-        backend = "ffa"
-    if backend in ("ffa_v4", "dsa_v4", "triton_bwd"):
-        backend = "ffa_triton_bwd"
-    if backend in ("cutedsl_sm100", "ffa_sm100", "ffa_sm100_index", "sm100"):
-        backend = "cutedsl"
-    if backend not in _SPARSE_BACKENDS:
+def normalize_sparse_backend(backend: str) -> PackedIndexBackend:
+    name = backend.lower()
+    if name not in _PACKED_INDEX_BACKENDS:
         raise ValueError(
-            "Unsupported DSA sparse backend "
-            f"{backend!r}; expected one of {', '.join(_SPARSE_BACKENDS)}"
+            f"Unsupported packed index backend {backend!r}; "
+            f"expected one of {', '.join(_PACKED_INDEX_BACKENDS)}"
         )
-    return backend
+    return cast(PackedIndexBackend, name)
 
 
-def resolve_native_index_backend(backend: str) -> str:
+def resolve_native_index_backend(backend: str) -> PackedIndexBackend:
     """Select the native packed-index backend for the available architecture."""
-    backend = normalize_sparse_backend(backend)
-    if (
-        backend in NATIVE_INDEX_BACKENDS
-        and torch.cuda.is_available()
-        and is_blackwell()
-    ):
+    name = normalize_sparse_backend(backend)
+    if name in NATIVE_INDEX_BACKENDS and torch.cuda.is_available() and is_blackwell():
         return "cutedsl"
-    return backend
+    return name
 
 
 @dataclass(frozen=True)
@@ -113,7 +87,7 @@ class PackedIndexMask:
     triton_autotune: bool = True
     output_buffers: tuple[torch.Tensor, torch.Tensor] | None = None
 
-    def resolve_backend(self, device: torch.device) -> str:
+    def resolve_backend(self, device: torch.device) -> PackedIndexBackend:
         """Honor an explicit implementation or use native FFA on the input device."""
         if self.backend is not None:
             return normalize_sparse_backend(self.backend)
