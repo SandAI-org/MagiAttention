@@ -186,15 +186,25 @@ def symm_group_cast_impl(
                 )
                 for x in input_list
             ]
-            if cast_lse and eff_output_lse is None:
-                assert input_lse is not None
-                eff_output_lse = torch.empty(
-                    (num_recv_tokens, int(input_lse.size(1))),
-                    dtype=input_lse.dtype,
-                    device=input_lse.device,
-                )
     else:
         num_recv_tokens = actual_output_seqlen
+
+    if (
+        not zero_copy
+        and cast_lse
+        and eff_output_lse is None
+        and num_recv_tokens > actual_output_seqlen
+    ):
+        assert input_lse is not None
+        if input_lse.ndim != 2:
+            raise RuntimeError(
+                f"input_lse must be 2D [tokens, num_heads], got shape {tuple(input_lse.shape)}"
+            )
+        eff_output_lse = torch.empty(
+            (num_recv_tokens, int(input_lse.size(1))),
+            dtype=input_lse.dtype,
+            device=input_lse.device,
+        )
 
     symm_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(group, buffer_name)
 
@@ -209,20 +219,20 @@ def symm_group_cast_impl(
                 f"Cached GrpCollSymmHandle world_size ({cached_handle.world_size}) "
                 f"does not match group world_size ({ws})"
             )
-        if (
-            cached_handle.num_tokens != in_tokens
-            or cached_handle.input_split_sizes_per_rank[rank] != in_splits
-            or cached_handle.output_split_sizes_per_rank[rank] != out_splits
-            or cached_handle.dst_indices_per_rank[rank] != dst_idx_list
-            or cached_handle.src_index_per_rank[rank] != src_idx_list
+        if not cached_handle.matches_local_cast_route(
+            rank=rank,
+            world_size=ws,
+            num_tokens=in_tokens,
+            in_splits=in_splits,
+            out_splits=out_splits,
+            dst_indices=dst_idx_list,
+            src_index=src_idx_list,
         ):
             raise ValueError(
                 "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_cast'] "
                 "does not match the supplied local routing arguments; pass a fresh "
                 "handle_dict when routing metadata changes"
             )
-        if cached_handle.num_recv_tokens != num_recv_tokens:
-            cached_handle.num_recv_tokens = num_recv_tokens
         symm_handle = cached_handle
     elif cached_handle is not None:
         raise TypeError(
@@ -247,11 +257,7 @@ def symm_group_cast_impl(
             src_index_per_rank=[item[3] for item in gathered],
         )
 
-    if handle_dict is not None:
-        handle_dict["group_cast"] = symm_handle
-        handle_dict["group_reduce"] = symm_handle
-
-    return symm_buf.group_cast(
+    result = symm_buf.group_cast(
         inputs=input_list,
         handle=symm_handle,
         outputs=output_list,
@@ -263,6 +269,14 @@ def symm_group_cast_impl(
         force_sm_send=force_sm_send,
         kernel_barrier=kernel_barrier,
     )
+
+    if symm_handle.num_recv_tokens != num_recv_tokens:
+        symm_handle.num_recv_tokens = num_recv_tokens
+    if handle_dict is not None:
+        handle_dict["group_cast"] = symm_handle
+        handle_dict["group_reduce"] = symm_handle
+
+    return result
 
 
 @nvtx.instrument

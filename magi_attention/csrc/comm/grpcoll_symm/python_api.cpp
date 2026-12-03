@@ -39,6 +39,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("kSlotAlignBytes") = magi_attn_comm::grpcoll_symm::kSlotAlignBytes;
   m.attr("kGroupAlignBytes") = magi_attn_comm::grpcoll_symm::kGroupAlignBytes;
   m.attr("kWinAlignBytes") = magi_attn_comm::grpcoll_symm::kWinAlignBytes;
+  m.attr("kMaxDebugWaitTimeoutMs") = magi_attn_comm::grpcoll_symm::kMaxDebugWaitTimeoutMs;
 
   magi_attn_comm::grpcoll_symm::register_driver(m);
   magi_attn_comm::grpcoll_symm::register_comm(m);

@@ -243,11 +243,9 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
             self._group_to_symm_ctx.pop(group, None)
 
         for key in v1_keys:
-            v1_buf = self._buffers.pop(key)
-            try:
-                v1_buf.destroy()
-            except Exception:
-                pass
+            v1_buf = self._buffers[key]
+            v1_buf.destroy()
+            self._buffers.pop(key, None)
 
         self._group_to_config.pop(group, None)
         self._group_to_common_args.pop(group, None)

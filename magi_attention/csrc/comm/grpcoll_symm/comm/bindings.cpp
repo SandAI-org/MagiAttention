@@ -202,6 +202,7 @@ void register_comm(pybind11::module_& m) {
           "Return a non-owning 1D int64 CUDA tensor view over the local SymmWorkspace.")
       .def("deregister_data_window", &SymmContext::deregister_data_window, py::arg("buf_idx"))
       .def("retired_epoch", &SymmContext::retired_epoch, py::arg("buf_idx"))
+      .def("retired_num_slots", &SymmContext::retired_num_slots, py::arg("buf_idx"))
       .def("is_buffer_attached", &SymmContext::is_buffer_attached, py::arg("buf_idx"))
       .def("active_slot_leases", &SymmContext::active_slot_leases, py::arg("buf_idx"))
       .def(

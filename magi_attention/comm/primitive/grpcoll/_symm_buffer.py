@@ -46,10 +46,10 @@ class SymmEventWork(GeneralWork):
     def wait(self) -> None:
         if self._event is not None:
             ev = self._event
-            self._event = None
             stream_ptr = int(torch.cuda.current_stream().cuda_stream)
             ev.wait(stream_ptr)
             ev.release()
+            self._event = None
 
 
 class GrpCollSymmCastResult(WorkWithPostProcessFn):
@@ -116,7 +116,8 @@ class GrpCollSymmCastResult(WorkWithPostProcessFn):
                 f"does not match SymmContext device_id ({expected_dev})"
             )
         stream_ptr = int(target_stream.cuda_stream)
-        self._symm_buffer.release_slot(self._slot_idx, self._epoch, stream_ptr)
+        with torch.cuda.device(expected_dev):
+            self._symm_buffer.release_slot(self._slot_idx, self._epoch, stream_ptr)
         self._released = True
 
 
@@ -132,9 +133,7 @@ class SymmGrpCollBuffer:
         config: GrpCollConfig | None = None,
     ) -> None:
         # DEVIATION: GrpCollConfig ring-channel sizing fields are ignored by SymmGrpCollBuffer.
-        # Reason: num_sms, nvl_chunk_size, nvl_buffer_size, rdma_chunk_size, rdma_buffer_size,
-        #   num_nvl_bytes, and num_rdma_bytes size NVSHMEM/IPC ring channels of GrpCollBuffer,
-        #   whereas SymmGrpCollBuffer sizes its NCCL symmetric data window via ensure_window_capacity().
+        # Reason: they size GrpCollBuffer rings, while SymmGrpCollBuffer sizes windows via ensure_window_capacity().
         # Recovery: grpcoll_buffer_mgr.get_config(group) returns the unmodified GrpCollConfig.
         del config
         self._group: dist.ProcessGroup = group
@@ -205,9 +204,10 @@ class SymmGrpCollBuffer:
                 f"release_slot stream device_index ({target_stream.device_index}) "
                 f"does not match SymmContext device_id ({expected_dev})"
             )
-        self._buffer.release_slot(
-            int(slot_idx), int(expected_epoch), int(target_stream.cuda_stream)
-        )
+        with torch.cuda.device(expected_dev):
+            self._buffer.release_slot(
+                int(slot_idx), int(expected_epoch), int(target_stream.cuda_stream)
+            )
 
     def destroy(self) -> None:
         self._buffer.destroy()
@@ -245,13 +245,19 @@ class SymmGrpCollBuffer:
                 sub_cache,
             )
 
+        (
+            in_splits_per_rank,
+            out_splits_per_rank,
+            dst_indices_per_rank,
+            src_index_per_rank,
+        ) = handle.snapshot_cast_routing_tables()
         plan = symm.compile_group_cast_plan(
             rank=self._rank,
             world_size=self._world_size,
-            input_split_sizes_per_rank=handle.input_split_sizes_per_rank,
-            output_split_sizes_per_rank=handle.output_split_sizes_per_rank,
-            dst_indices_per_rank=handle.dst_indices_per_rank,
-            src_index_per_rank=handle.src_index_per_rank,
+            input_split_sizes_per_rank=in_splits_per_rank,
+            output_split_sizes_per_rank=out_splits_per_rank,
+            dst_indices_per_rank=dst_indices_per_rank,
+            src_index_per_rank=src_index_per_rank,
             input_tb=list(input_tb),
             comm_tb=None,
             output_tb=None,

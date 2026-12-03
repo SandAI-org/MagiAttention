@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -190,8 +190,17 @@ class GrpCollSymmHandle(GrpCollHandle):
     output_split_sizes_per_rank: list[list[int]]
     dst_indices_per_rank: list[list[list[int]]]
     src_index_per_rank: list[list[int]]
+    _num_tokens_snapshot: int = field(init=False, repr=False, compare=False)
+    _route_snapshot: tuple[
+        tuple[tuple[int, ...], ...],
+        tuple[tuple[int, ...], ...],
+        tuple[tuple[tuple[int, ...], ...], ...],
+        tuple[tuple[int, ...], ...],
+    ] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        self.num_tokens = int(self.num_tokens)
+        self.num_recv_tokens = int(self.num_recv_tokens)
         if self.num_tokens < 0:
             raise ValueError(f"num_tokens must be >= 0, got {self.num_tokens}")
         if self.num_recv_tokens < 0:
@@ -210,6 +219,81 @@ class GrpCollSymmHandle(GrpCollHandle):
                 "All per-rank routing tables in GrpCollSymmHandle must have length world_size"
             )
 
+        self.input_split_sizes_per_rank = [
+            [int(v) for v in splits] for splits in self.input_split_sizes_per_rank
+        ]
+        self.output_split_sizes_per_rank = [
+            [int(v) for v in splits] for splits in self.output_split_sizes_per_rank
+        ]
+        self.dst_indices_per_rank = [
+            [[int(r) for r in dsts] for dsts in rank_dsts]
+            for rank_dsts in self.dst_indices_per_rank
+        ]
+        self.src_index_per_rank = [
+            [int(r) for r in srcs] for srcs in self.src_index_per_rank
+        ]
+        self._num_tokens_snapshot = self.num_tokens
+        self._route_snapshot = (
+            tuple(tuple(splits) for splits in self.input_split_sizes_per_rank),
+            tuple(tuple(splits) for splits in self.output_split_sizes_per_rank),
+            tuple(
+                tuple(tuple(dsts) for dsts in rank_dsts)
+                for rank_dsts in self.dst_indices_per_rank
+            ),
+            tuple(tuple(srcs) for srcs in self.src_index_per_rank),
+        )
+
     @property
     def world_size(self) -> int:
-        return len(self.input_split_sizes_per_rank)
+        return len(self._route_snapshot[0])
+
+    def matches_local_cast_route(
+        self,
+        rank: int,
+        world_size: int,
+        num_tokens: int,
+        in_splits: list[int],
+        out_splits: list[int],
+        dst_indices: list[list[int]],
+        src_index: list[int],
+    ) -> bool:
+        """Check whether the immutable route snapshot and fields match the supplied local cast route."""
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if (
+            len(in_snap) != world_size
+            or self._num_tokens_snapshot != num_tokens
+            or self.num_tokens != num_tokens
+        ):
+            return False
+        if (
+            in_snap[rank] != tuple(in_splits)
+            or out_snap[rank] != tuple(out_splits)
+            or dst_snap[rank] != tuple(tuple(d) for d in dst_indices)
+            or src_snap[rank] != tuple(src_index)
+        ):
+            return False
+        if (
+            self.input_split_sizes_per_rank[rank] != in_splits
+            or self.output_split_sizes_per_rank[rank] != out_splits
+            or self.dst_indices_per_rank[rank] != dst_indices
+            or self.src_index_per_rank[rank] != src_index
+        ):
+            return False
+        return True
+
+    def snapshot_cast_routing_tables(
+        self,
+    ) -> tuple[
+        list[list[int]],
+        list[list[int]],
+        list[list[list[int]]],
+        list[list[int]],
+    ]:
+        """Materialize fresh nested routing lists from the immutable construction snapshot."""
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        return (
+            [list(splits) for splits in in_snap],
+            [list(splits) for splits in out_snap],
+            [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
+            [list(srcs) for srcs in src_snap],
+        )

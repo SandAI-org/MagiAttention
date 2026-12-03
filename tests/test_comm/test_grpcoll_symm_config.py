@@ -64,6 +64,11 @@ class TestGrpCollSymmConfig(TestCase):
         self.assertEqual(magi_attn_comm_symm.kSlotAlignBytes, 4096)
         self.assertEqual(magi_attn_comm_symm.kGroupAlignBytes, 256)
         self.assertEqual(magi_attn_comm_symm.kWinAlignBytes, 2 * 1024 * 1024)
+        self.assertEqual(magi_attn_comm_symm.kMaxDebugWaitTimeoutMs, 18446744073709)
+        self.assertEqual(
+            magi_attn_comm_symm.kMaxDebugWaitTimeoutMs,
+            env.comm._MAX_DEBUG_WAIT_TIMEOUT_MS,
+        )
 
     def test_native_grpcoll_impl_enum_reexport(self) -> None:
         self.assertIs(NativeGrpCollImpl, EnumNativeGrpCollImpl)

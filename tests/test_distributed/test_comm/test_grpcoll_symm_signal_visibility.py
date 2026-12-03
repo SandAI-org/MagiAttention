@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import datetime
-import socket
 from pathlib import Path
 
 import torch
@@ -139,20 +138,40 @@ class TestGrpCollSymmSignalVisibilityBase(DistTestBase):
         return "nccl"
 
     def _spawn_processes(self) -> None:
-        # Use loopback TCPStore rendezvous to avoid c10d::FileStore flock EAGAIN on FUSE TMPDIR.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            tcp_port = int(sock.getsockname()[1])
-        Path(self.file_name).write_text(str(tcp_port), encoding="utf-8")
+        # Hold a master TCPStore in the parent process across spawn to avoid port TOCTOU races
+        # and c10d::FileStore flock EAGAIN on FUSE TMPDIR.
+        self._tcp_master_store: dist.TCPStore | None = dist.TCPStore(
+            "127.0.0.1",
+            0,
+            self.world_size,
+            is_master=True,
+            wait_for_workers=False,
+        )
+        Path(self.file_name).write_text(
+            str(self._tcp_master_store.port), encoding="utf-8"
+        )
         super()._spawn_processes()
+
+    def tearDown(self) -> None:
+        try:
+            super().tearDown()
+        finally:
+            self._tcp_master_store = None
 
     def init_pg(self) -> None:
         tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
+        client_store = dist.TCPStore(
+            "127.0.0.1",
+            tcp_port,
+            self.world_size,
+            is_master=False,
+            timeout=datetime.timedelta(minutes=30),
+        )
         dist.init_process_group(
             backend=self.backend,
+            store=client_store,
             world_size=self.world_size,
             rank=self.rank,
-            init_method=f"tcp://127.0.0.1:{tcp_port}",
             timeout=datetime.timedelta(minutes=30),
         )
         torch.cuda.set_device(self.rank)

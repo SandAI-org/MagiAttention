@@ -97,6 +97,9 @@ constexpr size_t kGroupAlignBytes = 256;
 // Symmetric memory allocation granularity (2 MiB).
 constexpr size_t kWinAlignBytes = 2 * 1024 * 1024;
 
+// Maximum watchdog timeout in milliseconds representable in 64-bit nanoseconds.
+inline constexpr uint64_t kMaxDebugWaitTimeoutMs = UINT64_MAX / 1000000ULL;
+
 static_assert(kGroupAlignBytes % kDataUnitBytes == 0, "kGroupAlignBytes must be a multiple of kDataUnitBytes");
 static_assert(kGroupAlignBytes % kLseUnitBytes == 0, "kGroupAlignBytes must be a multiple of kLseUnitBytes");
 static_assert(kSlotAlignBytes % kGroupAlignBytes == 0, "kSlotAlignBytes must be a multiple of kGroupAlignBytes");

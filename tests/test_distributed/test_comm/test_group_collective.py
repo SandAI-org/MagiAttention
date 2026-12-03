@@ -14,7 +14,6 @@
 
 import datetime
 import importlib.util
-import socket
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -72,20 +71,40 @@ class TestGroupCollective(DistTestBase):
         return "nccl"
 
     def _spawn_processes(self) -> None:
-        # Use loopback TCPStore rendezvous to avoid c10d::FileStore flock EAGAIN on FUSE TMPDIR.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            tcp_port = int(sock.getsockname()[1])
-        Path(self.file_name).write_text(str(tcp_port), encoding="utf-8")
+        # Hold a master TCPStore in the parent process across spawn to avoid port TOCTOU races
+        # and c10d::FileStore flock EAGAIN on FUSE TMPDIR.
+        self._tcp_master_store: dist.TCPStore | None = dist.TCPStore(
+            "127.0.0.1",
+            0,
+            self.world_size,
+            is_master=True,
+            wait_for_workers=False,
+        )
+        Path(self.file_name).write_text(
+            str(self._tcp_master_store.port), encoding="utf-8"
+        )
         super()._spawn_processes()
+
+    def tearDown(self) -> None:
+        try:
+            super().tearDown()
+        finally:
+            self._tcp_master_store = None
 
     def init_pg(self):
         tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
+        client_store = dist.TCPStore(
+            "127.0.0.1",
+            tcp_port,
+            self.world_size,
+            is_master=False,
+            timeout=datetime.timedelta(minutes=30),
+        )
         dist.init_process_group(
             backend=self.backend,
+            store=client_store,
             world_size=self.world_size,
             rank=self.rank,
-            init_method=f"tcp://127.0.0.1:{tcp_port}",
             timeout=datetime.timedelta(minutes=30),
         )
         torch.cuda.set_device(self.rank)
@@ -1655,19 +1674,38 @@ class TestSymmGroupCastBase(DistTestBase):
         return "nccl"
 
     def _spawn_processes(self) -> None:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(("127.0.0.1", 0))
-            tcp_port = int(sock.getsockname()[1])
-        Path(self.file_name).write_text(str(tcp_port), encoding="utf-8")
+        self._tcp_master_store: dist.TCPStore | None = dist.TCPStore(
+            "127.0.0.1",
+            0,
+            self.world_size,
+            is_master=True,
+            wait_for_workers=False,
+        )
+        Path(self.file_name).write_text(
+            str(self._tcp_master_store.port), encoding="utf-8"
+        )
         super()._spawn_processes()
+
+    def tearDown(self) -> None:
+        try:
+            super().tearDown()
+        finally:
+            self._tcp_master_store = None
 
     def init_pg(self) -> None:
         tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
+        client_store = dist.TCPStore(
+            "127.0.0.1",
+            tcp_port,
+            self.world_size,
+            is_master=False,
+            timeout=datetime.timedelta(minutes=30),
+        )
         dist.init_process_group(
             backend=self.backend,
+            store=client_store,
             world_size=self.world_size,
             rank=self.rank,
-            init_method=f"tcp://127.0.0.1:{tcp_port}",
             timeout=datetime.timedelta(minutes=30),
         )
         torch.cuda.set_device(self.rank)
@@ -2765,6 +2803,12 @@ class TestSymmGroupCastBase(DistTestBase):
         self.assertTrue(qo_buf.is_destroyed)
         self.assertFalse(ctx_ref.is_buffer_attached(2))
         self.assertEqual(ctx_ref.retired_epoch(2), expected_retired_ep)
+        self.assertEqual(ctx_ref.retired_num_slots(2), 3)
+
+        # Re-attaching with a mismatched num_slots after retiring at epoch > 0 must fail cleanly.
+        with self.assertRaisesRegex(RuntimeError, "num_slots"):
+            symm.SymmBuffer(ctx_ref, 2, 1)
+        self.assertFalse(ctx_ref.is_buffer_attached(2))
 
         recreated_qo = grpcoll_buffer_mgr.get_symm_buffer(
             self.process_group, GrpCollBufferName.GroupCastQO
@@ -2899,11 +2943,38 @@ class TestSymmGroupCastBase(DistTestBase):
             )
             self.assertEqual(recreated_qo.context.active_slot_leases(2), 1)
 
-        got_ver_x = w_verify.wait_post_process()
-        self._assert_bitwise_match(
-            got_ver_x, None, ref_ver_x, None, actual_out, "immediate_release_followup"
-        )
-        w_verify.release()
+            # With foreign_dev active: stream=None rejects foreign current_stream, whereas
+            # wait_post_process() and explicit release(stream=own_default_stream) succeed cleanly.
+            own_default_stream = torch.cuda.default_stream(
+                recreated_qo.context.device_id
+            )
+            with torch.cuda.device(foreign_dev):
+                with self.assertRaisesRegex(RuntimeError, "device"):
+                    w_verify.release()
+                self.assertFalse(w_verify.is_released)
+                got_ver_x = w_verify.wait_post_process()
+            self._assert_bitwise_match(
+                got_ver_x,
+                None,
+                ref_ver_x,
+                None,
+                actual_out,
+                "immediate_release_followup",
+            )
+            with torch.cuda.device(foreign_dev):
+                w_verify.release(stream=own_default_stream)
+            self.assertTrue(w_verify.is_released)
+        else:
+            got_ver_x = w_verify.wait_post_process()
+            self._assert_bitwise_match(
+                got_ver_x,
+                None,
+                ref_ver_x,
+                None,
+                actual_out,
+                "immediate_release_followup",
+            )
+            w_verify.release()
         self.assertEqual(recreated_qo.context.active_slot_leases(2), 0)
 
         # 3. [P1-3] split_alignment=2, cached-handle route mismatch rejection, and debug_wait overflow guard.
@@ -3011,6 +3082,7 @@ class TestSymmGroupCastBase(DistTestBase):
             )
 
         padded_buf = torch.empty((8, 2, 64), dtype=torch.bfloat16, device=self.device)
+        lse_route = self._make_seeded_tensor((4, 3), torch.float32, seed=77500 + rank)
         w_padded_reuse = group_cast(
             input=x_route,
             output=padded_buf,
@@ -3020,12 +3092,61 @@ class TestSymmGroupCastBase(DistTestBase):
             src_index=[rank, rank],
             group=self.process_group,
             async_op=False,
+            cast_lse=True,
+            input_lse=lse_route,
+            output_lse=None,
             native_grpcoll_handle_dict=route_hdict,
         )
-        w_padded_reuse.wait_post_process()
+        got_px, got_plse = w_padded_reuse.wait_post_process()
         self.assertIs(route_hdict["group_cast"], orig_handle)
         self.assertEqual(orig_handle.num_recv_tokens, 8)
+        self.assertEqual(got_px.size(0), 8)
+        self.assertEqual(got_plse.size(0), 8)
         self.assertTrue(torch.equal(padded_buf[:4], x_route))
+        self.assertTrue(torch.equal(got_plse[:4], lse_route))
+
+        # In-place mutation of caller dst_indices or handle lists must raise ValueError on reuse,
+        # and a failed cast must not populate an empty handle_dict.
+        mut_dst = [[rank], [rank]]
+        mut_hdict: dict[str, GrpCollHandle | None] = {}
+        group_cast(
+            input=x_route,
+            output=None,
+            input_split_sizes=[2, 2],
+            output_split_sizes=[2, 2],
+            dst_indices=mut_dst,
+            src_index=[rank, rank],
+            group=self.process_group,
+            async_op=False,
+            native_grpcoll_handle_dict=mut_hdict,
+        ).wait_post_process()
+        mut_dst[1].clear()
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            group_cast(
+                input=x_route,
+                output=None,
+                input_split_sizes=[2, 2],
+                output_split_sizes=[2],
+                dst_indices=mut_dst,
+                src_index=[rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=mut_hdict,
+            )
+
+        fail_hdict: dict[str, GrpCollHandle | None] = {}
+        bad_tb_route = torch.zeros((4, 1, 3), dtype=torch.bfloat16, device=self.device)
+        with self.assertRaisesRegex(RuntimeError, "divisible by 16"):
+            group_cast(
+                input=bad_tb_route,
+                output=None,
+                input_split_sizes=[2, 2],
+                output_split_sizes=[2, 2],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=fail_hdict,
+            )
+        self.assertEqual(fail_hdict, {})
 
         # Direct C++ debug_wait_timeout_ms overflow guard without mutating epoch.
         overflow_plan = symm.compile_group_cast_plan(
@@ -3055,7 +3176,9 @@ class TestSymmGroupCastBase(DistTestBase):
             )
 
         route_cases = generate_symm_cast_route_cases(ws)
-        with switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", "symm"):
+        with switch_env("MAGI_ATTENTION_HIERARCHICAL_COMM", "0"), switch_env(
+            "MAGI_ATTENTION_NATIVE_GRPCOLL", "symm"
+        ):
             self._run_route_and_dtype_matrix(route_cases)
             self._run_lse_heads_and_unaligned_4b_fallback(route_cases[2])
             self._run_zero_copy_multi_epoch_and_streams(route_cases[2])
