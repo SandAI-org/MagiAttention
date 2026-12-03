@@ -319,7 +319,7 @@ class _PackedLSEMerge(torch.autograd.Function):
         return d_out_w, d_lse_w, d_out_flat, d_lse_flat, d_bias, None, None, None, None
 
 
-def packed_lse_merge(
+def merge_packed_attn(
     out_w: torch.Tensor,  # [S, H, D] window branch
     lse_w: torch.Tensor,  # [S, H] fp32
     out_flat: torch.Tensor,  # [C * G, T, D] packed IndexSparse output
@@ -330,7 +330,7 @@ def packed_lse_merge(
     heads_per_group: int,
     bias: Optional[torch.Tensor] = None,  # [H] fp32 added to lse_flat
 ) -> torch.Tensor:
-    """_LSEMergeN([out_w, unpack(out_flat)], [lse_w, unpack(lse_flat) (+ bias)], rows=V)."""
+    """Merge a packed partial into the dense output with autograd."""
     _check_merge_inputs(out_w, out_flat)
     return _PackedLSEMerge.apply(
         out_w, lse_w, out_flat, lse_flat, bias, qrow0, t0, int(V), int(heads_per_group)
@@ -339,13 +339,13 @@ def packed_lse_merge(
 
 def _check_merge_inputs(out_w: torch.Tensor, out_flat: torch.Tensor) -> None:
     if out_w.stride(-1) != 1 or out_flat.stride(-1) != 1:
-        raise ValueError("packed_lse_merge needs unit-stride head_dim")
+        raise ValueError("merge_packed_attn needs unit-stride head_dim")
     D = out_w.shape[-1]
     if D & (D - 1):
-        raise ValueError(f"packed_lse_merge: head_dim {D} must be a power of two")
+        raise ValueError(f"merge_packed_attn: head_dim {D} must be a power of two")
 
 
-def packed_lse_merged(
+def merge_packed_attn_with_lse(
     out_w: torch.Tensor,
     lse_w: torch.Tensor,
     out_flat: torch.Tensor,
@@ -356,8 +356,7 @@ def packed_lse_merged(
     heads_per_group: int,
     bias: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """packed_lse_merge's forward without autograd: new (out, fp32 lse)
-    tensors (the final merge of final_out.finish_final)."""
+    """Return the merged output and FP32 LSE for a caller that owns backward."""
     _check_merge_inputs(out_w, out_flat)
     out = out_w.detach().clone()
     lse_w = lse_w.detach().float().contiguous()
@@ -377,7 +376,7 @@ def packed_lse_merged(
     return out, lse
 
 
-__all__ = ["packed_lse_merge", "packed_lse_merged"]
+__all__ = ["merge_packed_attn", "merge_packed_attn_with_lse"]
 
 
 @triton.jit
