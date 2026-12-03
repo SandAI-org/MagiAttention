@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import importlib
 import importlib.resources
 import itertools
@@ -628,6 +629,225 @@ def build_magi_attn_comm_module(
     )
 
 
+class _DlInfo(ctypes.Structure):
+    _fields_ = [
+        ("dli_fname", ctypes.c_char_p),
+        ("dli_fbase", ctypes.c_void_p),
+        ("dli_sname", ctypes.c_char_p),
+        ("dli_saddr", ctypes.c_void_p),
+    ]
+
+
+def _nccl_version_tuple_to_code(major: int, minor: int, patch: int) -> int:
+    if major <= 2 and minor <= 8:
+        return major * 1000 + minor * 100 + patch
+    return major * 10000 + minor * 100 + patch
+
+
+def find_nccl_for_symm() -> tuple[Path | None, Path | None, int]:
+    """Locate the NCCL shared library loaded in the current process and verify headers.
+
+    Uses ``dladdr`` on ``ncclGetVersion`` from ``libnccl.so.2`` (loaded by ``torch``),
+    resolves the matching ``include`` directory, verifies that both ``<nccl.h>`` and
+    ``<nccl_device/core.h>`` exist, and returns ``(extra_include_dir, extra_lib_dir,
+    torch_nccl_version_code)``.
+    """
+    raw_torch_ver = torch.cuda.nccl.version()
+    if isinstance(raw_torch_ver, tuple):
+        major, minor, patch = (int(x) for x in raw_torch_ver)
+        torch_nccl_version_code = _nccl_version_tuple_to_code(major, minor, patch)
+    else:
+        torch_nccl_version_code = int(raw_torch_ver)
+
+    if torch_nccl_version_code < 23004:
+        raise RuntimeError(
+            f"magi_attn_comm_symm requires NCCL >= 2.30.4 (23004), "
+            f"got torch.cuda.nccl.version()={raw_torch_ver!r} ({torch_nccl_version_code})."
+        )
+
+    try:
+        nccl_lib = ctypes.CDLL("libnccl.so.2")
+    except OSError as e:
+        raise RuntimeError(
+            "Failed to load libnccl.so.2 via ctypes while configuring magi_attn_comm_symm."
+        ) from e
+
+    nccl_get_version = nccl_lib.ncclGetVersion
+    nccl_get_version.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    nccl_get_version.restype = ctypes.c_int
+    loaded_version = ctypes.c_int(0)
+    rc = nccl_get_version(ctypes.byref(loaded_version))
+    if rc != 0 or loaded_version.value != torch_nccl_version_code:
+        raise RuntimeError(
+            f"Loaded libnccl.so.2 version ({loaded_version.value}, rc={rc}) does not match "
+            f"torch.cuda.nccl.version() ({torch_nccl_version_code})."
+        )
+
+    sym_addr = ctypes.cast(nccl_lib.ncclGetVersion, ctypes.c_void_p).value
+    if not sym_addr:
+        raise RuntimeError(
+            "Failed to obtain symbol address for ncclGetVersion from libnccl.so.2."
+        )
+
+    libc = ctypes.CDLL(None)
+    dladdr = libc.dladdr
+    dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+    dladdr.restype = ctypes.c_int
+    dl_info = _DlInfo()
+    if (
+        dladdr(ctypes.c_void_p(sym_addr), ctypes.byref(dl_info)) == 0
+        or not dl_info.dli_fname
+    ):
+        raise RuntimeError(
+            "dladdr failed to resolve the shared object path for ncclGetVersion."
+        )
+
+    nccl_so_path = Path(os.fsdecode(dl_info.dli_fname)).resolve()
+    lib_dir = nccl_so_path.parent
+
+    system_lib_dirs = {
+        Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/lib/x86_64-linux-gnu"),
+        Path("/usr/lib/aarch64-linux-gnu"),
+        Path("/lib/aarch64-linux-gnu"),
+        Path("/usr/lib64"),
+        Path("/lib64"),
+        Path("/usr/lib"),
+        Path("/lib"),
+    }
+    if lib_dir in system_lib_dirs:
+        include_dir = Path("/usr/include")
+        extra_include_dir: Path | None = None
+        extra_lib_dir: Path | None = None
+    elif lib_dir.name in ("lib", "lib64"):
+        include_dir = lib_dir.parent / "include"
+        extra_include_dir = include_dir
+        extra_lib_dir = lib_dir
+    else:
+        raise RuntimeError(
+            f"Cannot map NCCL library directory {lib_dir} (from {nccl_so_path}) to an include directory."
+        )
+
+    nccl_header = include_dir / "nccl.h"
+    nccl_dev_core_header = include_dir / "nccl_device" / "core.h"
+    if not nccl_header.is_file() or not nccl_dev_core_header.is_file():
+        raise RuntimeError(
+            f"Required NCCL symmetric-memory headers missing for {nccl_so_path}: "
+            f"expected {nccl_header} (exists={nccl_header.is_file()}) and "
+            f"{nccl_dev_core_header} (exists={nccl_dev_core_header.is_file()})."
+        )
+
+    return extra_include_dir, extra_lib_dir, torch_nccl_version_code
+
+
+def build_magi_attn_comm_symm_module(
+    repo_dir: Path,
+    csrc_dir: Path,
+    common_dir: Path,
+    extensions_dir: Path,
+) -> Extension | None:
+    """Construct the non-RDC AOT CUDA extension for ``magi_attn_comm_symm``."""
+    capabilities = resolve_build_capabilities()
+    (
+        extra_nccl_include_dir,
+        extra_nccl_lib_dir,
+        torch_nccl_version_code,
+    ) = find_nccl_for_symm()
+
+    if is_in_info_stage() or is_in_wheel_stage():
+        print(
+            f"Building magi_attn_comm_symm for compute capabilities: {capabilities}, "
+            f"NCCL version code: {torch_nccl_version_code}"
+        )
+
+    grpcoll_symm_dir_abs = csrc_dir / "comm" / "grpcoll_symm"
+    sources = sorted(
+        str(path.relative_to(repo_dir))
+        for pattern in ("*.cpp", "*.cu")
+        for path in grpcoll_symm_dir_abs.rglob(pattern)
+    )
+    if not sources:
+        raise RuntimeError(
+            f"No C++/CUDA source files found under {grpcoll_symm_dir_abs}."
+        )
+
+    include_dirs: list[str | Path] = []
+    if extra_nccl_include_dir is not None:
+        include_dirs.append(extra_nccl_include_dir)
+    include_dirs.extend(
+        [
+            CUDA13_CCCL_PATH,
+            common_dir,
+            extensions_dir,
+            grpcoll_symm_dir_abs / "include",
+            grpcoll_symm_dir_abs,
+        ]
+    )
+
+    common_defines = [
+        f"-DMAGI_SYMM_TORCH_NCCL_VERSION_CODE={torch_nccl_version_code}",
+        "-DDISABLE_NVSHMEM",
+    ]
+
+    cxx_flags = [
+        "-O3",
+        "-std=c++20",
+        "-Wno-deprecated-declarations",
+        "-Wno-unused-variable",
+        "-Wno-sign-compare",
+        "-Wno-reorder",
+        "-Wno-attributes",
+        *common_defines,
+    ]
+
+    # Non-RDC and IEEE-754 compliant (no -rdc=true and no -use_fast_math).
+    nvcc_flags = [
+        "-O3",
+        "-Xptxas",
+        "-v",
+        "-std=c++20",
+        "-lineinfo",
+        *common_defines,
+        *get_gencode_flags(capabilities),
+    ]
+
+    library_dirs: list[str] = []
+    if extra_nccl_lib_dir is not None:
+        library_dirs.append(str(extra_nccl_lib_dir))
+
+    extra_link_args: list[str] = []
+    ext_suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    magi_attn_ext_lib = repo_dir / PACKAGE_NAME / f"magi_attn_ext{ext_suffix}"
+
+    if magi_attn_ext_lib.exists():
+        lib_dir = str(magi_attn_ext_lib.parent)
+        extra_link_args.append(f"-L{lib_dir}")
+        extra_link_args.append(f"-l:{magi_attn_ext_lib.name}")
+        extra_link_args.append("-Wl,-rpath,$ORIGIN")
+    elif not is_in_info_stage():
+        raise RuntimeError(
+            f"Sibling extension library not found: {magi_attn_ext_lib}. "
+            "Make sure to build `magi_attn_ext` first since `magi_attn_comm_symm` depends on it. "
+            "You might need to check whether `MAGI_ATTENTION_SKIP_MAGI_ATTN_EXT_BUILD` "
+            "is accidentally set to `1`."
+        )
+
+    # Link NCCL by SONAME without a hardcoded NCCL RPATH so the dynamic loader reuses PyTorch's instance.
+    extra_link_args.append("-l:libnccl.so.2")
+
+    return maybe_make_magi_cuda_extension(
+        name="magi_attn_comm_symm",
+        include_dirs=include_dirs,
+        library_dirs=library_dirs,
+        sources=sources,
+        extra_compile_args={
+            "cxx": cxx_flags,
+            "nvcc": nvcc_flags,
+        },
+        extra_link_args=extra_link_args,
+    )
+
+
 def prebuild_ffa_kernels() -> None:
     if not is_in_wheel_stage():
         return
@@ -914,6 +1134,16 @@ if not SKIP_CUDA_BUILD:
     )
     if magi_attn_comm_module is not None:
         ext_modules.append(magi_attn_comm_module)
+
+    # build magi attn comm symm module
+    magi_attn_comm_symm_module = build_magi_attn_comm_symm_module(
+        repo_dir=repo_dir,
+        csrc_dir=csrc_dir,
+        common_dir=common_dir,
+        extensions_dir=extensions_dir,
+    )
+    if magi_attn_comm_symm_module is not None:
+        ext_modules.append(magi_attn_comm_symm_module)
 else:
     print(f"{title_left_str}Skipping CUDA build{title_right_str}")
 

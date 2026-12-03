@@ -208,10 +208,16 @@ This is for now a workaround solution might be removed or updated in the future.
 
 **MAGI_ATTENTION_NATIVE_GRPCOLL**
 
-- **Defaults to:** `0`
-- **Used by:** `magi_attention.env.comm.is_native_grpcoll_enable`
+- **Defaults to:** `0` (options: `0`, `1`, `symm`)
+- **Used by:** `magi_attention.env.comm.native_grpcoll_impl`, `magi_attention.env.comm.is_native_grpcoll_enable`
 
-Toggle this env variable to `1` to enable native kernel implementation for group collective comm.
+Set this env variable to select the native kernel implementation for group collective comm:
+
+- `0` (or empty): disable native group collective kernels.
+- `1`: enable the NVSHMEM/IPC native group collective implementation (`NativeGrpCollImpl.V1`).
+- `symm`: enable the intra-node NCCL symmetric-memory group collective implementation (`NativeGrpCollImpl.SYMM`; requires `NCCL >= 2.30.4` and `CUDA_DEVICE_MAX_CONNECTIONS > 1`).
+
+Any unknown value raises `ValueError`.
 
 ```{note}
 This feature is experimental and under active development for now, and not compatible with many other features,
@@ -347,9 +353,9 @@ Set the value of this env variable to control the maximum LRU cache size of `dis
 **CUDA_DEVICE_MAX_CONNECTIONS**
 
 - **Defaults to:** `8`
-- **Used by:** `magi_attention.env.general.is_cuda_device_max_connections_one`
+- **Used by:** `magi_attention.env.general.cuda_device_max_connections`, `magi_attention.env.general.is_cuda_device_max_connections_one`
 
-This environment variable defines the number of hardware queues that CUDA streams can utilize. Increasing this value can improve the overlap of communication and computation, but may also increase PCIe traffic.
+This environment variable defines the number of hardware queues that CUDA streams can utilize, and must be a positive integer (`0`, negative values, and non-integer strings raise `ValueError`). Increasing this value can improve the overlap of communication and computation, but may also increase PCIe traffic.
 
 
 ## For Debug
@@ -532,7 +538,7 @@ Toggle this env variable to `1` can skip building `magi_attn_ext`.
 - **Defaults to:** `0`
 - **Used by:** `setup.py`
 
-Toggle this env variable to `1` can skip building `magi_attn_comm`.
+Toggle this env variable to `1` to skip building `magi_attn_comm`; `magi_attn_comm_symm` continues to build unless `MAGI_ATTENTION_SKIP_CUDA_BUILD=1`.
 
 **MAGI_ATTENTION_FORCE_CXX11_ABI**
 
@@ -560,7 +566,7 @@ Set this env variable to specify the cache directory for pre-compiled `FFA_FA4` 
 - **Defaults to:** unset (auto-detect the current GPU device)
 - **Used by:** `setup.py`
 
-Set this env variable to specify the compute capability used to build MagiAttention extension modules (affects `magi_attn_comm` and `create_block_mask`). Supports comma-separated values for multi-arch builds, e.g. `MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`. If not set, we will try to detect the compute capability of the current GPU device, and raise an error if detection fails.
+Set this env variable to specify the compute capability used to build MagiAttention extension modules (affects `magi_attn_comm`, `magi_attn_comm_symm`, and `create_block_mask`). Supports comma-separated values for multi-arch builds, e.g. `MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`. If not set, we will try to detect the compute capability of the current GPU device, and raise an error if detection fails.
 
 **MAGI_ATTENTION_ALLOW_BUILD_WITH_CUDA12**
 

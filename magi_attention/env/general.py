@@ -30,6 +30,7 @@ __all__ = [
     "is_flatten_head_groups_enable",
     "kernel_backend",
     "precision",
+    "cuda_device_max_connections",
     "is_cuda_device_max_connections_one",
     "is_deterministic_mode_enable",
     "is_profile_mode_enable",
@@ -168,6 +169,16 @@ def precision() -> "MagiAttentionPrecision | None":
 # ------------------------------------------------------------------ #
 
 
+def cuda_device_max_connections() -> int:
+    """Return the positive integer value of ``CUDA_DEVICE_MAX_CONNECTIONS`` (default ``8``)."""
+    max_connections = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+    if max_connections < 1:
+        raise ValueError(
+            f"CUDA_DEVICE_MAX_CONNECTIONS must be a positive integer, got {max_connections}"
+        )
+    return max_connections
+
+
 def is_cuda_device_max_connections_one() -> bool:
     """
     Check if "CUDA_DEVICE_MAX_CONNECTIONS" is set to ``1``,
@@ -175,7 +186,7 @@ def is_cuda_device_max_connections_one() -> bool:
 
     Default value is ``8``
     """
-    return os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8") == "1"
+    return cuda_device_max_connections() == 1
 
 
 def is_deterministic_mode_enable() -> bool:

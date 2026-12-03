@@ -176,3 +176,10 @@ class GrpCollBufferName(Enum):
     GroupReduceDefault = "group_reduce_default"
     GroupCastQO = "group_cast_qo"
     GroupReduceQO = "group_reduce_qo"
+
+
+class NativeGrpCollImpl(Enum):
+    """The enum used to specify the native group-collective implementation."""
+
+    V1 = "1"
+    SYMM = "symm"
