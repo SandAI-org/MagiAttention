@@ -66,14 +66,20 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
   SYMM_HOST_ASSERT(buf_idx_ >= 0 && buf_idx_ < kNumBuffers, "buf_idx out of range [0, kNumBuffers)");
   SYMM_HOST_ASSERT(num_slots_ >= 1 && num_slots_ <= kMaxSlots, "num_slots out of range [1, kMaxSlots]");
 
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(ctx_->device_id()));
-  ev_in_ = ctx_->acquire_event();
+  epoch_ = ctx_->attach_buffer(buf_idx_);
+  if (ctx_->has_data_window(buf_idx_)) {
+    const size_t registered_win = ctx_->data_window_size(buf_idx_);
+    slot_stride_bytes_ = (registered_win / static_cast<size_t>(num_slots_)) & ~(kSlotAlignBytes - 1);
+  }
 
-  int allocated_slots = 0;
   try {
+    c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(ctx_->device_id()));
+    ev_in_ = ctx_->acquire_event();
+
     for (int s = 0; s < num_slots_; ++s) {
       const size_t idx = static_cast<size_t>(s);
       release_event_[idx] = ctx_->acquire_event();
+      recv_ready_event_[idx] = ctx_->acquire_event();
       auto& staging = slot_staging_[idx];
       staging.h2d_done_event = ctx_->acquire_event();
       CUDA_RUNTIME_CHECK(cudaHostAlloc(&staging.pinned_ptr, kInitialDescriptorStagingBytes, cudaHostAllocDefault));
@@ -85,13 +91,18 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
         throw;
       }
       staging.capacity_bytes = kInitialDescriptorStagingBytes;
-      allocated_slots = s + 1;
     }
+
+    ce_dsts_.reserve(64);
+    ce_srcs_.reserve(64);
+    ce_sizes_.reserve(64);
   } catch (...) {
-    for (int s = 0; s < allocated_slots; ++s) {
-      auto& staging = slot_staging_[static_cast<size_t>(s)];
+    for (int s = 0; s < num_slots_; ++s) {
+      const size_t idx = static_cast<size_t>(s);
+      auto& staging = slot_staging_[idx];
       staging.h2d_done_event.release();
-      release_event_[static_cast<size_t>(s)].release();
+      release_event_[idx].release();
+      recv_ready_event_[idx].release();
       if (staging.dev_ptr != nullptr) {
         (void)cudaFree(staging.dev_ptr);
         staging.dev_ptr = nullptr;
@@ -103,27 +114,39 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
       staging.capacity_bytes = 0;
     }
     ev_in_.release();
+    ctx_->detach_buffer(buf_idx_, epoch_);
     throw;
   }
 
-  ce_dsts_.reserve(64);
-  ce_srcs_.reserve(64);
-  ce_sizes_.reserve(64);
   destroyed_ = false;
 }
 
 SymmBuffer::~SymmBuffer() noexcept {
   if (!destroyed_) {
     try {
-      destroy();
+      destroy_impl(true);
     } catch (...) {
     }
   }
 }
 
 void SymmBuffer::destroy() {
+  destroy_impl(false);
+}
+
+void SymmBuffer::destroy_impl(bool from_dtor) {
   if (destroyed_) {
     return;
+  }
+
+  if (!from_dtor) {
+    for (int s = 0; s < num_slots_; ++s) {
+      const size_t idx = static_cast<size_t>(s);
+      SYMM_HOST_ASSERT(
+          !slot_in_use_[idx],
+          "Cannot destroy SymmBuffer (buf_idx=" + std::to_string(buf_idx_) + ") while zero-copy slot " + std::to_string(s) +
+              " (epoch=" + std::to_string(slot_active_epoch_[idx]) + ") is still in use; call work.release() before releasing buffer");
+    }
   }
 
   const int dev_id = ctx_ != nullptr ? ctx_->device_id() : -1;
@@ -134,30 +157,56 @@ void SymmBuffer::destroy() {
   }
 
   if (ctx_ != nullptr && !ctx_->is_closed()) {
-    CUDA_RUNTIME_CHECK(cudaStreamSynchronize(ctx_->comm_stream(buf_idx_).stream()));
+    if (!from_dtor) {
+      CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+    } else {
+      const cudaError_t sync_err = cudaDeviceSynchronize();
+      if (sync_err != cudaSuccess && sync_err != cudaErrorCudartUnloading) {
+        (void)cudaGetLastError();
+      }
+    }
   }
 
   ev_in_.release();
   for (int s = 0; s < num_slots_; ++s) {
     const size_t idx = static_cast<size_t>(s);
     auto& staging = slot_staging_[idx];
-    if (staging.h2d_done_event.valid() && staging.h2d_done_event.is_recorded()) {
+    if (!from_dtor && staging.h2d_done_event.valid() && staging.h2d_done_event.is_recorded()) {
       staging.h2d_done_event.synchronize();
     }
     staging.h2d_done_event.release();
     release_event_[idx].release();
+    recv_ready_event_[idx].release();
 
     if (staging.dev_ptr != nullptr) {
-      CUDA_RUNTIME_CHECK(cudaFree(staging.dev_ptr));
+      if (!from_dtor) {
+        CUDA_RUNTIME_CHECK(cudaFree(staging.dev_ptr));
+      } else {
+        const cudaError_t err = cudaFree(staging.dev_ptr);
+        if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+          (void)cudaGetLastError();
+        }
+      }
       staging.dev_ptr = nullptr;
     }
     if (staging.pinned_ptr != nullptr) {
-      CUDA_RUNTIME_CHECK(cudaFreeHost(staging.pinned_ptr));
+      if (!from_dtor) {
+        CUDA_RUNTIME_CHECK(cudaFreeHost(staging.pinned_ptr));
+      } else {
+        const cudaError_t err = cudaFreeHost(staging.pinned_ptr);
+        if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+          (void)cudaGetLastError();
+        }
+      }
       staging.pinned_ptr = nullptr;
     }
     staging.capacity_bytes = 0;
     slot_in_use_[idx] = false;
     slot_active_epoch_[idx] = 0;
+  }
+
+  if (ctx_ != nullptr) {
+    ctx_->detach_buffer(buf_idx_, epoch_);
   }
 
   if (has_cuda_ctx && dev_id >= 0 && prev_dev != dev_id) {
@@ -207,42 +256,53 @@ size_t SymmBuffer::ensure_capacity(size_t min_slot_bytes) {
   return registered_win;
 }
 
+void SymmBuffer::reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStream_t stream) {
+  if (nbytes == 0) {
+    return;
+  }
+  auto& staging = slot_staging_[static_cast<size_t>(slot_idx)];
+  if (nbytes <= staging.capacity_bytes) {
+    return;
+  }
+  if (!staging.h2d_done_event.query()) {
+    staging.h2d_done_event.synchronize();
+  }
+  CUDA_RUNTIME_CHECK(cudaStreamSynchronize(stream));
+  const size_t doubled = staging.capacity_bytes <= (std::numeric_limits<size_t>::max() / 2) ? staging.capacity_bytes * 2 : std::numeric_limits<size_t>::max();
+  const size_t new_cap = std::max(doubled, align_up(nbytes, kSlotAlignBytes));
+
+  void* new_pinned = nullptr;
+  void* new_dev = nullptr;
+  CUDA_RUNTIME_CHECK(cudaHostAlloc(&new_pinned, new_cap, cudaHostAllocDefault));
+  try {
+    CUDA_RUNTIME_CHECK(cudaMalloc(&new_dev, new_cap));
+  } catch (...) {
+    (void)cudaFreeHost(new_pinned);
+    throw;
+  }
+
+  if (staging.dev_ptr != nullptr) {
+    CUDA_RUNTIME_CHECK(cudaFree(staging.dev_ptr));
+  }
+  if (staging.pinned_ptr != nullptr) {
+    CUDA_RUNTIME_CHECK(cudaFreeHost(staging.pinned_ptr));
+  }
+  staging.pinned_ptr = new_pinned;
+  staging.dev_ptr = new_dev;
+  staging.capacity_bytes = new_cap;
+}
+
 void* SymmBuffer::stage_descriptors(int slot_idx, const void* host_src, size_t nbytes, cudaStream_t stream) {
   if (nbytes == 0) {
     return nullptr;
   }
   SYMM_HOST_ASSERT(host_src != nullptr, "stage_descriptors requires non-null host_src when nbytes > 0");
+  reserve_descriptor_staging(slot_idx, nbytes, stream);
 
   auto& staging = slot_staging_[static_cast<size_t>(slot_idx)];
   // Wait only when an earlier H2D DMA out of staging.pinned_ptr is still in flight on the GPU.
   if (!staging.h2d_done_event.query()) {
     staging.h2d_done_event.synchronize();
-  }
-
-  if (nbytes > staging.capacity_bytes) {
-    CUDA_RUNTIME_CHECK(cudaStreamSynchronize(stream));
-    const size_t doubled = staging.capacity_bytes <= (std::numeric_limits<size_t>::max() / 2) ? staging.capacity_bytes * 2 : std::numeric_limits<size_t>::max();
-    const size_t new_cap = std::max(doubled, align_up(nbytes, kSlotAlignBytes));
-
-    void* new_pinned = nullptr;
-    void* new_dev = nullptr;
-    CUDA_RUNTIME_CHECK(cudaHostAlloc(&new_pinned, new_cap, cudaHostAllocDefault));
-    try {
-      CUDA_RUNTIME_CHECK(cudaMalloc(&new_dev, new_cap));
-    } catch (...) {
-      (void)cudaFreeHost(new_pinned);
-      throw;
-    }
-
-    if (staging.dev_ptr != nullptr) {
-      CUDA_RUNTIME_CHECK(cudaFree(staging.dev_ptr));
-    }
-    if (staging.pinned_ptr != nullptr) {
-      CUDA_RUNTIME_CHECK(cudaFreeHost(staging.pinned_ptr));
-    }
-    staging.pinned_ptr = new_pinned;
-    staging.dev_ptr = new_dev;
-    staging.capacity_bytes = new_cap;
   }
 
   std::memcpy(staging.pinned_ptr, host_src, nbytes);
@@ -286,13 +346,27 @@ void SymmBuffer::release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_
       "release_slot epoch mismatch on slot " + std::to_string(slot_idx) + ": expected " + std::to_string(slot_active_epoch_[s_idx]) + ", got " +
           std::to_string(expected_epoch));
 
+  int stream_dev = -1;
+  if (release_stream == nullptr || release_stream == cudaStreamLegacy || release_stream == cudaStreamPerThread) {
+    CUDA_RUNTIME_CHECK(cudaGetDevice(&stream_dev));
+  } else {
+    CUDA_RUNTIME_CHECK(cudaStreamGetDevice(release_stream, &stream_dev));
+  }
+  SYMM_HOST_ASSERT(
+      stream_dev == ctx_->device_id(),
+      "release_slot stream device (" + std::to_string(stream_dev) + ") does not match SymmContext device_id (" + std::to_string(ctx_->device_id()) + ")");
+
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(ctx_->device_id()));
   cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
   CUDA_RUNTIME_CHECK(cudaStreamIsCapturing(release_stream, &capture_status));
   SYMM_HOST_ASSERT(capture_status == cudaStreamCaptureStatusNone, "grpcoll_symm release_slot does not support CUDA Graph stream capture");
 
-  slot_in_use_[s_idx] = false;
+  // Wait for the current epoch's receive completion on comm_stream before publishing credit,
+  // and clear slot occupancy only after all stream operations succeed.
+  recv_ready_event_[s_idx].wait(release_stream);
   release_slot_on_stream(slot_idx, expected_epoch, release_stream);
+  slot_in_use_[s_idx] = false;
+  ctx_->release_slot_lease(buf_idx_);
 }
 
 SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
@@ -324,7 +398,10 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   SYMM_HOST_ASSERT(plan.kind == TransferPlanKind::kCast, "SymmBuffer::group_cast requires TransferPlanKind::kCast");
   SYMM_HOST_ASSERT(plan.rank == ctx_->group_rank() && plan.world_size == ctx_->group_size(), "TransferPlan (rank, world_size) does not match SymmContext");
-  SYMM_HOST_ASSERT(debug_wait_timeout_ms >= 0, "debug_wait_timeout_ms must be >= 0");
+  constexpr uint64_t kMaxTimeoutMs = std::numeric_limits<uint64_t>::max() / 1000000ULL;
+  SYMM_HOST_ASSERT(
+      debug_wait_timeout_ms >= 0 && static_cast<uint64_t>(debug_wait_timeout_ms) <= kMaxTimeoutMs,
+      "debug_wait_timeout_ms must be within [0, " + std::to_string(kMaxTimeoutMs) + "], got " + std::to_string(debug_wait_timeout_ms));
 
   const int num_groups = static_cast<int>(inputs.size());
   SYMM_HOST_ASSERT(num_groups >= 1 && num_groups <= kMaxDataGroups && num_groups == plan.num_groups, "inputs group count must be in [1, 3] and match plan.num_groups");
@@ -399,7 +476,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   }
 
   // ---------------------------------------------------------------------------
-  // Phase B: Slot selection, unreleased-slot guard, window capacity, epoch commit
+  // Phase B: Slot selection, pre-commit stream/staging/event reservation, epoch commit
   // ---------------------------------------------------------------------------
   const uint64_t next_e = epoch_ + 1;
   const int s = static_cast<int>((next_e - 1) % static_cast<uint64_t>(num_slots_));
@@ -410,6 +487,19 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
           std::to_string(slot_active_epoch_[s_idx]) + "; call work.release() before reusing slot");
 
   ensure_capacity(plan.max_slot_bytes);
+
+  at::cuda::CUDAStream comm_stream = ctx_->comm_stream(buf_idx_);
+  cudaStream_t raw_comm_stream = comm_stream.stream();
+
+  if (plan.can_use_ce && !force_sm_send) {
+    const size_t seg_count = plan.ce_segments.size();
+    ce_dsts_.reserve(seg_count);
+    ce_srcs_.reserve(seg_count);
+    ce_sizes_.reserve(seg_count);
+  } else {
+    SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<size_t>::max() / sizeof(ChunkTask), "chunk_tasks byte size overflow");
+    reserve_descriptor_staging(s, plan.chunk_tasks.size() * sizeof(ChunkTask), raw_comm_stream);
+  }
 
   std::vector<at::Tensor> result_outputs;
   std::optional<at::Tensor> result_output_lse;
@@ -440,13 +530,12 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
     }
   }
 
+  auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
   const uint64_t e = ++epoch_;
 
   // ---------------------------------------------------------------------------
   // Phase C: Input stream fence & CUDACachingAllocator record_stream lifetimes
   // ---------------------------------------------------------------------------
-  at::cuda::CUDAStream comm_stream = ctx_->comm_stream(buf_idx_);
-  cudaStream_t raw_comm_stream = comm_stream.stream();
   if (caller_stream.stream() != raw_comm_stream) {
     ev_in_.record(caller_stream.stream());
     ev_in_.wait(raw_comm_stream);
@@ -628,6 +717,8 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
 
   if (zero_copy) {
+    recv_ready_event_[s_idx].record(raw_comm_stream);
+
     result_outputs.reserve(static_cast<size_t>(num_groups));
     for (int g = 0; g < num_groups; ++g) {
       const at::Tensor& in_g = inputs[static_cast<size_t>(g)];
@@ -648,6 +739,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
       result_output_lse = torch::from_blob(lse_ptr, {static_cast<int64_t>(plan.out_num_tokens), static_cast<int64_t>(plan.num_heads)}, lse_opts);
     }
 
+    ctx_->acquire_slot_lease(buf_idx_);
     slot_in_use_[s_idx] = true;
     slot_active_epoch_[s_idx] = e;
   } else {
@@ -669,7 +761,6 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   // ---------------------------------------------------------------------------
   // Phase I: Record completion event on comm_stream
   // ---------------------------------------------------------------------------
-  auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
   done_ev->record(raw_comm_stream);
   if (!async_op && caller_stream.stream() != raw_comm_stream) {
     done_ev->wait(caller_stream.stream());

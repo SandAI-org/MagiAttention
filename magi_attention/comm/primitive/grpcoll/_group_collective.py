@@ -145,9 +145,14 @@ def group_cast(
 
             NOTE:
                 1. the input/output lse tensors can have different dtypes from the ones of input/output tensors,
-                and for now we only support ``float32`` dtype for lse tensors.
-                2. the shapes of input/output lse tensors must be 3D shape as ``[seqlen, num_heads, head_dim]``,
-                which are also supposed to be aligned with the ones of input/output tensors semantically
+                and for now we only support ``float32`` dtype for lse tensors (or ``float32`` / ``float64`` under
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
+                2. the shapes of input/output lse tensors must be 2D ``[seqlen, num_heads]`` under
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` (or 3D ``[seqlen, num_heads, head_dim]`` / 2D ``[seqlen, num_heads]``
+                depending on backend), aligned with the token dimension of input/output tensors.
+                3. when ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and ``zero_copy=True``, the returned
+                ``GrpCollSymmCastResult`` holds a lease on a symmetric receive slot whose tensor views remain valid
+                until ``work.release(stream=...)`` is called after all consumer stream reads complete.
 
         kwargs: additional keyword arguments, varying from different implementations
 

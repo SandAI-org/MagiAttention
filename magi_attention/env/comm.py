@@ -178,13 +178,17 @@ def is_native_grpcoll_enable() -> bool:
     return native_grpcoll_impl() is not None
 
 
+_MAX_DEBUG_WAIT_TIMEOUT_MS = ((1 << 64) - 1) // 1_000_000
+
+
 def grpcoll_symm_debug_wait_timeout_ms() -> int:
     """Return the watchdog timeout in milliseconds from ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS``.
 
-    Defaults to ``0`` (disabled). Must be a non-negative base-10 integer string with no surrounding whitespace.
+    Defaults to ``0`` (disabled). Must be a base-10 integer string in ``[0, 18446744073709]``
+    with no surrounding whitespace.
 
     Raises:
-        ValueError: If ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS`` is negative or not a clean integer.
+        ValueError: If ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS`` is out of range or not a clean integer.
     """
     raw = os.environ.get("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "0")
     if not raw or raw != raw.strip():
@@ -199,10 +203,10 @@ def grpcoll_symm_debug_wait_timeout_ms() -> int:
             "Invalid MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS="
             f"{raw!r}; expected a non-negative integer."
         ) from exc
-    if timeout_ms < 0:
+    if timeout_ms < 0 or timeout_ms > _MAX_DEBUG_WAIT_TIMEOUT_MS:
         raise ValueError(
-            "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS must be >= 0, "
-            f"got {timeout_ms}."
+            "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS must be within "
+            f"[0, {_MAX_DEBUG_WAIT_TIMEOUT_MS}], got {timeout_ms}."
         )
     return timeout_ms
 

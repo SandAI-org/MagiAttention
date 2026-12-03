@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import datetime
+import importlib.util
 import socket
 from functools import partial
 from pathlib import Path
@@ -24,6 +25,7 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests
 
+import magi_attention.magi_attn_comm_symm as symm
 from magi_attention.api.functools import pad_at_dim
 from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.primitive.grpcoll._a2av_grpcoll_impl import (
@@ -121,6 +123,9 @@ class TestGroupCollective(DistTestBase):
             switch_envvar_context, envvar_name=self.native_grpcoll_envvar
         )
 
+        self.v1_grpcoll_available = (
+            importlib.util.find_spec("magi_attention.magi_attn_comm") is not None
+        )
         self.native_grpcoll_registered = True
         try:
             grpcoll_buffer_mgr.initialize(
@@ -580,7 +585,11 @@ class TestGroupCollective(DistTestBase):
         async_op: bool,
         test_kernel_barrier: bool,
     ):
-        if native_grpcoll_mode != "0" and not self.native_grpcoll_registered:
+        if native_grpcoll_mode == "1" and not (
+            self.native_grpcoll_registered and self.v1_grpcoll_available
+        ):
+            return
+        if native_grpcoll_mode == "symm" and not self.native_grpcoll_registered:
             return
         use_native_grpcoll = native_grpcoll_mode != "0"
         cast_lse = test_case.get("cast_lse", False)
@@ -1259,7 +1268,9 @@ class TestGroupCollective(DistTestBase):
         async_op: bool,
     ):
         dtype, comm_dtype = dtypes
-        use_native_grpcoll &= self.native_grpcoll_registered
+        use_native_grpcoll &= (
+            self.native_grpcoll_registered and self.v1_grpcoll_available
+        )
         reduce_op = test_case["reduce_op"]
         acc_reduce = test_case["acc_reduce"]
         is_lse_reduce = reduce_op == "lse"
@@ -1830,7 +1841,8 @@ class TestSymmGroupCastBase(DistTestBase):
             ("1grp_bf16", [(4, 64)], torch.bfloat16),
             ("1grp_fp16", [(4, 64)], torch.float16),
             ("1grp_fp32", [(2, 64)], torch.float32),
-            ("1grp_fp64", [(2, 32)], torch.float64),
+            ("1grp_fp64_no_lse", [(2, 32)], torch.float64),
+            ("1grp_fp64_lse", [(2, 32)], torch.float64),
             ("mla_fused_320_bf16", [(1, 320)], torch.bfloat16),
             ("mla_unequal_192_128_bf16", [(1, 192), (1, 128)], torch.bfloat16),
             ("3grp_unequal_fp16", [(1, 128), (1, 64), (1, 256)], torch.float16),
@@ -1850,6 +1862,13 @@ class TestSymmGroupCastBase(DistTestBase):
             )
 
             for spec_idx, (spec_tag, trailing_shapes, dtype) in enumerate(shape_specs):
+                has_lse = spec_idx % 2 == 0
+                if rank == 0:
+                    print(
+                        f"[RUNNING] symm_group_cast ws={ws} route={rc.name} "
+                        f"spec={spec_tag} dtype={dtype} has_lse={has_lse}",
+                        flush=True,
+                    )
                 inputs = [
                     self._make_seeded_tensor(
                         (in_tokens, *t_shape),
@@ -1858,7 +1877,6 @@ class TestSymmGroupCastBase(DistTestBase):
                     )
                     for g, t_shape in enumerate(trailing_shapes)
                 ]
-                has_lse = spec_idx % 2 == 0
                 lse_dtype = torch.float64 if dtype == torch.float64 else torch.float32
                 input_lse = (
                     self._make_seeded_tensor(
@@ -2312,6 +2330,7 @@ class TestSymmGroupCastBase(DistTestBase):
             (actual_out, 2, 64), dtype=torch.bfloat16, device=self.device
         )
         pre_lse = torch.empty((actual_out, 5), dtype=torch.float32, device=self.device)
+        last_zc_work: GrpCollSymmCastResult | None = None
         torch.cuda.synchronize()
         torch.cuda.set_sync_debug_mode("error")
         try:
@@ -2334,7 +2353,10 @@ class TestSymmGroupCastBase(DistTestBase):
                     )
                     assert isinstance(w_sync, GrpCollSymmCastResult)
                     last_zc_x, last_zc_lse = w_sync.wait_post_process()
-                    w_sync.release()
+                    if step < 4:
+                        w_sync.release()
+                    else:
+                        last_zc_work = w_sync
                 else:
                     w_copy = group_cast(
                         input=x,
@@ -2360,9 +2382,18 @@ class TestSymmGroupCastBase(DistTestBase):
         self._assert_bitwise_match(
             pre_out, pre_lse, ref_outs, ref_lse, actual_out, "sync_debug_mode/copy"
         )
-        self._assert_bitwise_match(
-            last_zc_x, last_zc_lse, ref_outs, ref_lse, actual_out, "sync_debug_mode/zc"
-        )
+        assert last_zc_work is not None
+        try:
+            self._assert_bitwise_match(
+                last_zc_x,
+                last_zc_lse,
+                ref_outs,
+                ref_lse,
+                actual_out,
+                "sync_debug_mode/zc",
+            )
+        finally:
+            last_zc_work.release()
 
     def _run_negative_contracts_and_slot_lifecycle(
         self, mixed_case: SymmCastRouteCase
@@ -2644,7 +2675,7 @@ class TestSymmGroupCastBase(DistTestBase):
         )
         w_ep5.release()
 
-        # Verify symm_group_reduce_impl raises NotImplementedError in M2.
+        # Verify symm_group_reduce_impl raises NotImplementedError.
         with self.assertRaises(NotImplementedError):
             group_reduce(
                 input=x,
@@ -2655,6 +2686,365 @@ class TestSymmGroupCastBase(DistTestBase):
                 src_indices=[[rank]] * len(in_splits),
                 group=self.process_group,
             )
+
+    def _run_recreate_async_release_and_handle_regressions(
+        self, mixed_case: SymmCastRouteCase
+    ) -> None:
+        ws = self.world_size
+        rank = self.rank
+        if rank == 0:
+            print(
+                f"[RUNNING] symm_group_cast recreate_async_release_and_handle_regressions ws={ws}",
+                flush=True,
+            )
+
+        in_splits = mixed_case.input_split_sizes_per_rank[rank]
+        out_splits = mixed_case.output_split_sizes_per_rank[rank]
+        dst_idxs = mixed_case.dst_indices_per_rank[rank]
+        src_idx = mixed_case.src_index_per_rank[rank]
+        in_tokens = sum(in_splits)
+        actual_out = sum(out_splits)
+        hdict: dict[str, GrpCollHandle | None] = {}
+
+        # 1. [P1-1] Active zero-copy lease teardown guards + release_buffer -> recreate retired_epoch continuity.
+        qo_buf = grpcoll_buffer_mgr.get_symm_buffer(
+            self.process_group, GrpCollBufferName.GroupCastQO
+        )
+        ep_before_hold = qo_buf.epoch
+        x_hold = self._make_seeded_tensor(
+            (in_tokens, 2, 64), torch.bfloat16, seed=70000 + rank
+        )
+        w_held = group_cast(
+            input=x_hold,
+            output=None,
+            input_split_sizes=in_splits,
+            output_split_sizes=out_splits,
+            dst_indices=dst_idxs,
+            src_index=src_idx,
+            group=self.process_group,
+            async_op=False,
+            zero_copy=True,
+            buffer_name=GrpCollBufferName.GroupCastQO,
+            native_grpcoll_handle_dict=hdict,
+        )
+        assert isinstance(w_held, GrpCollSymmCastResult)
+        w_held.wait_post_process()
+        expected_retired_ep = ep_before_hold + 1
+        self.assertEqual(qo_buf.epoch, expected_retired_ep)
+        self.assertEqual(qo_buf.context.active_slot_leases(2), 1)
+
+        with self.assertRaisesRegex(RuntimeError, "while zero-copy slot"):
+            grpcoll_buffer_mgr.release_buffer(
+                self.process_group, GrpCollBufferName.GroupCastQO
+            )
+        self.assertFalse(qo_buf.is_destroyed)
+        self.assertIs(
+            grpcoll_buffer_mgr.get_symm_buffer(
+                self.process_group, GrpCollBufferName.GroupCastQO
+            ),
+            qo_buf,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "while zero-copy slot"):
+            grpcoll_buffer_mgr.release_group(self.process_group)
+        self.assertIsNotNone(grpcoll_buffer_mgr.get_config(self.process_group))
+        self.assertFalse(qo_buf.is_destroyed)
+
+        with self.assertRaisesRegex(RuntimeError, "zero-copy slot lease"):
+            qo_buf.context.deregister_data_window(2)
+        with self.assertRaisesRegex(RuntimeError, "zero-copy slot lease"):
+            qo_buf.context.close()
+
+        w_held.release()
+        self.assertEqual(qo_buf.context.active_slot_leases(2), 0)
+
+        ctx_ref = qo_buf.context
+        grpcoll_buffer_mgr.release_buffer(
+            self.process_group, GrpCollBufferName.GroupCastQO
+        )
+        self.assertTrue(qo_buf.is_destroyed)
+        self.assertFalse(ctx_ref.is_buffer_attached(2))
+        self.assertEqual(ctx_ref.retired_epoch(2), expected_retired_ep)
+
+        recreated_qo = grpcoll_buffer_mgr.get_symm_buffer(
+            self.process_group, GrpCollBufferName.GroupCastQO
+        )
+        self.assertIsNot(recreated_qo, qo_buf)
+        self.assertEqual(recreated_qo.epoch, expected_retired_ep)
+        self.assertGreater(recreated_qo.slot_stride_bytes, 0)
+
+        # Run 4 epochs (wrapping all 3 slots) with delayed rank-0 sender across CE and TMA
+        # so any stale data_ready_epoch or released_from signal would corrupt the output.
+        for rec_step in range(4):
+            x_rec = self._make_seeded_tensor(
+                (in_tokens, 2, 64),
+                torch.float32,
+                seed=71000 + rec_step * 97 + rank,
+            )
+            lse_rec = self._make_seeded_tensor(
+                (in_tokens, 4),
+                torch.float32,
+                seed=72000 + rec_step * 97 + rank,
+            )
+            ref_rec_x, ref_rec_lse = self._run_a2av_reference(
+                [x_rec], lse_rec, mixed_case
+            )
+            dist.barrier(self.process_group, device_ids=[torch.cuda.current_device()])
+            if rank == 0 and ws >= 2:
+                torch.cuda._sleep(2_000_000)
+            w_rec = group_cast(
+                input=x_rec,
+                output=None,
+                input_split_sizes=in_splits,
+                output_split_sizes=out_splits,
+                dst_indices=dst_idxs,
+                src_index=src_idx,
+                group=self.process_group,
+                async_op=False,
+                cast_lse=True,
+                input_lse=lse_rec,
+                zero_copy=(rec_step % 2 == 1),
+                force_sm_send=(rec_step >= 2),
+                buffer_name=GrpCollBufferName.GroupCastQO,
+                native_grpcoll_handle_dict=hdict,
+            )
+            got_rec_x, got_rec_lse = w_rec.wait_post_process()
+            self._assert_bitwise_match(
+                got_rec_x,
+                got_rec_lse,
+                ref_rec_x,
+                ref_rec_lse,
+                actual_out,
+                f"recreated_qo/step={rec_step}",
+            )
+            if isinstance(w_rec, GrpCollSymmCastResult) and w_rec.zero_copy:
+                w_rec.release()
+
+        # 2. [P1-2] Immediate async_op=True, zero_copy=True .release() without wait_post_process()
+        # across slot wraparound + wrong-device release stream rollback.
+        rel_stream = torch.cuda.Stream(device=self.device)
+        default_stream = torch.cuda.default_stream(self.device)
+        for burst_idx in range(7):
+            x_burst = self._make_seeded_tensor(
+                (in_tokens, 2, 64),
+                torch.bfloat16,
+                seed=73000 + burst_idx * 41 + rank,
+            )
+            if rank == 0 and ws >= 2 and burst_idx < 3:
+                torch.cuda._sleep(1_000_000)
+            w_burst = group_cast(
+                input=x_burst,
+                output=None,
+                input_split_sizes=in_splits,
+                output_split_sizes=out_splits,
+                dst_indices=dst_idxs,
+                src_index=src_idx,
+                group=self.process_group,
+                async_op=True,
+                zero_copy=True,
+                force_sm_send=(burst_idx % 2 == 1),
+                buffer_name=GrpCollBufferName.GroupCastQO,
+                native_grpcoll_handle_dict=hdict,
+            )
+            assert isinstance(w_burst, GrpCollSymmCastResult)
+            # Release immediately WITHOUT calling w_burst.wait_post_process().
+            w_burst.release(stream=default_stream if burst_idx % 2 == 0 else rel_stream)
+
+        x_verify = self._make_seeded_tensor(
+            (in_tokens, 2, 64), torch.bfloat16, seed=74500 + rank
+        )
+        ref_ver_x, _ = self._run_a2av_reference([x_verify], None, mixed_case)
+        w_verify = group_cast(
+            input=x_verify,
+            output=None,
+            input_split_sizes=in_splits,
+            output_split_sizes=out_splits,
+            dst_indices=dst_idxs,
+            src_index=src_idx,
+            group=self.process_group,
+            async_op=True,
+            zero_copy=True,
+            force_sm_send=True,
+            buffer_name=GrpCollBufferName.GroupCastQO,
+            native_grpcoll_handle_dict=hdict,
+        )
+        assert isinstance(w_verify, GrpCollSymmCastResult)
+
+        if torch.cuda.device_count() >= 2:
+            foreign_dev = (torch.cuda.current_device() + 1) % torch.cuda.device_count()
+            foreign_stream = torch.cuda.Stream(device=foreign_dev)
+            with self.assertRaisesRegex(RuntimeError, "device"):
+                w_verify.release(stream=foreign_stream)
+            self.assertFalse(w_verify.is_released)
+            self.assertTrue(
+                recreated_qo.native_buffer.is_slot_in_use(w_verify.slot_idx)
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "device"):
+                recreated_qo.release_slot(
+                    w_verify.slot_idx, w_verify.epoch, stream=foreign_stream
+                )
+            self.assertTrue(
+                recreated_qo.native_buffer.is_slot_in_use(w_verify.slot_idx)
+            )
+
+            with self.assertRaises(RuntimeError):
+                recreated_qo.native_buffer.release_slot(
+                    w_verify.slot_idx,
+                    w_verify.epoch,
+                    int(foreign_stream.cuda_stream),
+                )
+            self.assertTrue(
+                recreated_qo.native_buffer.is_slot_in_use(w_verify.slot_idx)
+            )
+            self.assertEqual(recreated_qo.context.active_slot_leases(2), 1)
+
+        got_ver_x = w_verify.wait_post_process()
+        self._assert_bitwise_match(
+            got_ver_x, None, ref_ver_x, None, actual_out, "immediate_release_followup"
+        )
+        w_verify.release()
+        self.assertEqual(recreated_qo.context.active_slot_leases(2), 0)
+
+        # 3. [P1-3] split_alignment=2, cached-handle route mismatch rejection, and debug_wait overflow guard.
+        sa2_rc = SymmCastRouteCase(
+            name=f"ws{ws}_split_alignment_2",
+            world_size=ws,
+            input_split_sizes_per_rank=[
+                [s * 2 for s in sp] for sp in mixed_case.input_split_sizes_per_rank
+            ],
+            output_split_sizes_per_rank=[
+                [s * 2 for s in sp] for sp in mixed_case.output_split_sizes_per_rank
+            ],
+            dst_indices_per_rank=mixed_case.dst_indices_per_rank,
+            src_index_per_rank=mixed_case.src_index_per_rank,
+        )
+        sa2_in_tokens = in_tokens * 2
+        sa2_actual_out = actual_out * 2
+        x_sa2 = self._make_seeded_tensor(
+            (sa2_in_tokens, 2, 64), torch.bfloat16, seed=76000 + rank
+        )
+        lse_sa2 = self._make_seeded_tensor(
+            (sa2_in_tokens, 4), torch.float32, seed=76500 + rank
+        )
+        ref_sa2_x, ref_sa2_lse = self._run_a2av_reference([x_sa2], lse_sa2, sa2_rc)
+        sa2_hdict: dict[str, GrpCollHandle | None] = {}
+        for force_sm in (False, True):
+            w_sa2 = group_cast(
+                input=x_sa2,
+                output=None,
+                input_split_sizes=in_splits,
+                output_split_sizes=out_splits,
+                dst_indices=dst_idxs,
+                src_index=src_idx,
+                group=self.process_group,
+                async_op=False,
+                cast_lse=True,
+                input_lse=lse_sa2,
+                split_alignment=2,
+                force_sm_send=force_sm,
+                native_grpcoll_handle_dict=sa2_hdict,
+            )
+            got_sa2_x, got_sa2_lse = w_sa2.wait_post_process()
+            self._assert_bitwise_match(
+                got_sa2_x,
+                got_sa2_lse,
+                ref_sa2_x,
+                ref_sa2_lse,
+                sa2_actual_out,
+                f"split_alignment_2/sm={force_sm}",
+            )
+
+        # Cached-handle route mismatch raises ValueError; padded capacity refreshes num_recv_tokens in place.
+        x_route = self._make_seeded_tensor(
+            (4, 2, 64), torch.bfloat16, seed=77000 + rank
+        )
+        route_hdict: dict[str, GrpCollHandle | None] = {}
+        w_route = group_cast(
+            input=x_route,
+            output=None,
+            input_split_sizes=[2, 2],
+            output_split_sizes=[2, 2],
+            dst_indices=[[rank], [rank]],
+            src_index=[rank, rank],
+            group=self.process_group,
+            async_op=False,
+            native_grpcoll_handle_dict=route_hdict,
+        )
+        w_route.wait_post_process()
+        orig_handle = route_hdict["group_cast"]
+        assert isinstance(orig_handle, GrpCollSymmHandle)
+        self.assertEqual(orig_handle.num_recv_tokens, 4)
+
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            group_cast(
+                input=x_route,
+                output=None,
+                input_split_sizes=[2, 2],
+                output_split_sizes=[2],
+                dst_indices=[[rank], []],
+                src_index=[rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=route_hdict,
+            )
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            group_cast(
+                input=x_route,
+                output=None,
+                input_split_sizes=[1, 3],
+                output_split_sizes=[1, 3],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=route_hdict,
+            )
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            group_cast(
+                input=x_route[:2],
+                output=None,
+                input_split_sizes=[1, 1],
+                output_split_sizes=[1, 1],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=route_hdict,
+            )
+
+        padded_buf = torch.empty((8, 2, 64), dtype=torch.bfloat16, device=self.device)
+        w_padded_reuse = group_cast(
+            input=x_route,
+            output=padded_buf,
+            input_split_sizes=[2, 2],
+            output_split_sizes=[2, 2],
+            dst_indices=[[rank], [rank]],
+            src_index=[rank, rank],
+            group=self.process_group,
+            async_op=False,
+            native_grpcoll_handle_dict=route_hdict,
+        )
+        w_padded_reuse.wait_post_process()
+        self.assertIs(route_hdict["group_cast"], orig_handle)
+        self.assertEqual(orig_handle.num_recv_tokens, 8)
+        self.assertTrue(torch.equal(padded_buf[:4], x_route))
+
+        # Direct C++ debug_wait_timeout_ms overflow guard without mutating epoch.
+        overflow_plan = symm.compile_group_cast_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=orig_handle.input_split_sizes_per_rank,
+            output_split_sizes_per_rank=orig_handle.output_split_sizes_per_rank,
+            dst_indices_per_rank=orig_handle.dst_indices_per_rank,
+            src_index_per_rank=orig_handle.src_index_per_rank,
+            input_tb=[256],
+        )
+        ep_before_overflow = recreated_qo.epoch
+        with self.assertRaisesRegex(RuntimeError, "debug_wait_timeout_ms"):
+            recreated_qo.native_buffer.group_cast(
+                inputs=[x_route],
+                plan=overflow_plan,
+                debug_wait_timeout_ms=(1 << 58),
+            )
+        self.assertEqual(recreated_qo.epoch, ep_before_overflow)
 
     def _execute_full_symm_cast_suite(self) -> None:
         ws = self.world_size
@@ -2671,6 +3061,7 @@ class TestSymmGroupCastBase(DistTestBase):
             self._run_zero_copy_multi_epoch_and_streams(route_cases[2])
             self._run_barrier_watchdog_and_sync_debug(route_cases[0], route_cases[2])
             self._run_negative_contracts_and_slot_lifecycle(route_cases[2])
+            self._run_recreate_async_release_and_handle_regressions(route_cases[2])
 
         dist.barrier(device_ids=[torch.cuda.current_device()])
         if self.rank == 0:

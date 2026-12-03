@@ -93,7 +93,11 @@ class GrpCollSymmCastResult(WorkWithPostProcessFn):
         return self._released
 
     def release(self, stream: torch.cuda.Stream | None = None) -> None:
-        """Release a zero-copy receive slot on ``stream`` (defaults to ``torch.cuda.current_stream()``)."""
+        """Release a zero-copy receive slot on ``stream`` (defaults to ``torch.cuda.current_stream()``).
+
+        Any consumer work reading the returned zero-copy tensor views on streams other than ``stream``
+        must be ordered before ``stream`` prior to calling ``release(stream=...)``.
+        """
         if not self._zero_copy:
             raise RuntimeError(
                 "GrpCollSymmCastResult.release() is only valid when zero_copy=True"
@@ -105,6 +109,12 @@ class GrpCollSymmCastResult(WorkWithPostProcessFn):
             )
 
         target_stream = torch.cuda.current_stream() if stream is None else stream
+        expected_dev = int(self._symm_buffer.context.device_id)
+        if target_stream.device_index != expected_dev:
+            raise RuntimeError(
+                f"release stream device_index ({target_stream.device_index}) "
+                f"does not match SymmContext device_id ({expected_dev})"
+            )
         stream_ptr = int(target_stream.cuda_stream)
         self._symm_buffer.release_slot(self._slot_idx, self._epoch, stream_ptr)
         self._released = True
@@ -120,13 +130,13 @@ class SymmGrpCollBuffer:
         buf_idx: int,
         num_slots: int,
         config: GrpCollConfig | None = None,
-        **kwargs: Any,
     ) -> None:
-        # DEVIATION: V1 GrpCollConfig fields (num_sms, nvl_chunk_size, nvl_buffer_size,
-        # rdma_chunk_size, rdma_buffer_size, num_nvl_bytes, num_rdma_bytes) configure NVSHMEM/IPC
-        # ring channels and are intentionally ignored by SymmGrpCollBuffer, which manages its
-        # intra-node NCCL symmetric data window monotonically via ensure_window_capacity().
-        del config, kwargs
+        # DEVIATION: GrpCollConfig ring-channel sizing fields are ignored by SymmGrpCollBuffer.
+        # Reason: num_sms, nvl_chunk_size, nvl_buffer_size, rdma_chunk_size, rdma_buffer_size,
+        #   num_nvl_bytes, and num_rdma_bytes size NVSHMEM/IPC ring channels of GrpCollBuffer,
+        #   whereas SymmGrpCollBuffer sizes its NCCL symmetric data window via ensure_window_capacity().
+        # Recovery: grpcoll_buffer_mgr.get_config(group) returns the unmodified GrpCollConfig.
+        del config
         self._group: dist.ProcessGroup = group
         self._ctx: symm.SymmContext = ctx
         self._buf_idx: int = int(buf_idx)
@@ -189,13 +199,19 @@ class SymmGrpCollBuffer:
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         target_stream = torch.cuda.current_stream() if stream is None else stream
+        expected_dev = int(self._ctx.device_id)
+        if target_stream.device_index != expected_dev:
+            raise RuntimeError(
+                f"release_slot stream device_index ({target_stream.device_index}) "
+                f"does not match SymmContext device_id ({expected_dev})"
+            )
         self._buffer.release_slot(
             int(slot_idx), int(expected_epoch), int(target_stream.cuda_stream)
         )
 
     def destroy(self) -> None:
-        self._plan_cache.clear()
         self._buffer.destroy()
+        self._plan_cache.clear()
 
     def _get_or_compile_cast_plan(
         self,

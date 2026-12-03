@@ -981,14 +981,16 @@ msgstr "**使用方：** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeou
 
 #: ../../source/user_guide/env_variables.md:417
 msgid ""
-"Set this env variable to a positive integer (in milliseconds) to launch a "
-"1-CTA watchdog polling kernel before symmetric-memory `group_cast` / "
-"`group_reduce` stream signal waits. When set to `0`, the watchdog kernel "
-"is disabled; negative values or non-integer strings raise `ValueError`."
+"Set this env variable to a positive base-10 integer up to `18446744073709` "
+"(in milliseconds, with no surrounding whitespace) to launch a 1-CTA "
+"watchdog polling kernel before symmetric-memory `group_cast` credit and "
+"data-ready stream signal waits. When set to `0`, the watchdog kernel is "
+"disabled; negative values, values above `18446744073709`, surrounding "
+"whitespace, or non-integer strings raise `ValueError`."
 msgstr ""
-"将此环境变量设为正整数（单位为毫秒），可在对称内存 `group_cast` / `group_reduce` "
-"流信号等待前启动单 CTA 超时轮询诊断内核。设为 `0` 时关闭该诊断内核；负数或非整数字符串将抛出 "
-"`ValueError`。"
+"将此环境变量设为不超过 `18446744073709` 的十进制正整数（单位为毫秒，首尾不含空白字符），"
+"可在对称内存 `group_cast` 的槽位许可与数据就绪流信号等待前启动单个 CTA 超时轮询诊断内核。"
+"设为 `0` 时关闭该诊断内核；负数、超过 `18446744073709` 的数值、含首尾空白字符或非整数字符串将抛出 `ValueError`。"
 
 #: ../../source/user_guide/env_variables.md:392
 msgid "For Build"

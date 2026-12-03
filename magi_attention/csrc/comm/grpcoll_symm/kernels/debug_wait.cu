@@ -17,6 +17,8 @@
 #include "api.hpp"
 
 #include <cstring>
+#include <limits>
+#include <string>
 
 #include <grpcoll_symm/impls/debug_wait.cuh>
 
@@ -34,6 +36,10 @@ void launch_debug_wait(
     uint64_t target_epoch,
     uint64_t timeout_ms) {
   SYMM_HOST_ASSERT(count >= 0 && count <= kMaxLsaRanks, "launch_debug_wait requires count in [0, kMaxLsaRanks]");
+  constexpr uint64_t kMaxTimeoutMs = std::numeric_limits<uint64_t>::max() / 1000000ULL;
+  SYMM_HOST_ASSERT(
+      timeout_ms <= kMaxTimeoutMs,
+      "launch_debug_wait timeout_ms (" + std::to_string(timeout_ms) + ") exceeds maximum representable nanosecond bound (" + std::to_string(kMaxTimeoutMs) + ")");
   if (count == 0 || timeout_ms == 0) {
     return;
   }

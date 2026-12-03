@@ -14,8 +14,10 @@
 
 import os
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from unittest import TestCase, mock
+from unittest import TestCase
 
 import magi_attention
 import magi_attention.magi_attn_comm_symm as magi_attn_comm_symm
@@ -28,6 +30,18 @@ from magi_attention.testing.utils import switch_env
 NATIVE_GRPCOLL_ENV = "MAGI_ATTENTION_NATIVE_GRPCOLL"
 CUDA_MAX_CONNECTIONS_ENV = "CUDA_DEVICE_MAX_CONNECTIONS"
 DEBUG_WAIT_TIMEOUT_ENV = "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS"
+
+
+@contextmanager
+def _unset_env(name: str) -> Iterator[None]:
+    prev = os.environ.pop(name, None)
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = prev
 
 
 class TestGrpCollSymmConfig(TestCase):
@@ -61,8 +75,7 @@ class TestGrpCollSymmConfig(TestCase):
         )
 
     def test_native_grpcoll_impl_default_when_unset(self) -> None:
-        with mock.patch.dict(os.environ):
-            os.environ.pop(NATIVE_GRPCOLL_ENV, None)
+        with _unset_env(NATIVE_GRPCOLL_ENV):
             self.assertIsNone(env.comm.native_grpcoll_impl())
             self.assertFalse(env.comm.is_native_grpcoll_enable())
 
@@ -95,8 +108,7 @@ class TestGrpCollSymmConfig(TestCase):
                 env.comm.is_native_grpcoll_enable()
 
     def test_cuda_device_max_connections_default_when_unset(self) -> None:
-        with mock.patch.dict(os.environ):
-            os.environ.pop(CUDA_MAX_CONNECTIONS_ENV, None)
+        with _unset_env(CUDA_MAX_CONNECTIONS_ENV):
             self.assertEqual(env.general.cuda_device_max_connections(), 8)
             self.assertFalse(env.general.is_cuda_device_max_connections_one())
 
@@ -120,18 +132,30 @@ class TestGrpCollSymmConfig(TestCase):
                 env.general.is_cuda_device_max_connections_one()
 
     def test_debug_wait_timeout_ms_default_when_unset(self) -> None:
-        with mock.patch.dict(os.environ):
-            os.environ.pop(DEBUG_WAIT_TIMEOUT_ENV, None)
+        with _unset_env(DEBUG_WAIT_TIMEOUT_ENV):
             self.assertEqual(env.comm.grpcoll_symm_debug_wait_timeout_ms(), 0)
 
-    @parameterize("raw_val", ["0", "1", "250", "5000"])
+    @parameterize("raw_val", ["0", "1", "250", "5000", "18446744073709"])
     def test_debug_wait_timeout_ms_valid_inputs(self, raw_val: str) -> None:
         with switch_env(DEBUG_WAIT_TIMEOUT_ENV, raw_val):
             self.assertEqual(
                 env.comm.grpcoll_symm_debug_wait_timeout_ms(), int(raw_val)
             )
 
-    @parameterize("invalid_raw", ["-1", "-500", "", "abc", "1.5", " 10", "10 "])
+    @parameterize(
+        "invalid_raw",
+        [
+            "-1",
+            "-500",
+            "",
+            "abc",
+            "1.5",
+            " 10",
+            "10 ",
+            "18446744073710",
+            str(1 << 58),
+        ],
+    )
     def test_debug_wait_timeout_ms_invalid_inputs_raise(self, invalid_raw: str) -> None:
         with switch_env(DEBUG_WAIT_TIMEOUT_ENV, invalid_raw):
             with self.assertRaisesRegex(

@@ -199,10 +199,11 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         if env.comm.native_grpcoll_impl() == NativeGrpCollImpl.SYMM:
             canonical_key, _, _ = _resolve_symm_buffer_spec(buffer_name)
             symm_key = (group, NativeGrpCollImpl.SYMM, canonical_key)
-            symm_buf = self._buffers.pop(symm_key, None)
+            symm_buf = self._buffers.get(symm_key)
             if symm_buf is None:
                 return
             symm_buf.destroy()
+            self._buffers.pop(symm_key, None)
             dist.barrier(group, device_ids=[torch.cuda.current_device()])
             return
 
@@ -212,10 +213,11 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
             else buffer_name
         )
         v1_key = (group, NativeGrpCollImpl.V1, name_key)
-        v1_buf = self._buffers.pop(v1_key, None)
+        v1_buf = self._buffers.get(v1_key)
         if v1_buf is None:
             return
         v1_buf.destroy()
+        self._buffers.pop(v1_key, None)
         dist.barrier(group)
 
     def release_group(self, group: dist.ProcessGroup) -> None:
@@ -231,12 +233,14 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         ]
 
         for key in symm_keys:
-            symm_buf = self._buffers.pop(key)
+            symm_buf = self._buffers[key]
             symm_buf.destroy()
+            self._buffers.pop(key, None)
 
-        symm_ctx = self._group_to_symm_ctx.pop(group, None)
+        symm_ctx = self._group_to_symm_ctx.get(group)
         if symm_ctx is not None:
             symm_ctx.close()
+            self._group_to_symm_ctx.pop(group, None)
 
         for key in v1_keys:
             v1_buf = self._buffers.pop(key)

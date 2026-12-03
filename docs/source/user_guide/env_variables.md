@@ -414,7 +414,7 @@ Toggle this env variable to `1` to enable debug-time checks and diagnostics for 
 - **Defaults to:** `0`
 - **Used by:** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeout_ms`
 
-Set this env variable to a positive integer (in milliseconds) to launch a 1-CTA watchdog polling kernel before symmetric-memory `group_cast` / `group_reduce` stream signal waits. When set to `0`, the watchdog kernel is disabled; negative values or non-integer strings raise `ValueError`.
+Set this env variable to a positive base-10 integer up to `18446744073709` (in milliseconds, with no surrounding whitespace) to launch a 1-CTA watchdog polling kernel before symmetric-memory `group_cast` credit and data-ready stream signal waits. When set to `0`, the watchdog kernel is disabled; negative values, values above `18446744073709`, surrounding whitespace, or non-integer strings raise `ValueError`.
 
 ## For Build
 
