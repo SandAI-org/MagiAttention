@@ -19,10 +19,47 @@ from functools import partial
 import torch
 
 from magi_attention.functional import flex_flash_attn_func as native_ffa
+from magi_attention.functional._flex_flash_attn_jit import get_ffa_uri
 from magi_attention.kernel.cutedsl import flex_flash_attn_func as cutedsl_ffa
 from magi_attention.testing import assert_close
 from magi_attention.testing.cutedsl_utils import is_sm100_family
 from magi_attention.utils.arch import is_hopper
+
+
+class TestNativeFFABackwardCache(unittest.TestCase):
+    def test_dlse_backward_has_its_own_artifact_name(self) -> None:
+        artifact_name = partial(
+            get_ffa_uri,
+            arch_sm_num="90",
+            head_dim=64,
+            compute_dtype=torch.bfloat16,
+            output_dtype=torch.bfloat16,
+            softcap=False,
+            disable_atomic_reduction=True,
+            disable_dq_atomic_reduction=False,
+            deterministic=False,
+            kblock_m=None,
+            kblock_n=None,
+            range_merge=False,
+            swap_ab=False,
+            pack_gqa=False,
+            cat_gqa=False,
+            pack_gqa_factor=1,
+            block_sparse=False,
+            index_sparse=False,
+            bwd_inner_loop_k=False,
+            profile_mode=False,
+            return_max_logits=False,
+        )
+
+        self.assertEqual(
+            artifact_name(direction="fwd"),
+            "flex_flash_attn_sm_90_fwd_64hd_compute_bfloat16_out_bfloat16",
+        )
+        self.assertEqual(
+            artifact_name(direction="bwd"),
+            "flex_flash_attn_sm_90_bwd_abi2_64hd_compute_bfloat16_out_bfloat16",
+        )
 
 
 class _LSEGradientChecks(unittest.TestCase):

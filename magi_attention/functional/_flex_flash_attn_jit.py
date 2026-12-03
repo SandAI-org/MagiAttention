@@ -27,6 +27,9 @@ from magi_attention.common.jit.utils import write_if_different
 
 logger = logging.getLogger(__name__)
 
+# Native backward gained a dLSE argument and a new Flash_bwd_params layout.
+_BWD_ABI_VERSION = 2
+
 
 _DTYPE_TO_CUTLASS = {
     torch.float16: "cutlass::half_t",
@@ -191,6 +194,7 @@ def get_ffa_uri(
     return (
         f"flex_flash_attn_sm_{arch_sm_num}_"
         f"{direction}_"
+        f"{f'abi{_BWD_ABI_VERSION}_' if direction == 'bwd' else ''}"
         f"{head_dim}hd_"
         f"compute_{_dtype_name(compute_dtype)}"
         f"{f'_out_{_dtype_name(output_dtype)}' if output_dtype is not None else ''}"
@@ -740,7 +744,7 @@ def get_ffa_jit_spec(
     )
 
     def extra_objects_cb():
-        common_uri = f"{head_dim}hd_common"
+        common_uri = f"{head_dim}hd_common_abi{_BWD_ABI_VERSION}"
         common_spec = gen_jit_spec(
             name=common_uri,
             sources=[str(x) for x in common_sources],
