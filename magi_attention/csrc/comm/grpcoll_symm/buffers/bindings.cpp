@@ -14,10 +14,55 @@
  * limitations under the License.
  *********************************************************************************/
 
+#include <torch/extension.h>
+
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <cstdint>
+#include <memory>
+
 #include "../bindings.hpp"
+#include "symm_buffer.hpp"
+
+namespace py = pybind11;
 
 namespace magi_attn_comm::grpcoll_symm {
 
-void register_buffers(pybind11::module_& /*m*/) {}
+void register_buffers(py::module_& m) {
+  py::class_<SymmBuffer, std::shared_ptr<SymmBuffer>>(m, "SymmBuffer")
+      .def(py::init<std::shared_ptr<SymmContext>, int, int>(), py::arg("ctx"), py::arg("buf_idx"), py::arg("num_slots"))
+      .def("destroy", &SymmBuffer::destroy)
+      .def_property_readonly("is_destroyed", &SymmBuffer::is_destroyed)
+      .def_property_readonly("buf_idx", &SymmBuffer::buf_idx)
+      .def_property_readonly("num_slots", &SymmBuffer::num_slots)
+      .def_property_readonly("epoch", &SymmBuffer::epoch)
+      .def_property_readonly("slot_stride_bytes", &SymmBuffer::slot_stride_bytes)
+      .def_property_readonly("context", &SymmBuffer::context)
+      .def("is_slot_in_use", &SymmBuffer::is_slot_in_use, py::arg("slot_idx"))
+      .def("slot_active_epoch", &SymmBuffer::slot_active_epoch, py::arg("slot_idx"))
+      .def("ensure_capacity", &SymmBuffer::ensure_capacity, py::arg("min_slot_bytes"))
+      .def(
+          "group_cast",
+          &SymmBuffer::group_cast,
+          py::arg("inputs"),
+          py::arg("plan"),
+          py::arg("outputs") = py::none(),
+          py::arg("input_lse") = py::none(),
+          py::arg("output_lse") = py::none(),
+          py::arg("zero_copy") = false,
+          py::arg("async_op") = false,
+          py::arg("force_sm_send") = false,
+          py::arg("kernel_barrier") = py::none(),
+          py::arg("debug_wait_timeout_ms") = 0)
+      .def(
+          "release_slot",
+          [](SymmBuffer& self, int slot_idx, uint64_t expected_epoch, uintptr_t release_stream) {
+            self.release_slot(slot_idx, expected_epoch, reinterpret_cast<cudaStream_t>(release_stream));
+          },
+          py::arg("slot_idx"),
+          py::arg("expected_epoch"),
+          py::arg("release_stream") = 0);
+}
 
 } // namespace magi_attn_comm::grpcoll_symm
