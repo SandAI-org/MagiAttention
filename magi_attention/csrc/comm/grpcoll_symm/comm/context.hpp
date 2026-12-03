@@ -41,8 +41,8 @@ class SymmContext {
   SymmContext(const SymmContext&) = delete;
   SymmContext& operator=(const SymmContext&) = delete;
 
-  SymmContext(SymmContext&& other) noexcept;
-  SymmContext& operator=(SymmContext&& other) noexcept;
+  SymmContext(SymmContext&&) = delete;
+  SymmContext& operator=(SymmContext&&) = delete;
 
   ~SymmContext() noexcept;
 
@@ -101,11 +101,12 @@ class SymmContext {
   void deregister_data_window(int buf_idx);
 
   // Per-buffer epoch continuity and active zero-copy slot lease tracking across SymmBuffer lifetimes.
-  uint64_t attach_buffer(int buf_idx);
-  void detach_buffer(int buf_idx, uint64_t last_epoch) noexcept;
+  uint64_t attach_buffer(int buf_idx, int num_slots);
+  void detach_buffer(int buf_idx, int num_slots, uint64_t last_epoch) noexcept;
   void acquire_slot_lease(int buf_idx);
   void release_slot_lease(int buf_idx) noexcept;
   uint64_t retired_epoch(int buf_idx) const;
+  int retired_num_slots(int buf_idx) const;
   bool is_buffer_attached(int buf_idx) const;
   int active_slot_leases(int buf_idx) const;
 
@@ -150,6 +151,7 @@ class SymmContext {
   SymmWindow workspace_window_;
   std::array<SymmWindow, kNumBuffers> data_windows_{};
   std::array<uint64_t, kNumBuffers> retired_epoch_{};
+  std::array<int, kNumBuffers> retired_num_slots_{};
   std::array<bool, kNumBuffers> buffer_attached_{};
   std::array<int, kNumBuffers> active_slot_leases_{};
   bool closed_ = true;

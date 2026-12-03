@@ -111,7 +111,6 @@ void PooledCudaEvent::wait(cudaStream_t stream) const {
   if (!recorded_) {
     return;
   }
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream, event_, 0));
 }
 
@@ -641,42 +640,6 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
   closed_ = false;
 }
 
-SymmContext::SymmContext(SymmContext&& other) noexcept
-    : comm_(std::exchange(other.comm_, nullptr)),
-      device_id_(std::exchange(other.device_id_, -1)),
-      group_rank_(std::exchange(other.group_rank_, -1)),
-      group_size_(std::exchange(other.group_size_, 0)),
-      group_ranks_(std::move(other.group_ranks_)),
-      workspace_window_(std::move(other.workspace_window_)),
-      data_windows_(std::move(other.data_windows_)),
-      retired_epoch_(std::exchange(other.retired_epoch_, std::array<uint64_t, kNumBuffers>{})),
-      buffer_attached_(std::exchange(other.buffer_attached_, std::array<bool, kNumBuffers>{})),
-      active_slot_leases_(std::exchange(other.active_slot_leases_, std::array<int, kNumBuffers>{})),
-      closed_(std::exchange(other.closed_, true)) {}
-
-SymmContext& SymmContext::operator=(SymmContext&& other) noexcept {
-  if (this != &other) {
-    if (!closed_) {
-      try {
-        close_impl(true);
-      } catch (...) {
-      }
-    }
-    comm_ = std::exchange(other.comm_, nullptr);
-    device_id_ = std::exchange(other.device_id_, -1);
-    group_rank_ = std::exchange(other.group_rank_, -1);
-    group_size_ = std::exchange(other.group_size_, 0);
-    group_ranks_ = std::move(other.group_ranks_);
-    workspace_window_ = std::move(other.workspace_window_);
-    data_windows_ = std::move(other.data_windows_);
-    retired_epoch_ = std::exchange(other.retired_epoch_, std::array<uint64_t, kNumBuffers>{});
-    buffer_attached_ = std::exchange(other.buffer_attached_, std::array<bool, kNumBuffers>{});
-    active_slot_leases_ = std::exchange(other.active_slot_leases_, std::array<int, kNumBuffers>{});
-    closed_ = std::exchange(other.closed_, true);
-  }
-  return *this;
-}
-
 SymmContext::~SymmContext() noexcept {
   if (!closed_) {
     try {
@@ -715,6 +678,7 @@ void SymmContext::close_impl(bool from_dtor) {
     workspace_window_.deregister();
   }
   retired_epoch_.fill(0);
+  retired_num_slots_.fill(0);
   buffer_attached_.fill(false);
   active_slot_leases_.fill(0);
   comm_ = nullptr;
@@ -799,21 +763,31 @@ void SymmContext::deregister_data_window(int buf_idx) {
   win.deregister();
 }
 
-uint64_t SymmContext::attach_buffer(int buf_idx) {
+uint64_t SymmContext::attach_buffer(int buf_idx, int num_slots) {
   check_open();
   check_buf_idx(buf_idx);
+  SYMM_HOST_ASSERT(num_slots >= 1 && num_slots <= kMaxSlots, "num_slots out of range [1, kMaxSlots]");
   const size_t idx = static_cast<size_t>(buf_idx);
   SYMM_HOST_ASSERT(!buffer_attached_[idx], "A SymmBuffer is already attached to SymmContext for buf_idx=" + std::to_string(buf_idx));
+  if (retired_epoch_[idx] > 0) {
+    SYMM_HOST_ASSERT(
+        retired_num_slots_[idx] == num_slots,
+        "Cannot re-attach SymmBuffer on buf_idx=" + std::to_string(buf_idx) + " with num_slots=" + std::to_string(num_slots) + " after prior buffer retired at epoch " +
+            std::to_string(retired_epoch_[idx]) + " with num_slots=" + std::to_string(retired_num_slots_[idx]));
+  }
   buffer_attached_[idx] = true;
   return retired_epoch_[idx];
 }
 
-void SymmContext::detach_buffer(int buf_idx, uint64_t last_epoch) noexcept {
+void SymmContext::detach_buffer(int buf_idx, int num_slots, uint64_t last_epoch) noexcept {
   if (buf_idx < 0 || buf_idx >= kNumBuffers) {
     return;
   }
   const size_t idx = static_cast<size_t>(buf_idx);
   retired_epoch_[idx] = last_epoch;
+  if (last_epoch > 0) {
+    retired_num_slots_[idx] = num_slots;
+  }
   buffer_attached_[idx] = false;
   active_slot_leases_[idx] = 0;
 }
@@ -838,6 +812,12 @@ uint64_t SymmContext::retired_epoch(int buf_idx) const {
   check_open();
   check_buf_idx(buf_idx);
   return retired_epoch_[static_cast<size_t>(buf_idx)];
+}
+
+int SymmContext::retired_num_slots(int buf_idx) const {
+  check_open();
+  check_buf_idx(buf_idx);
+  return retired_num_slots_[static_cast<size_t>(buf_idx)];
 }
 
 bool SymmContext::is_buffer_attached(int buf_idx) const {

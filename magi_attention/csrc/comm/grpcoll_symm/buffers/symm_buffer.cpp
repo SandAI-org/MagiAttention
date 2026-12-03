@@ -66,7 +66,7 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
   SYMM_HOST_ASSERT(buf_idx_ >= 0 && buf_idx_ < kNumBuffers, "buf_idx out of range [0, kNumBuffers)");
   SYMM_HOST_ASSERT(num_slots_ >= 1 && num_slots_ <= kMaxSlots, "num_slots out of range [1, kMaxSlots]");
 
-  epoch_ = ctx_->attach_buffer(buf_idx_);
+  epoch_ = ctx_->attach_buffer(buf_idx_, num_slots_);
   if (ctx_->has_data_window(buf_idx_)) {
     const size_t registered_win = ctx_->data_window_size(buf_idx_);
     slot_stride_bytes_ = (registered_win / static_cast<size_t>(num_slots_)) & ~(kSlotAlignBytes - 1);
@@ -114,7 +114,7 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
       staging.capacity_bytes = 0;
     }
     ev_in_.release();
-    ctx_->detach_buffer(buf_idx_, epoch_);
+    ctx_->detach_buffer(buf_idx_, num_slots_, epoch_);
     throw;
   }
 
@@ -206,7 +206,7 @@ void SymmBuffer::destroy_impl(bool from_dtor) {
   }
 
   if (ctx_ != nullptr) {
-    ctx_->detach_buffer(buf_idx_, epoch_);
+    ctx_->detach_buffer(buf_idx_, num_slots_, epoch_);
   }
 
   if (has_cuda_ctx && dev_id >= 0 && prev_dev != dev_id) {
@@ -398,10 +398,9 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   SYMM_HOST_ASSERT(plan.kind == TransferPlanKind::kCast, "SymmBuffer::group_cast requires TransferPlanKind::kCast");
   SYMM_HOST_ASSERT(plan.rank == ctx_->group_rank() && plan.world_size == ctx_->group_size(), "TransferPlan (rank, world_size) does not match SymmContext");
-  constexpr uint64_t kMaxTimeoutMs = std::numeric_limits<uint64_t>::max() / 1000000ULL;
   SYMM_HOST_ASSERT(
-      debug_wait_timeout_ms >= 0 && static_cast<uint64_t>(debug_wait_timeout_ms) <= kMaxTimeoutMs,
-      "debug_wait_timeout_ms must be within [0, " + std::to_string(kMaxTimeoutMs) + "], got " + std::to_string(debug_wait_timeout_ms));
+      debug_wait_timeout_ms >= 0 && static_cast<uint64_t>(debug_wait_timeout_ms) <= kMaxDebugWaitTimeoutMs,
+      "debug_wait_timeout_ms must be within [0, " + std::to_string(kMaxDebugWaitTimeoutMs) + "], got " + std::to_string(debug_wait_timeout_ms));
 
   const int num_groups = static_cast<int>(inputs.size());
   SYMM_HOST_ASSERT(num_groups >= 1 && num_groups <= kMaxDataGroups && num_groups == plan.num_groups, "inputs group count must be in [1, 3] and match plan.num_groups");
@@ -487,6 +486,8 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
           std::to_string(slot_active_epoch_[s_idx]) + "; call work.release() before reusing slot");
 
   ensure_capacity(plan.max_slot_bytes);
+  const size_t slot_byte_base = s_idx * slot_stride_bytes_;
+  uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
 
   at::cuda::CUDAStream comm_stream = ctx_->comm_stream(buf_idx_);
   cudaStream_t raw_comm_stream = comm_stream.stream();
@@ -503,7 +504,27 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   std::vector<at::Tensor> result_outputs;
   std::optional<at::Tensor> result_output_lse;
-  if (!zero_copy) {
+  if (zero_copy) {
+    result_outputs.reserve(static_cast<size_t>(num_groups));
+    for (int g = 0; g < num_groups; ++g) {
+      const at::Tensor& in_g = inputs[static_cast<size_t>(g)];
+      std::vector<int64_t> view_sizes;
+      view_sizes.reserve(static_cast<size_t>(in_g.dim()));
+      view_sizes.push_back(static_cast<int64_t>(plan.out_num_tokens));
+      for (int64_t d = 1; d < in_g.dim(); ++d) {
+        view_sizes.push_back(in_g.size(d));
+      }
+      void* group_ptr = local_slot_base + plan.local_cast_layout.group_offset[g];
+      const auto opts = torch::TensorOptions().dtype(in_g.scalar_type()).device(torch::kCUDA, dev_id);
+      result_outputs.push_back(torch::from_blob(group_ptr, view_sizes, opts));
+    }
+
+    if (plan.has_lse) {
+      void* lse_ptr = local_slot_base + plan.local_cast_layout.lse_offset;
+      const auto lse_opts = torch::TensorOptions().dtype(input_lse->scalar_type()).device(torch::kCUDA, dev_id);
+      result_output_lse = torch::from_blob(lse_ptr, {static_cast<int64_t>(plan.out_num_tokens), static_cast<int64_t>(plan.num_heads)}, lse_opts);
+    }
+  } else {
     if (outputs.has_value()) {
       result_outputs = *outputs;
     } else {
@@ -603,7 +624,6 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   // ---------------------------------------------------------------------------
   LsaPeerAddrs slot_peer_addrs{};
   LsaPeerAddrs peer_ws_addrs{};
-  const size_t slot_byte_base = s_idx * slot_stride_bytes_;
   for (int r = 0; r < plan.world_size; ++r) {
     slot_peer_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_data_ptr(buf_idx_, r)) + slot_byte_base;
     peer_ws_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_workspace(r));
@@ -712,33 +732,10 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   }
 
   // ---------------------------------------------------------------------------
-  // Phase G & H: Materialize zero-copy views OR copy out & release slot
+  // Phase G & H: Commit zero-copy lease OR copy out & release slot
   // ---------------------------------------------------------------------------
-  uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
-
   if (zero_copy) {
     recv_ready_event_[s_idx].record(raw_comm_stream);
-
-    result_outputs.reserve(static_cast<size_t>(num_groups));
-    for (int g = 0; g < num_groups; ++g) {
-      const at::Tensor& in_g = inputs[static_cast<size_t>(g)];
-      std::vector<int64_t> view_sizes;
-      view_sizes.reserve(static_cast<size_t>(in_g.dim()));
-      view_sizes.push_back(static_cast<int64_t>(plan.out_num_tokens));
-      for (int64_t d = 1; d < in_g.dim(); ++d) {
-        view_sizes.push_back(in_g.size(d));
-      }
-      void* group_ptr = local_slot_base + plan.local_cast_layout.group_offset[g];
-      const auto opts = torch::TensorOptions().dtype(in_g.scalar_type()).device(torch::kCUDA, dev_id);
-      result_outputs.push_back(torch::from_blob(group_ptr, view_sizes, opts));
-    }
-
-    if (plan.has_lse) {
-      void* lse_ptr = local_slot_base + plan.local_cast_layout.lse_offset;
-      const auto lse_opts = torch::TensorOptions().dtype(input_lse->scalar_type()).device(torch::kCUDA, dev_id);
-      result_output_lse = torch::from_blob(lse_ptr, {static_cast<int64_t>(plan.out_num_tokens), static_cast<int64_t>(plan.num_heads)}, lse_opts);
-    }
-
     ctx_->acquire_slot_lease(buf_idx_);
     slot_in_use_[s_idx] = true;
     slot_active_epoch_[s_idx] = e;

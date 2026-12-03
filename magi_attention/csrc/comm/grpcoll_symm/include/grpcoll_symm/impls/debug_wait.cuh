@@ -32,7 +32,6 @@ namespace magi_attn_comm::grpcoll_symm {
 
 constexpr int kDebugWaitThreads = 32;
 constexpr size_t kDebugPhaseNameMaxBytes = 32;
-constexpr uint64_t kMaxDebugWaitTimeoutMs = UINT64_MAX / 1000000ULL;
 
 struct alignas(16) DebugWaitArgs {
   const uint64_t* addrs[kMaxLsaRanks];
@@ -64,7 +63,6 @@ __global__ __launch_bounds__(kDebugWaitThreads, 1) void debug_wait_kernel(DebugW
   }
 
   const uint64_t start_ns = globaltimer_ns();
-  SYMM_DEVICE_ASSERT(args.timeout_ms <= kMaxDebugWaitTimeoutMs, "debug_wait timeout_ms overflow");
   const uint64_t timeout_ns = args.timeout_ms * 1000000ULL;
 
   while (true) {
