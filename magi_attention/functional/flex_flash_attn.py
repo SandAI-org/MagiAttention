@@ -48,12 +48,6 @@ from .utils import (
     validate_index_sparse,
 )
 
-# sparse_k_block_size is a compile-time constant for JIT kernel selection.
-# Passed via module-level var to avoid adding it to the custom_op schema
-# (PyTorch custom_op has issues with extra int params shifting mutated tensor indices).
-_ffa_sparse_k_block_size: int = 1
-
-
 # -------------------       ffa forward   ------------------- #
 
 
@@ -71,8 +65,8 @@ def _flex_flash_attn_forward_compilable(
     sink_layout: str,
     out_: torch.Tensor,
     lse: torch.Tensor,
-    q_ranges: torch.Tensor,
-    k_ranges: torch.Tensor,
+    q_ranges: torch.Tensor | None,
+    k_ranges: torch.Tensor | None,
     attn_type_map: torch.Tensor | None,
     softmax_scale: float,
     softcap: float,
@@ -95,6 +89,7 @@ def _flex_flash_attn_forward_compilable(
     inner_indices_cnt: int,
     return_max_logits: bool,
     max_logits: torch.Tensor | None,
+    sparse_k_block_size: int,
 ) -> None:
     """torch.ops.flex_flash_attn._flex_flash_attn_forward_compilable"""
     mod = get_ffa_jit_mod(
@@ -121,7 +116,7 @@ def _flex_flash_attn_forward_compilable(
         index_sparse=index_sparse,
         profile_mode=profile_mode,
         return_max_logits=return_max_logits,
-        sparse_k_block_size=_ffa_sparse_k_block_size,
+        sparse_k_block_size=sparse_k_block_size,
         _env_snapshot=_snapshot_env(),
     )
     # Call for side effects: out_, lse, max_logits are mutated in place (mutates_args).
@@ -144,7 +139,7 @@ def _flex_flash_attn_forward_compilable(
         # for IndexSparse direct path
         index_sparse_indices,
         inner_indices_cnt,
-        _ffa_sparse_k_block_size if index_sparse else 1,
+        sparse_k_block_size if index_sparse else 1,
         # for others
         softmax_scale,
         softcap,
@@ -163,8 +158,8 @@ def _flex_flash_attn_forward_compilable_fake(
     sink_layout: str,
     out_: torch.Tensor,
     lse: torch.Tensor,
-    q_ranges: torch.Tensor,
-    k_ranges: torch.Tensor,
+    q_ranges: torch.Tensor | None,
+    k_ranges: torch.Tensor | None,
     attn_type_map: torch.Tensor | None,
     softmax_scale: float,
     softcap: float,
@@ -177,7 +172,7 @@ def _flex_flash_attn_forward_compilable_fake(
     max_outer_range_width: int | None,
     range_merge: bool,
     merge_q_ranges: torch.Tensor | None,
-    qk_map: torch.Tensor | None,
+    fwd_qk_map: torch.Tensor | None,
     fwd_unique_count: torch.Tensor | None,
     swap_ab: bool,
     pack_gqa: bool,
@@ -187,6 +182,7 @@ def _flex_flash_attn_forward_compilable_fake(
     inner_indices_cnt: int,
     return_max_logits: bool,
     max_logits: torch.Tensor | None,
+    sparse_k_block_size: int,
 ) -> None:
     pass
 
@@ -200,8 +196,8 @@ def _flex_flash_attn_forward(
     sink_layout: AttnSinkLayout,
     out: torch.Tensor | None,
     lse: torch.Tensor | None,
-    q_ranges: torch.Tensor,
-    k_ranges: torch.Tensor,
+    q_ranges: torch.Tensor | None,
+    k_ranges: torch.Tensor | None,
     attn_type_map: torch.Tensor | None,
     softmax_scale: float,
     softcap: float,
@@ -248,9 +244,6 @@ def _flex_flash_attn_forward(
 
     # NOTE: we can not directly compile `_flex_flash_attn_forward`
     # since torch.compile does not allow returning the mutated args (out, lse)
-    if not torch.compiler.is_compiling():
-        global _ffa_sparse_k_block_size
-        _ffa_sparse_k_block_size = sparse_k_block_size
     _flex_flash_attn_forward_compilable(
         q=q,
         k=k,
@@ -283,6 +276,7 @@ def _flex_flash_attn_forward(
         inner_indices_cnt=inner_indices_cnt,
         return_max_logits=return_max_logits,
         max_logits=max_logits,
+        sparse_k_block_size=sparse_k_block_size,
     )
 
     return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
@@ -334,6 +328,7 @@ def _flex_flash_attn_backward_compilable(
     inner_indices_cnt: int,
     kv_covered_mask: torch.Tensor | None,
     dlse: torch.Tensor | None,
+    sparse_k_block_size: int,
 ) -> None:
     """torch.ops.flex_flash_attn._flex_flash_attn_backward_compilable"""
     mod = get_ffa_jit_mod(
@@ -357,7 +352,7 @@ def _flex_flash_attn_backward_compilable(
         or (q.dtype if disable_bwd_dq_atomic_reduction else torch.float32),
         dkv_dtype=dk_type
         or (k.dtype if disable_bwd_dkv_atomic_reduction else torch.float32),
-        sparse_k_block_size=_ffa_sparse_k_block_size,
+        sparse_k_block_size=sparse_k_block_size,
         _env_snapshot=_snapshot_env(),
     )
 
@@ -391,7 +386,7 @@ def _flex_flash_attn_backward_compilable(
         # for index attn
         index_sparse_indices,
         inner_indices_cnt,
-        _ffa_sparse_k_block_size,
+        sparse_k_block_size,
         # for others
         softmax_scale,
         softcap,
@@ -445,6 +440,7 @@ def _flex_flash_attn_backward_compilable_fake(
     inner_indices_cnt: int,
     kv_covered_mask: torch.Tensor | None,
     dlse: torch.Tensor | None,
+    sparse_k_block_size: int,
 ) -> None:
     pass
 
@@ -548,9 +544,6 @@ def _flex_flash_attn_backward(
 
     # NOTE: we can not directly compile `_flex_flash_attn_backward`
     # since torch.compile does not allow returning the mutated args (dq, dk, dv, dsink)
-    if not torch.compiler.is_compiling():
-        global _ffa_sparse_k_block_size
-        _ffa_sparse_k_block_size = sparse_k_block_size
     _flex_flash_attn_backward_compilable(
         dout=dout,
         q=q,
@@ -589,6 +582,7 @@ def _flex_flash_attn_backward(
         inner_indices_cnt=inner_indices_cnt,
         kv_covered_mask=kv_covered_mask,
         dlse=dlse,
+        sparse_k_block_size=sparse_k_block_size,
     )
 
     return dq, dk, dv, dsink
@@ -793,10 +787,6 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             outer_q=True,
             profile_label="fwd_range_merge",
         )
-
-        if not torch.compiler.is_compiling():
-            global _ffa_sparse_k_block_size
-            _ffa_sparse_k_block_size = sparse_k_block_size
 
         out, meta = _flex_flash_attn_forward(
             q=q,
