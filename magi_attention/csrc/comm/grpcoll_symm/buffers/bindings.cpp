@@ -42,6 +42,7 @@ void register_buffers(py::module_& m) {
       .def("is_slot_in_use", &SymmBuffer::is_slot_in_use, py::arg("slot_idx"))
       .def("slot_active_epoch", &SymmBuffer::slot_active_epoch, py::arg("slot_idx"))
       .def("ensure_capacity", &SymmBuffer::ensure_capacity, py::arg("min_slot_bytes"))
+      .def("upload_plan_descriptors", &SymmBuffer::upload_plan_descriptors, py::arg("plan"))
       .def(
           "group_cast",
           &SymmBuffer::group_cast,
@@ -54,7 +55,8 @@ void register_buffers(py::module_& m) {
           py::arg("async_op") = false,
           py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
-          py::arg("debug_wait_timeout_ms") = 0)
+          py::arg("debug_wait_timeout_ms") = 0,
+          py::arg("pre_staged_descriptors") = py::none())
       .def(
           "group_reduce",
           &SymmBuffer::group_reduce,
@@ -69,7 +71,8 @@ void register_buffers(py::module_& m) {
           py::arg("async_op") = false,
           py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
-          py::arg("debug_wait_timeout_ms") = 0)
+          py::arg("debug_wait_timeout_ms") = 0,
+          py::arg("pre_staged_descriptors") = py::none())
       .def(
           "release_slot",
           [](SymmBuffer& self, int slot_idx, uint64_t expected_epoch, uintptr_t release_stream) {

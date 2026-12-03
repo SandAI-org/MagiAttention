@@ -150,7 +150,7 @@ class SymmGrpCollBuffer:
             int,
             tuple[
                 weakref.ReferenceType[GrpCollSymmHandle],
-                dict[tuple[Any, ...], symm.TransferPlan],
+                dict[tuple[Any, ...], tuple[symm.TransferPlan, torch.Tensor]],
             ],
         ] = {}
 
@@ -216,13 +216,13 @@ class SymmGrpCollBuffer:
 
     def _ensure_handle_subcache(
         self, handle: GrpCollSymmHandle
-    ) -> dict[tuple[Any, ...], symm.TransferPlan]:
+    ) -> dict[tuple[Any, ...], tuple[symm.TransferPlan, torch.Tensor]]:
         handle_id = id(handle)
         entry = self._plan_cache.get(handle_id)
         if entry is not None and entry[0]() is handle:
             return entry[1]
 
-        sub_cache: dict[tuple[Any, ...], symm.TransferPlan] = {}
+        sub_cache: dict[tuple[Any, ...], tuple[symm.TransferPlan, torch.Tensor]] = {}
 
         def _evict_dead_handle(
             dead_ref: weakref.ReferenceType[GrpCollSymmHandle],
@@ -244,12 +244,12 @@ class SymmGrpCollBuffer:
         input_tb: tuple[int, ...],
         num_heads: int,
         lse_elem_bytes: int,
-    ) -> symm.TransferPlan:
+    ) -> tuple[symm.TransferPlan, torch.Tensor]:
         sub_cache = self._ensure_handle_subcache(handle)
         sub_key = ("cast", input_tb, num_heads, lse_elem_bytes)
-        cached_plan = sub_cache.get(sub_key)
-        if cached_plan is not None:
-            return cached_plan
+        cached_entry = sub_cache.get(sub_key)
+        if cached_entry is not None:
+            return cached_entry
 
         (
             in_splits_per_rank,
@@ -270,8 +270,10 @@ class SymmGrpCollBuffer:
             num_heads=num_heads,
             lse_elem_bytes=lse_elem_bytes,
         )
-        sub_cache[sub_key] = plan
-        return plan
+        pre_staged = self._buffer.upload_plan_descriptors(plan)
+        entry = (plan, pre_staged)
+        sub_cache[sub_key] = entry
+        return entry
 
     def _get_or_compile_reduce_plan(
         self,
@@ -282,7 +284,7 @@ class SymmGrpCollBuffer:
         num_heads: int,
         lse_elem_bytes: int,
         requires_dtype_cast: bool,
-    ) -> symm.TransferPlan:
+    ) -> tuple[symm.TransferPlan, torch.Tensor]:
         sub_cache = self._ensure_handle_subcache(handle)
         sub_key = (
             "reduce",
@@ -293,9 +295,9 @@ class SymmGrpCollBuffer:
             lse_elem_bytes,
             requires_dtype_cast,
         )
-        cached_plan = sub_cache.get(sub_key)
-        if cached_plan is not None:
-            return cached_plan
+        cached_entry = sub_cache.get(sub_key)
+        if cached_entry is not None:
+            return cached_entry
 
         (
             in_splits_per_rank,
@@ -317,8 +319,10 @@ class SymmGrpCollBuffer:
             lse_elem_bytes=lse_elem_bytes,
             requires_dtype_cast=requires_dtype_cast,
         )
-        sub_cache[sub_key] = plan
-        return plan
+        pre_staged = self._buffer.upload_plan_descriptors(plan)
+        entry = (plan, pre_staged)
+        sub_cache[sub_key] = entry
+        return entry
 
     @staticmethod
     def _compute_input_tb(inputs: list[torch.Tensor]) -> tuple[int, ...]:
@@ -361,6 +365,16 @@ class SymmGrpCollBuffer:
         kernel_barrier: KernelBarrier | None = None,
     ) -> GrpCollSymmCastResult:
         """Compile or fetch the cached ``TransferPlan`` and run symmetric ``group_cast``."""
+        current_dev = torch.cuda.current_device()
+        expected_dev = int(self._ctx.device_id)
+        if current_dev != expected_dev:
+            raise RuntimeError(
+                f"Current CUDA device ({current_dev}) does not match SymmContext device_id ({expected_dev})"
+            )
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "grpcoll_symm group_cast does not support CUDA Graph stream capture"
+            )
         input_tb = self._compute_input_tb(inputs)
 
         if cast_lse:
@@ -380,7 +394,7 @@ class SymmGrpCollBuffer:
             eff_input_lse = None
             eff_output_lse = None
 
-        plan = self._get_or_compile_cast_plan(
+        plan, pre_staged_descs = self._get_or_compile_cast_plan(
             handle=handle,
             input_tb=input_tb,
             num_heads=num_heads,
@@ -399,6 +413,7 @@ class SymmGrpCollBuffer:
             force_sm_send=force_sm_send,
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=debug_timeout_ms,
+            pre_staged_descriptors=pre_staged_descs,
         )
 
         recv_x: torch.Tensor | list[torch.Tensor] = (
@@ -441,6 +456,16 @@ class SymmGrpCollBuffer:
         kernel_barrier: KernelBarrier | None = None,
     ) -> WorkWithPostProcessFn:
         """Compile or fetch the cached ``TransferPlan`` and run dual-stream symmetric ``group_reduce``."""
+        current_dev = torch.cuda.current_device()
+        expected_dev = int(self._ctx.device_id)
+        if current_dev != expected_dev:
+            raise RuntimeError(
+                f"Current CUDA device ({current_dev}) does not match SymmContext device_id ({expected_dev})"
+            )
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "grpcoll_symm group_reduce does not support CUDA Graph stream capture"
+            )
         input_tb = self._compute_input_tb(inputs)
         in0 = inputs[0]
         for idx in range(1, len(inputs)):
@@ -489,7 +514,7 @@ class SymmGrpCollBuffer:
             eff_input_lse = None
             eff_output_lse = None
 
-        plan = self._get_or_compile_reduce_plan(
+        plan, pre_staged_descs = self._get_or_compile_reduce_plan(
             handle=handle,
             input_tb=input_tb,
             comm_tb=comm_tb,
@@ -513,6 +538,7 @@ class SymmGrpCollBuffer:
             force_sm_send=force_sm_send,
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=debug_timeout_ms,
+            pre_staged_descriptors=pre_staged_descs,
         )
 
         ret_x: torch.Tensor | list[torch.Tensor] = (

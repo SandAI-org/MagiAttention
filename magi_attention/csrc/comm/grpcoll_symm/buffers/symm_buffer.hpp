@@ -87,6 +87,11 @@ class SymmBuffer {
   // rejecting growth if any zero-copy slot is currently active.
   size_t ensure_capacity(size_t min_slot_bytes);
 
+  // Packs immutable [chunk_tasks, reduce_splits, reduce_src_entries] into a pinned host
+  // buffer and asynchronously copies them into a 16B-aligned CUDA uint8 tensor on
+  // comm_stream(buf_idx_) for zero-copy, sync-free reuse across warmed epochs.
+  at::Tensor upload_plan_descriptors(const TransferPlan& plan);
+
   // Executes Phases A-I of symmetric group_cast and returns
   // (outputs, output_lse, slot_idx, epoch, done_event).
   CastReturnTuple group_cast(
@@ -99,7 +104,8 @@ class SymmBuffer {
       bool async_op = false,
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
-      int64_t debug_wait_timeout_ms = 0);
+      int64_t debug_wait_timeout_ms = 0,
+      const std::optional<at::Tensor>& pre_staged_descriptors = std::nullopt);
 
   // Executes Phases A-I of dual-stream symmetric group_reduce across comm_stream and
   // reduce_stream bridged by ev_sent_, returning (outputs, output_lse, done_event).
@@ -115,16 +121,21 @@ class SymmBuffer {
       bool async_op = false,
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
-      int64_t debug_wait_timeout_ms = 0);
+      int64_t debug_wait_timeout_ms = 0,
+      const std::optional<at::Tensor>& pre_staged_descriptors = std::nullopt);
 
   // Releases a zero-copy receive slot on release_stream (including legacy NULL stream 0)
   // and pushes released_from = expected_epoch to all world_size - 1 remote peers.
   void release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_t release_stream = nullptr);
 
  private:
-  struct DescriptorStaging {
-    void* pinned_ptr = nullptr;
+  struct SlotDeviceStaging {
     void* dev_ptr = nullptr;
+    size_t capacity_bytes = 0;
+  };
+
+  struct PinnedStagingBuffer {
+    void* pinned_ptr = nullptr;
     size_t capacity_bytes = 0;
     PooledCudaEvent h2d_done_event;
   };
@@ -144,10 +155,12 @@ class SymmBuffer {
   }
 
   void destroy_impl(bool from_dtor);
+  size_t acquire_pinned_staging(size_t nbytes);
   void reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStream_t stream);
-  void* stage_descriptors(int slot_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
+  void* stage_descriptors(int slot_idx, size_t pinned_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
   StagedReduceDescriptors stage_reduce_descriptors(
       int slot_idx,
+      size_t pinned_idx,
       const ChunkTask* host_tasks,
       size_t tasks_bytes,
       const ReduceSplitDesc* host_splits,
@@ -170,7 +183,8 @@ class SymmBuffer {
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};
   std::array<PooledCudaEvent, kMaxSlots> recv_ready_event_{};
-  std::array<DescriptorStaging, kMaxSlots> slot_staging_{};
+  std::array<SlotDeviceStaging, kMaxSlots> slot_staging_{};
+  std::vector<PinnedStagingBuffer> pinned_staging_pool_;
 
   // Reusable host scratch vectors for Copy Engine batch assembly without per-step heap churn.
   std::vector<void*> ce_dsts_;
