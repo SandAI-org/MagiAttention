@@ -121,6 +121,7 @@ __device__ __forceinline__ void device_assert_fail(const char* file, const int l
   do {                                                                                                                                                    \
     const cudaError_t __symm_cuda_err = (cmd);                                                                                                            \
     if (__symm_cuda_err != cudaSuccess) {                                                                                                                 \
+      (void)cudaGetLastError();                                                                                                                           \
       std::ostringstream __symm_oss;                                                                                                                      \
       __symm_oss << static_cast<int>(__symm_cuda_err) << " (" << cudaGetErrorName(__symm_cuda_err) << ": " << cudaGetErrorString(__symm_cuda_err) << ")"; \
       throw ::magi_attn_comm::grpcoll_symm::SymmException("CUDA runtime", __FILE__, __LINE__, __symm_oss.str());                                          \

@@ -135,8 +135,9 @@ def symm_group_cast_impl(
     if cast_lse and input_lse is None:
         raise RuntimeError("cast_lse=True requires non-None input_lse")
 
-    in_splits = [int(v) for v in input_split_sizes]
-    out_splits = [int(v) for v in output_split_sizes]
+    # Recover token-granularity split sizes when CommMeta scaled splits by split_alignment.
+    in_splits = [int(v) * split_alignment for v in input_split_sizes]
+    out_splits = [int(v) * split_alignment for v in output_split_sizes]
     dst_idx_list = [[int(r) for r in dsts] for dsts in dst_indices]
     src_idx_list = [int(r) for r in src_index]
 
@@ -201,6 +202,27 @@ def symm_group_cast_impl(
         handle_dict.get("group_cast", None) if handle_dict is not None else None
     )
     if isinstance(cached_handle, GrpCollSymmHandle):
+        rank = symm_buf.context.group_rank
+        ws = symm_buf.context.group_size
+        if cached_handle.world_size != ws:
+            raise ValueError(
+                f"Cached GrpCollSymmHandle world_size ({cached_handle.world_size}) "
+                f"does not match group world_size ({ws})"
+            )
+        if (
+            cached_handle.num_tokens != in_tokens
+            or cached_handle.input_split_sizes_per_rank[rank] != in_splits
+            or cached_handle.output_split_sizes_per_rank[rank] != out_splits
+            or cached_handle.dst_indices_per_rank[rank] != dst_idx_list
+            or cached_handle.src_index_per_rank[rank] != src_idx_list
+        ):
+            raise ValueError(
+                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_cast'] "
+                "does not match the supplied local routing arguments; pass a fresh "
+                "handle_dict when routing metadata changes"
+            )
+        if cached_handle.num_recv_tokens != num_recv_tokens:
+            cached_handle.num_recv_tokens = num_recv_tokens
         symm_handle = cached_handle
     elif cached_handle is not None:
         raise TypeError(
@@ -260,7 +282,9 @@ def symm_group_reduce_impl(
     output_lse: torch.Tensor | None = None,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
-    """Placeholder for symmetric-memory ``group_reduce`` (implemented in M3)."""
+    """Symmetric-memory ``group_reduce`` entry point; raises ``NotImplementedError``
+    because ``group_reduce`` is unsupported by the symmetric backend.
+    """
     del (
         input,
         output,
@@ -277,4 +301,6 @@ def symm_group_reduce_impl(
         output_lse,
         kwargs,
     )
-    raise NotImplementedError("symm_group_reduce_impl is not implemented yet")
+    raise NotImplementedError(
+        "group_reduce is not supported by the symmetric-memory grpcoll backend"
+    )

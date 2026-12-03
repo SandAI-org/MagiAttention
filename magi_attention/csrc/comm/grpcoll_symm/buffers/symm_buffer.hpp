@@ -118,6 +118,8 @@ class SymmBuffer {
     SYMM_HOST_ASSERT(slot_idx >= 0 && slot_idx < num_slots_, "slot_idx out of range [0, num_slots)");
   }
 
+  void destroy_impl(bool from_dtor);
+  void reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStream_t stream);
   void* stage_descriptors(int slot_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
   void release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream);
 
@@ -132,6 +134,7 @@ class SymmBuffer {
   std::array<bool, kMaxSlots> slot_in_use_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};
+  std::array<PooledCudaEvent, kMaxSlots> recv_ready_event_{};
   std::array<DescriptorStaging, kMaxSlots> slot_staging_{};
 
   // Reusable host scratch vectors for Copy Engine batch assembly without per-step heap churn.

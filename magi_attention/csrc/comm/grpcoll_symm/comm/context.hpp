@@ -100,6 +100,15 @@ class SymmContext {
   void* peer_data_ptr(int buf_idx, int lsa_rank) const;
   void deregister_data_window(int buf_idx);
 
+  // Per-buffer epoch continuity and active zero-copy slot lease tracking across SymmBuffer lifetimes.
+  uint64_t attach_buffer(int buf_idx);
+  void detach_buffer(int buf_idx, uint64_t last_epoch) noexcept;
+  void acquire_slot_lease(int buf_idx);
+  void release_slot_lease(int buf_idx) noexcept;
+  uint64_t retired_epoch(int buf_idx) const;
+  bool is_buffer_attached(int buf_idx) const;
+  int active_slot_leases(int buf_idx) const;
+
   // Per-device stream and event pool helpers.
   DeviceStreamPool& stream_pool() const {
     check_open();
@@ -123,6 +132,8 @@ class SymmContext {
   }
 
  private:
+  void close_impl(bool from_dtor);
+
   void check_open() const {
     SYMM_HOST_ASSERT(!closed_, "SymmContext has already been closed");
   }
@@ -138,6 +149,9 @@ class SymmContext {
   std::vector<int> group_ranks_;
   SymmWindow workspace_window_;
   std::array<SymmWindow, kNumBuffers> data_windows_{};
+  std::array<uint64_t, kNumBuffers> retired_epoch_{};
+  std::array<bool, kNumBuffers> buffer_attached_{};
+  std::array<int, kNumBuffers> active_slot_leases_{};
   bool closed_ = true;
 };
 
