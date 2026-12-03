@@ -26,8 +26,11 @@ from magi_attention import env
 from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common import AttnForwardMeta
-from magi_attention.common.enum import GrpCollBufferName, MagiAttentionKernelBackend
-from magi_attention.config import SinkGradReduceOp
+from magi_attention.common.enum import (
+    GrpCollBufferName,
+    MagiAttentionKernelBackend,
+    SinkGradReduceOp,
+)
 from magi_attention.meta.collection import CalcMeta, CommMeta
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.utils import is_same_process_group, nvtx

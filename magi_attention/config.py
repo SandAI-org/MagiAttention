@@ -13,10 +13,11 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Literal, TypeAlias, get_args
+from typing import get_args
 
 from magi_attention import env
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
+from magi_attention.common.enum import SinkGradReduceOp
 from magi_attention.meta.solver.dispatch_solver import (
     BSDispatchAlg,
     DispatchAlg,
@@ -36,7 +37,6 @@ from magi_attention.meta.solver.overlap_solver import (
 
 __all__ = [
     "DistAttnConfig",
-    "SinkGradReduceOp",
     "DispatchConfig",
     "DispatchAlg",
     "LBDispatchAlg",
@@ -51,9 +51,6 @@ __all__ = [
     "GreedyOverlapAlg",
     "GrpCollConfig",
 ]
-
-
-SinkGradReduceOp: TypeAlias = Literal["none", "sum", "avg"]
 
 
 @dataclass(frozen=True)

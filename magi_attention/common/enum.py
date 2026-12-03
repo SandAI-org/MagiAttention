@@ -22,6 +22,7 @@ GroupReduceOp: TypeAlias = Literal["sum", "avg", "lse"]
 OutMaybeWithLSE: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 AttnSinkLayout: TypeAlias = Literal["sh", "shd", "ssh"]
+SinkGradReduceOp: TypeAlias = Literal["none", "sum", "avg"]
 
 
 class AttnType(Enum):
