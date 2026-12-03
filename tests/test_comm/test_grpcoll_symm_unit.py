@@ -23,7 +23,9 @@ from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollSymmHandle,
 )
+from magi_attention.meta.collection.comm_meta import SymmGroupCollectiveArg
 from magi_attention.testing import parameterize
+from magi_attention.testing.utils import switch_env
 
 ALL_WORLD_SIZES: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
 ALL_LSE_HEADS: list[int] = [1, 2, 3, 4, 7, 64, 128]
@@ -1077,6 +1079,39 @@ class TestGrpCollSymmUnit(TestCase):
                 src_index_per_rank=src_index,
             )
 
+    def test_symm_group_collective_arg_split_alignment_token_counts(self) -> None:
+        with switch_env(
+            {
+                "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm",
+                "MAGI_ATTENTION_HIERARCHICAL_COMM": "0",
+            }
+        ):
+            arg = SymmGroupCollectiveArg(
+                input_split_size_list=[8, 4],
+                output_split_size_list=[8, 4],
+                dst_indices_list=[[0], []],
+                src_index_list=[0, 0],
+                rank=0,
+                world_size=1,
+                group=None,
+                split_alignment=4,
+            )
+        self.assertEqual(arg.symm_handle.num_tokens, 12)
+        self.assertEqual(arg.symm_handle.num_recv_tokens, 12)
+        self.assertEqual(arg.to_group_cast_args()["input_split_sizes"], [2, 1])
+        self.assertEqual(arg.to_group_cast_args()["output_split_sizes"], [2, 1])
+        self.assertEqual(arg.to_group_cast_args()["split_alignment"], 4)
+        self.assertEqual(arg.group_cast_comm_tokens, 12)
+        self.assertEqual(arg.group_reduce_comm_tokens, 12)
+
+        arg.compute_send_recv_token_counts(reduce_op="sum")
+        self.assertEqual(arg.group_cast_comm_tokens, 20)
+        self.assertEqual(arg.group_reduce_comm_tokens, 20)
+
+        arg.compute_send_recv_token_counts(reduce_op="max")
+        self.assertEqual(arg.group_cast_comm_tokens, 12)
+        self.assertEqual(arg.group_reduce_comm_tokens, 12)
+
 
 ALL_OVERLAP_DEGREES: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
 
@@ -1130,6 +1165,7 @@ class _SymmPipelineCreditDagSimulator:
         num_slots_per_buf: dict[int, int] | None = None,
         initial_epochs: dict[int, int] | None = None,
         broadcast_release_to_all_peers: bool = True,
+        skip_phase_d_credit_wait: bool = False,
     ) -> None:
         self.ws = world_size
         default_slots = {0: 3, 1: 2, 2: 3, 3: 2}
@@ -1137,6 +1173,7 @@ class _SymmPipelineCreditDagSimulator:
             default_slots.update(num_slots_per_buf)
         self.num_slots = default_slots
         self.broadcast_release_to_all_peers = broadcast_release_to_all_peers
+        self.skip_phase_d_credit_wait = skip_phase_d_credit_wait
 
         self.node_labels: list[str] = []
         self.adj: list[list[int]] = []
@@ -1158,6 +1195,11 @@ class _SymmPipelineCreditDagSimulator:
             tuple[str, tuple[int, int, int, int], int, int]
         ] = []
         self.kb_reset_arrive_pairs: list[tuple[int, int]] = []
+        self.slot_epoch_consumer_done: dict[tuple[int, int, int, int], int] = {}
+        self.slot_epoch_writers: list[tuple[int, int, int, int, int]] = []
+        self.reduce_phase_f_nodes: dict[tuple[int, int, str], int] = {}
+        self.cast_send_nodes: dict[tuple[int, int, str], int] = {}
+        self.reach: list[int] = []
 
         for r in range(self.ws):
             for b, n_s in self.num_slots.items():
@@ -1289,16 +1331,21 @@ class _SymmPipelineCreditDagSimulator:
         ev_in = self._add_stream_op(rank, "compute", f"{op_label}:ev_in_rec")
         c_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_c")
         self._add_edge(ev_in, c_node)
-        self._add_edge(self.ev_sent[(rank, buf_idx)], c_node)
-        self._add_edge(self.release_ev[(rank, buf_idx, s)], c_node)
 
         prev_e = e - n_s
-        if prev_e >= 1 and plan.remote_notify_ranks:
-            d_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_d_e{prev_e}")
-            for dst in plan.remote_notify_ranks:
-                self.pending_memop_waits.append(
-                    ("released_from", (rank, buf_idx, s, int(dst)), prev_e, d_node)
+        if prev_e >= 1 and not self.skip_phase_d_credit_wait:
+            d_rel_ev_node = self._add_stream_op(
+                rank, comm_s, f"{op_label}:phase_d_wait_rel_ev_e{prev_e}"
+            )
+            self._add_edge(self.release_ev[(rank, buf_idx, s)], d_rel_ev_node)
+            if plan.remote_notify_ranks:
+                d_node = self._add_stream_op(
+                    rank, comm_s, f"{op_label}:phase_d_e{prev_e}"
                 )
+                for dst in plan.remote_notify_ranks:
+                    self.pending_memop_waits.append(
+                        ("released_from", (rank, buf_idx, s, int(dst)), prev_e, d_node)
+                    )
 
         if kb is not None:
             arr_node = self._add_stream_op(rank, comm_s, f"{op_label}:kb_arrive")
@@ -1307,8 +1354,10 @@ class _SymmPipelineCreditDagSimulator:
                 self.kb_reset_arrive_pairs.append((kb.reset_node, arr_node))
 
         send_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_e_send")
-        self.ev_sent[(rank, buf_idx)] = send_node
+        self.cast_send_nodes[(rank, buf_idx, op_label)] = send_node
+        self.slot_epoch_writers.append((rank, buf_idx, s, e, send_node))
         for dst in plan.remote_notify_ranks:
+            self.slot_epoch_writers.append((int(dst), buf_idx, s, e, send_node))
             notify_node = self._add_stream_op(
                 rank, comm_s, f"{op_label}:notify_dst{dst}_e{e}"
             )
@@ -1346,7 +1395,8 @@ class _SymmPipelineCreditDagSimulator:
                 self.wait_cast_result(res)
             return res
 
-        self._add_stream_op(rank, comm_s, f"{op_label}:copy_out")
+        copy_node = self._add_stream_op(rank, comm_s, f"{op_label}:copy_out")
+        self.slot_epoch_consumer_done[(rank, buf_idx, s, e)] = copy_node
         self._emit_release_on_stream(
             rank, comm_s, buf_idx, s, e, op_label, "copy", wait_tuple
         )
@@ -1378,6 +1428,12 @@ class _SymmPipelineCreditDagSimulator:
             raise AssertionError(f"release before wait on {res.op_label}")
         if res.released or not self.slot_in_use[(res.rank, res.buf_idx, res.slot_idx)]:
             raise AssertionError(f"duplicate release on {res.op_label}")
+        consume_done = self._add_stream_op(
+            res.rank, "compute", f"{res.op_label}:zc_consume_done"
+        )
+        self.slot_epoch_consumer_done[
+            (res.rank, res.buf_idx, res.slot_idx, res.epoch)
+        ] = consume_done
         self._emit_release_on_stream(
             res.rank,
             "compute",
@@ -1421,15 +1477,21 @@ class _SymmPipelineCreditDagSimulator:
         c_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_c")
         self._add_edge(ev_in, c_node)
         self._add_edge(self.ev_sent[(rank, buf_idx)], c_node)
-        self._add_edge(self.release_ev[(rank, buf_idx, s)], c_node)
 
         prev_e = e - n_s
-        if prev_e >= 1 and plan.remote_notify_ranks:
-            d_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_d_e{prev_e}")
-            for dst in plan.remote_notify_ranks:
-                self.pending_memop_waits.append(
-                    ("released_from", (rank, buf_idx, s, int(dst)), prev_e, d_node)
+        if prev_e >= 1 and not self.skip_phase_d_credit_wait:
+            d_rel_ev_node = self._add_stream_op(
+                rank, comm_s, f"{op_label}:phase_d_wait_rel_ev_e{prev_e}"
+            )
+            self._add_edge(self.release_ev[(rank, buf_idx, s)], d_rel_ev_node)
+            if plan.remote_notify_ranks:
+                d_node = self._add_stream_op(
+                    rank, comm_s, f"{op_label}:phase_d_e{prev_e}"
                 )
+                for dst in plan.remote_notify_ranks:
+                    self.pending_memop_waits.append(
+                        ("released_from", (rank, buf_idx, s, int(dst)), prev_e, d_node)
+                    )
 
         if kb is not None:
             arr_node = self._add_stream_op(rank, comm_s, f"{op_label}:kb_arrive")
@@ -1438,8 +1500,8 @@ class _SymmPipelineCreditDagSimulator:
                 self.kb_reset_arrive_pairs.append((kb.reset_node, arr_node))
 
         send_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_e_send")
-        self.ev_sent[(rank, buf_idx)] = send_node
         for dst in plan.remote_notify_ranks:
+            self.slot_epoch_writers.append((int(dst), buf_idx, s, e, send_node))
             notify_node = self._add_stream_op(
                 rank, comm_s, f"{op_label}:notify_dst{dst}_e{e}"
             )
@@ -1451,18 +1513,22 @@ class _SymmPipelineCreditDagSimulator:
                 "data_ready",
             )
 
+        ev_sent_node = self.stream_tail[(rank, comm_s)]
+        self.ev_sent[(rank, buf_idx)] = ev_sent_node
+
+        red_wait = self._add_stream_op(rank, "reduce", f"{op_label}:ev_sent_wait")
+        self._add_edge(ev_in, red_wait)
+        self._add_edge(ev_sent_node, red_wait)
         if plan.remote_wait_ranks:
-            f_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_f_e{e}")
+            f_node = self._add_stream_op(rank, "reduce", f"{op_label}:phase_f_e{e}")
+            self.reduce_phase_f_nodes[(rank, buf_idx, op_label)] = f_node
             for src in plan.remote_wait_ranks:
                 self.pending_memop_waits.append(
                     ("data_ready", (rank, buf_idx, s, int(src)), e, f_node)
                 )
 
-        recv_ready = self._add_stream_op(rank, comm_s, f"{op_label}:recv_ready_ev")
-        red_wait = self._add_stream_op(rank, "reduce", f"{op_label}:owner_wait")
-        self._add_edge(ev_in, red_wait)
-        self._add_edge(recv_ready, red_wait)
-        self._add_stream_op(rank, "reduce", f"{op_label}:owner_kernel")
+        owner_node = self._add_stream_op(rank, "reduce", f"{op_label}:owner_kernel")
+        self.slot_epoch_consumer_done[(rank, buf_idx, s, e)] = owner_node
 
         wait_tuple = tuple(int(x) for x in plan.remote_wait_ranks)
         self._emit_release_on_stream(
@@ -1512,27 +1578,47 @@ class _SymmPipelineCreditDagSimulator:
             for v in self.adj[u]:
                 indeg[v] += 1
         q = deque(i for i, d in enumerate(indeg) if d == 0)
-        topo_idx = [-1] * n
-        visited = 0
+        topo_order: list[int] = []
         while q:
             u = q.popleft()
-            topo_idx[u] = visited
-            visited += 1
+            topo_order.append(u)
             for v in self.adj[u]:
                 indeg[v] -= 1
                 if indeg[v] == 0:
                     q.append(v)
-        if visited != n:
+        if len(topo_order) != n:
             cycle_nodes = [self.node_labels[i] for i in range(n) if indeg[i] > 0][:12]
             raise AssertionError(
-                f"Cycle detected in multi-rank execution DAG ({visited}/{n} visited): {cycle_nodes}"
+                f"Cycle detected in multi-rank execution DAG ({len(topo_order)}/{n} visited): {cycle_nodes}"
             )
 
+        reach = [1 << i for i in range(n)]
+        for u in reversed(topo_order):
+            mask = reach[u]
+            for v in self.adj[u]:
+                mask |= reach[v]
+            reach[u] = mask
+        self.reach = reach
+
         for reset_n, arrive_n in self.kb_reset_arrive_pairs:
-            if topo_idx[reset_n] >= topo_idx[arrive_n]:
+            if ((reach[reset_n] >> arrive_n) & 1) == 0:
                 raise AssertionError(
-                    f"KernelBarrier arrive ({self.node_labels[arrive_n]}) not ordered "
-                    f"after reset ({self.node_labels[reset_n]})"
+                    f"KernelBarrier arrive ({self.node_labels[arrive_n]}) is not reachable "
+                    f"from reset ({self.node_labels[reset_n]})"
+                )
+
+        for target_rank, buf_idx, s, e, writer_node in self.slot_epoch_writers:
+            prev_e = e - self.num_slots[buf_idx]
+            if prev_e < 1:
+                continue
+            prev_done = self.slot_epoch_consumer_done.get(
+                (target_rank, buf_idx, s, prev_e)
+            )
+            if prev_done is not None and ((reach[prev_done] >> writer_node) & 1) == 0:
+                raise AssertionError(
+                    f"Slot overwrite race on rank={target_rank} buf={buf_idx} slot={s}: "
+                    f"writer {self.node_labels[writer_node]} (epoch={e}) is not reachable "
+                    f"from prior consumer {self.node_labels[prev_done]} (epoch={prev_e})"
                 )
         return n
 
@@ -1572,6 +1658,46 @@ def _make_simulated_stage_plans(
                 ]
                 in_splits.append([5, 0, 3])
                 dst_indices.append([peers, [], peers[:1]])
+            elif pattern == "c7_full_doc_8k":
+                # 8,192 tokens/rank partitioned across 3 variable-length FULL documents
+                all_peers = [p for p in range(ws) if p != r]
+                stage_peers = [
+                    p
+                    for idx, p in enumerate(all_peers)
+                    if idx % degree == stage % len(all_peers)
+                ]
+                in_splits.append([2048, 4096, 2048])
+                dst_indices.append(
+                    [
+                        stage_peers,
+                        all_peers if stage == 0 else stage_peers,
+                        stage_peers[:1],
+                    ]
+                )
+            elif pattern == "c7_causal_doc_8k":
+                # 8,192 tokens/rank partitioned across 4 CAUSAL documents with asymmetric load-balanced chunks
+                mod_base = max(1, min(degree, ws - 1))
+                fwd_peers = [
+                    p
+                    for p in range(ws)
+                    if p != r and ((p - r) % ws - 1) % mod_base == stage % mod_base
+                ]
+                causal_peers = [p for p in fwd_peers if p > r]
+                in_splits.append([2048, 2048, 1024, 3072])
+                dst_indices.append([causal_peers, fwd_peers[:1], [], causal_peers[:2]])
+            elif pattern == "c8_causal_doc_32k":
+                # 32,768 tokens/rank partitioned across 4 CAUSAL documents at high overlap degree (6, 8)
+                mod_base = max(1, min(degree, ws - 1))
+                causal_peers = [
+                    p
+                    for p in range(ws)
+                    if p > r and (p - r - 1) % mod_base == stage % mod_base
+                ]
+                paired_peer = (
+                    [(ws - 1 - r)] if (ws - 1 - r) != r and stage % 2 == 0 else []
+                )
+                in_splits.append([8192, 8192, 8192, 8192])
+                dst_indices.append([causal_peers, paired_peer, [], causal_peers[:1]])
             else:
                 raise ValueError(f"Unknown routing pattern: {pattern}")
 
@@ -1626,28 +1752,52 @@ def _simulate_dist_attn_schedule(
     initial_epochs: dict[int, int] | None = None,
     num_steps: int = 1,
     broadcast_release_to_all_peers: bool = True,
+    skip_phase_d_credit_wait: bool = False,
+    step_specs: list[tuple[int, str]] | None = None,
 ) -> tuple[_SimSlotCollision | None, _SymmPipelineCreditDagSimulator]:
     sim = _SymmPipelineCreditDagSimulator(
         world_size=ws,
         num_slots_per_buf=num_slots_per_buf,
         initial_epochs=initial_epochs,
         broadcast_release_to_all_peers=broadcast_release_to_all_peers,
+        skip_phase_d_credit_wait=skip_phase_d_credit_wait,
     )
     if ws == 1:
         sim._add_stream_op(0, "compute", "ws1_local_attn")
         sim.finalize_and_verify_dag()
         return None, sim
 
-    kv_cast_plans, kv_red_plans = _make_simulated_stage_plans(
-        ws, degree, pattern, with_lse=False
+    steps_to_run = (
+        step_specs if step_specs is not None else [(degree, pattern)] * num_steps
     )
-    qo_cast_plans, qo_red_plans = (
-        _make_simulated_stage_plans(ws, degree, pattern, with_lse=True)
-        if qo_comm
-        else ([], [])
-    )
+    plan_cache: dict[
+        tuple[int, str, bool],
+        tuple[
+            list[list[magi_attn_comm_symm.TransferPlan]],
+            list[list[magi_attn_comm_symm.TransferPlan]],
+        ],
+    ] = {}
 
-    for step in range(num_steps):
+    def _get_plans(
+        d: int, pat: str, lse: bool
+    ) -> tuple[
+        list[list[magi_attn_comm_symm.TransferPlan]],
+        list[list[magi_attn_comm_symm.TransferPlan]],
+    ]:
+        key = (d, pat, lse)
+        if key not in plan_cache:
+            plan_cache[key] = _make_simulated_stage_plans(ws, d, pat, with_lse=lse)
+        return plan_cache[key]
+
+    for step, (cur_degree, cur_pattern) in enumerate(steps_to_run):
+        kv_cast_plans, kv_red_plans = _get_plans(cur_degree, cur_pattern, False)
+        qo_cast_plans, qo_red_plans = (
+            _get_plans(cur_degree, cur_pattern, True) if qo_comm else ([], [])
+        )
+
+        def _lbl(base: str, _step: int = step) -> str:
+            return base if _step == 0 else f"s{_step}_{base}"
+
         if no_overlap:
             for r in range(ws):
                 res = sim.issue_group_cast(
@@ -1692,17 +1842,17 @@ def _simulate_dist_attn_schedule(
             _SimKernelBarrier(rank=r, target=1 if qo_comm else 0) for r in range(ws)
         ]
         fwd_kv_works: list[list[_SimCastResult | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
         fwd_q_works: list[list[_SimCastResult | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
         fwd_out_red_works: list[list[_SimWork | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
 
         for r in range(ws):
-            zc0 = not (save_tail_stage and degree == 1)
+            zc0 = not (save_tail_stage and cur_degree == 1)
             if qo_comm:
                 rq = sim.issue_group_cast(
                     r,
@@ -1710,7 +1860,7 @@ def _simulate_dist_attn_schedule(
                     qo_cast_plans[0][r],
                     zero_copy=zc0,
                     async_op=True,
-                    op_label="fwd_q_c_0",
+                    op_label=_lbl("fwd_q_c_0"),
                     kb=fwd_kb_fetch[r],
                 )
                 if isinstance(rq, _SimSlotCollision):
@@ -1722,7 +1872,7 @@ def _simulate_dist_attn_schedule(
                 kv_cast_plans[0][r],
                 zero_copy=zc0,
                 async_op=True,
-                op_label="fwd_c_0",
+                op_label=_lbl("fwd_c_0"),
                 kb=fwd_kb_fetch[r],
             )
             if isinstance(rkv, _SimSlotCollision):
@@ -1731,7 +1881,7 @@ def _simulate_dist_attn_schedule(
             sim.kb_synchronize(fwd_kb_fetch[r])
             sim._add_stream_op(r, "compute", f"s{step}_fwd_host_attn")
 
-        for st in range(degree):
+        for st in range(cur_degree):
             for r in range(ws):
                 sim.kb_reset(fwd_kb_fetch[r])
                 consumed: list[_SimCastResult] = []
@@ -1747,9 +1897,9 @@ def _simulate_dist_attn_schedule(
                 if kvw.zero_copy:
                     consumed.append(kvw)
 
-                if st < degree - 1:
+                if st < cur_degree - 1:
                     ns = st + 1
-                    zc_next = not (save_tail_stage and ns == degree - 1)
+                    zc_next = not (save_tail_stage and ns == cur_degree - 1)
                     if qo_comm:
                         rq = sim.issue_group_cast(
                             r,
@@ -1757,7 +1907,7 @@ def _simulate_dist_attn_schedule(
                             qo_cast_plans[ns][r],
                             zero_copy=zc_next,
                             async_op=True,
-                            op_label=f"fwd_q_c_{ns}",
+                            op_label=_lbl(f"fwd_q_c_{ns}"),
                             kb=fwd_kb_fetch[r],
                         )
                         if isinstance(rq, _SimSlotCollision):
@@ -1769,7 +1919,7 @@ def _simulate_dist_attn_schedule(
                         kv_cast_plans[ns][r],
                         zero_copy=zc_next,
                         async_op=True,
-                        op_label=f"fwd_c_{ns}",
+                        op_label=_lbl(f"fwd_c_{ns}"),
                         kb=fwd_kb_fetch[r],
                     )
                     if isinstance(rkv, _SimSlotCollision):
@@ -1791,7 +1941,7 @@ def _simulate_dist_attn_schedule(
                         3,
                         qo_red_plans[st][r],
                         async_op=True,
-                        op_label=f"fwd_out_r_{st}",
+                        op_label=_lbl(f"fwd_out_r_{st}"),
                         kb=fwd_kb_reduce[r],
                     )
                     if isinstance(rw, _SimSlotCollision):
@@ -1799,10 +1949,10 @@ def _simulate_dist_attn_schedule(
                     fwd_out_red_works[r][st] = rw
 
         for r in range(ws):
-            for st in range(degree):
+            for st in range(cur_degree):
                 fwd_rw = fwd_out_red_works[r][st]
                 if fwd_rw is not None:
-                    sim.wait_work(r, fwd_rw, f"fwd_out_r_{st}")
+                    sim.wait_work(r, fwd_rw, _lbl(f"fwd_out_r_{st}"))
 
         if not run_bwd:
             continue
@@ -1814,28 +1964,28 @@ def _simulate_dist_attn_schedule(
             _SimKernelBarrier(rank=r, target=2 if qo_comm else 1) for r in range(ws)
         ]
         bwd_kv_works: list[list[_SimCastResult | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
         bwd_qo_works: list[list[_SimCastResult | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
         bwd_dkv_red_works: list[list[_SimWork | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
         bwd_dq_red_works: list[list[_SimWork | None]] = [
-            [None] * degree for _ in range(ws)
+            [None] * cur_degree for _ in range(ws)
         ]
 
         if save_tail_stage:
             for r in range(ws):
-                if degree > 1:
+                if cur_degree > 1:
                     rkv = sim.issue_group_cast(
                         r,
                         0,
                         kv_cast_plans[0][r],
                         zero_copy=True,
                         async_op=True,
-                        op_label="c_0",
+                        op_label=_lbl("c_0"),
                         kb=bwd_kb_fetch[r],
                     )
                     if isinstance(rkv, _SimSlotCollision):
@@ -1843,26 +1993,28 @@ def _simulate_dist_attn_schedule(
                     bwd_kv_works[r][0] = rkv
                     sim.kb_synchronize(bwd_kb_fetch[r])
                 sim.kb_reset(bwd_kb_reduce[r])
-                sim._add_stream_op(r, "compute", f"s{step}_bwd_tail_attn_{degree - 1}")
+                sim._add_stream_op(
+                    r, "compute", f"s{step}_bwd_tail_attn_{cur_degree - 1}"
+                )
                 w_dkv = sim.issue_group_reduce(
                     r,
                     0,
-                    kv_red_plans[degree - 1][r],
+                    kv_red_plans[cur_degree - 1][r],
                     async_op=True,
-                    op_label=f"r_{degree - 1}",
+                    op_label=_lbl(f"r_{cur_degree - 1}"),
                     kb=bwd_kb_reduce[r],
                 )
                 if isinstance(w_dkv, _SimSlotCollision):
                     return w_dkv, sim
-                bwd_dkv_red_works[r][degree - 1] = w_dkv
+                bwd_dkv_red_works[r][cur_degree - 1] = w_dkv
 
-            for st in range(degree - 1):
+            for st in range(cur_degree - 1):
                 for r in range(ws):
                     sim.kb_reset(bwd_kb_fetch[r])
                     kvw = bwd_kv_works[r][st]
                     assert kvw is not None
                     sim.wait_cast_result(kvw)
-                    if st < degree - 2:
+                    if st < cur_degree - 2:
                         ns = st + 1
                         rkv = sim.issue_group_cast(
                             r,
@@ -1870,7 +2022,7 @@ def _simulate_dist_attn_schedule(
                             kv_cast_plans[ns][r],
                             zero_copy=True,
                             async_op=True,
-                            op_label=f"c_{ns}",
+                            op_label=_lbl(f"c_{ns}"),
                             kb=bwd_kb_fetch[r],
                         )
                         if isinstance(rkv, _SimSlotCollision):
@@ -1888,7 +2040,7 @@ def _simulate_dist_attn_schedule(
                         0,
                         kv_red_plans[st][r],
                         async_op=True,
-                        op_label=f"r_{st}",
+                        op_label=_lbl(f"r_{st}"),
                         kb=bwd_kb_reduce[r],
                     )
                     if isinstance(w_dkv, _SimSlotCollision):
@@ -1898,14 +2050,14 @@ def _simulate_dist_attn_schedule(
             for r in range(ws):
                 sim.kb_synchronize(bwd_kb_reduce[r])
                 sim._add_stream_op(r, "compute", f"s{step}_bwd_host_attn")
-                last_idx = (degree - 2) if degree > 1 else 0
+                last_idx = (cur_degree - 2) if cur_degree > 1 else 0
                 lw = bwd_dkv_red_works[r][last_idx]
                 assert lw is not None
-                sim.wait_work(r, lw, f"tail_wait_{last_idx}")
-                for st in range(degree):
+                sim.wait_work(r, lw, _lbl(f"tail_wait_{last_idx}"))
+                for st in range(cur_degree):
                     tail_rw = bwd_dkv_red_works[r][st]
                     assert tail_rw is not None
-                    sim.wait_work(r, tail_rw, f"r_{st}")
+                    sim.wait_work(r, tail_rw, _lbl(f"r_{st}"))
         else:
             for r in range(ws):
                 rkv = sim.issue_group_cast(
@@ -1914,7 +2066,7 @@ def _simulate_dist_attn_schedule(
                     kv_cast_plans[0][r],
                     zero_copy=True,
                     async_op=True,
-                    op_label="c_0",
+                    op_label=_lbl("c_0"),
                     kb=bwd_kb_fetch[r],
                 )
                 if isinstance(rkv, _SimSlotCollision):
@@ -1927,7 +2079,7 @@ def _simulate_dist_attn_schedule(
                         qo_cast_plans[0][r],
                         zero_copy=True,
                         async_op=True,
-                        op_label="qo_c_0",
+                        op_label=_lbl("qo_c_0"),
                         kb=bwd_kb_fetch[r],
                     )
                     if isinstance(rqo, _SimSlotCollision):
@@ -1936,7 +2088,7 @@ def _simulate_dist_attn_schedule(
                 sim.kb_synchronize(bwd_kb_fetch[r])
                 sim._add_stream_op(r, "compute", f"s{step}_bwd_host_attn")
 
-            for st in range(degree):
+            for st in range(cur_degree):
                 for r in range(ws):
                     sim.kb_reset(bwd_kb_fetch[r])
                     consumed_bwd: list[_SimCastResult] = []
@@ -1950,7 +2102,7 @@ def _simulate_dist_attn_schedule(
                         sim.wait_cast_result(qow)
                         consumed_bwd.append(qow)
 
-                    if st < degree - 1:
+                    if st < cur_degree - 1:
                         ns = st + 1
                         rkv = sim.issue_group_cast(
                             r,
@@ -1958,7 +2110,7 @@ def _simulate_dist_attn_schedule(
                             kv_cast_plans[ns][r],
                             zero_copy=True,
                             async_op=True,
-                            op_label=f"c_{ns}",
+                            op_label=_lbl(f"c_{ns}"),
                             kb=bwd_kb_fetch[r],
                         )
                         if isinstance(rkv, _SimSlotCollision):
@@ -1971,7 +2123,7 @@ def _simulate_dist_attn_schedule(
                                 qo_cast_plans[ns][r],
                                 zero_copy=True,
                                 async_op=True,
-                                op_label=f"qo_c_{ns}",
+                                op_label=_lbl(f"qo_c_{ns}"),
                                 kb=bwd_kb_fetch[r],
                             )
                             if isinstance(rqo, _SimSlotCollision):
@@ -1992,7 +2144,7 @@ def _simulate_dist_attn_schedule(
                         0,
                         kv_red_plans[st][r],
                         async_op=True,
-                        op_label=f"r_{st}",
+                        op_label=_lbl(f"r_{st}"),
                         kb=bwd_kb_reduce[r],
                     )
                     if isinstance(w_dkv, _SimSlotCollision):
@@ -2004,7 +2156,7 @@ def _simulate_dist_attn_schedule(
                             2,
                             qo_red_plans[st][r],
                             async_op=True,
-                            op_label=f"dq_r_{st}",
+                            op_label=_lbl(f"dq_r_{st}"),
                             kb=bwd_kb_reduce[r],
                         )
                         if isinstance(w_dq, _SimSlotCollision):
@@ -2012,14 +2164,14 @@ def _simulate_dist_attn_schedule(
                         bwd_dq_red_works[r][st] = w_dq
 
             for r in range(ws):
-                for st in range(degree):
+                for st in range(cur_degree):
                     if qo_comm:
                         fin_dq = bwd_dq_red_works[r][st]
                         assert fin_dq is not None
-                        sim.wait_work(r, fin_dq, f"dq_r_{st}")
+                        sim.wait_work(r, fin_dq, _lbl(f"dq_r_{st}"))
                     fin_dkv = bwd_dkv_red_works[r][st]
                     assert fin_dkv is not None
-                    sim.wait_work(r, fin_dkv, f"r_{st}")
+                    sim.wait_work(r, fin_dkv, _lbl(f"r_{st}"))
 
     sim.finalize_and_verify_dag()
     return None, sim
@@ -2052,6 +2204,29 @@ class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
                 self.assertIsNone(col_std)
                 self.assertGreater(len(sim_std.node_labels), 0)
 
+                # Dual-stream decoupling: subsequent cast c_{st+2} on comm_0 uses a distinct slot
+                # from preceding reduce r_{st} and must not depend on r_{st}'s Phase F on reduce_stream.
+                if ws >= 2 and degree >= 3:
+                    checked_decoupling = 0
+                    for r in range(ws):
+                        for st in range(degree - 2):
+                            f_node = sim_std.reduce_phase_f_nodes.get((r, 0, f"r_{st}"))
+                            c_next_send = sim_std.cast_send_nodes.get(
+                                (r, 0, f"c_{st + 2}")
+                            )
+                            if f_node is not None and c_next_send is not None:
+                                self.assertEqual(
+                                    (sim_std.reach[f_node] >> c_next_send) & 1,
+                                    0,
+                                    msg=(
+                                        f"Expected c_{st + 2} send on comm_0 to have no dependency "
+                                        f"path from r_{st} Phase F on reduce stream (ws={ws}, pattern={pattern})"
+                                    ),
+                                )
+                                checked_decoupling += 1
+                    if pattern == "full":
+                        self.assertGreater(checked_decoupling, 0)
+
                 col_tail, sim_tail = _simulate_dist_attn_schedule(
                     ws=ws,
                     degree=degree,
@@ -2063,6 +2238,65 @@ class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
                 )
                 self.assertIsNone(col_tail)
                 self.assertGreater(len(sim_tail.node_labels), 0)
+
+    @parameterize("ws", ALL_WORLD_SIZES)
+    def test_document_routes_key_transitions_and_overwrite_negative_control(
+        self, ws: int
+    ) -> None:
+        doc_matrix: list[tuple[int, str, bool]] = [
+            (3, "c7_full_doc_8k", False),
+            (4, "c7_full_doc_8k", False),
+            (3, "c7_causal_doc_8k", False),
+            (4, "c7_causal_doc_8k", False),
+            (6, "c8_causal_doc_32k", False),
+            (8, "c8_causal_doc_32k", False),
+            (1, "c8_causal_doc_32k", True),
+            (2, "c8_causal_doc_32k", True),
+        ]
+        for deg, pat, qo in doc_matrix:
+            for tail in (False,) if qo else (False, True):
+                col, sim = _simulate_dist_attn_schedule(
+                    ws=ws,
+                    degree=deg,
+                    pattern=pat,
+                    run_bwd=True,
+                    save_tail_stage=tail,
+                    qo_comm=qo,
+                    num_steps=2,
+                )
+                self.assertIsNone(col)
+                self.assertGreater(len(sim.node_labels), 0)
+
+        # Runtime-key transitions across steps (including degree=2 -> degree=2/3/4 route changes)
+        for tail in (False, True):
+            col_trans, sim_trans = _simulate_dist_attn_schedule(
+                ws=ws,
+                degree=2,
+                pattern="ring",
+                run_bwd=True,
+                save_tail_stage=tail,
+                step_specs=[
+                    (2, "ring"),
+                    (2, "c7_causal_doc_8k"),
+                    (3, "c7_full_doc_8k"),
+                    (4, "c7_causal_doc_8k"),
+                ],
+            )
+            self.assertIsNone(col_trans)
+            self.assertGreater(len(sim_trans.node_labels), 0)
+
+        # Negative control: omitting Phase D credit waits allows next-epoch writers to overwrite
+        # slots without happens-before reachability from prior consumer completion.
+        if ws >= 2:
+            with self.assertRaisesRegex(AssertionError, "Slot overwrite race"):
+                _simulate_dist_attn_schedule(
+                    ws=ws,
+                    degree=4,
+                    pattern="c7_full_doc_8k",
+                    run_bwd=True,
+                    save_tail_stage=False,
+                    skip_phase_d_credit_wait=True,
+                )
 
     @parameterize("ws", [2, 3, 4, 5, 6, 7, 8])
     @parameterize("degree", ALL_OVERLAP_DEGREES)
