@@ -174,7 +174,7 @@ class AttnArg:
 
         if env.general.is_range_merge_enable():
             # lazy import to avoid circular import
-            from magi_attention.functional.flex_flash_attn import merge_ranges
+            from magi_attention.functional.ffa_utils import merge_ranges
 
             # merge q_ranges to reduce the number of unique ranges
             (
@@ -257,7 +257,7 @@ class AttnArg:
 
         if env.general.is_range_merge_enable():
             # lazy import to avoid circular import
-            from magi_attention.functional.flex_flash_attn import merge_ranges
+            from magi_attention.functional.ffa_utils import merge_ranges
 
             # merge k_ranges to reduce the number of unique ranges
             (

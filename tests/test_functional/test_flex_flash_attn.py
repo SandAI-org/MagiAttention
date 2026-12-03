@@ -28,10 +28,10 @@ from magi_attention.common import AttnRanges
 from magi_attention.common.enum import AttnSinkLayout
 from magi_attention.functional import flex_flash_attn_func
 from magi_attention.functional._flex_flash_attn_jit import get_ffa_jit_mod
+from magi_attention.functional.ffa_utils import merge_ranges
 from magi_attention.functional.flex_flash_attn import (
     _flex_flash_attn_backward,
     _flex_flash_attn_forward,
-    merge_ranges,
 )
 from magi_attention.functional.utils import correct_attn_out_lse
 from magi_attention.testing import parameterize, ref_attn_func

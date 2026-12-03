@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import warnings
-from contextlib import contextmanager
-
 import torch
 from packaging import version
 
@@ -22,21 +19,26 @@ from magi_attention import env
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import AttnSinkLayout, MagiAttentionKernelBackend
 from magi_attention.common.ranges import AttnRanges
-from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
-from magi_attention.meta.collection.calc_meta import FA4AttnArg, check_fa4_installation
+from magi_attention.meta.collection.calc_meta import FA4AttnArg
 from magi_attention.utils import nvtx
 from magi_attention.utils.sparse_utils import invert_index_sparse_indices
 
 from ._flex_flash_attn_jit import _snapshot_env, get_ffa_jit_mod
 from .fa4 import fa4_bwd, fa4_fwd
-
-try:
-    from magi_attention import magi_attn_ext  # type: ignore[attr-defined]
-except ImportError:
-    is_magi_attn_ext_installed = False
-else:
-    is_magi_attn_ext_installed = True
-
+from .ffa_utils import (
+    FFARanges,
+    maybe_profile_ffa_ctx,
+    prepare_ffa_ranges,
+    profile_mode,
+    sparse_ffa_flags,
+    start_ffa_prepare_event,
+    validate_block_sparse,
+    validate_bwd_layout,
+    validate_bwd_schedule,
+    validate_fa4_options,
+    validate_ffa_mask,
+    validate_index_sparse,
+)
 
 # copied from https://github.com/Dao-AILab/flash-attention/blob/v2.8.2/flash_attn/flash_attn_interface.py#L56-73
 is_torch_compile_supported = version.parse(torch.__version__) >= version.parse("2.4.0")
@@ -71,133 +73,9 @@ else:
 # (PyTorch custom_op has issues with extra int params shifting mutated tensor indices).
 _ffa_sparse_k_block_size: int = 1
 
-profile_mode = is_profile_mode_enable()
-if profile_mode:
-    assert (
-        is_magi_attn_ext_installed
-    ), "magi_attn_ext must be installed when profile mode is enabled."
-
-
-# -------------------       helpers   ------------------- #
-
 
 def maybe_contiguous(x: torch.Tensor) -> torch.Tensor:
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
-
-
-def merge_ranges(
-    outer_ranges: torch.Tensor, inner_ranges: torch.Tensor, attn_type_map: torch.Tensor
-) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
-]:
-    """Sorts and deduplicates range tensors that represent Q-K attention block pairs.
-
-    Args:
-        outer_ranges (torch.Tensor): A tensor of shape `[num_ranges, 2]`,
-            representing the outer ranges (e.g., Q-block ranges).
-        inner_ranges (torch.Tensor): A tensor of shape `[num_ranges, 2]`,
-            where each row is paired with the corresponding row in
-            `outer_ranges`, representing the inner ranges (e.g., K-block ranges).
-        attn_type_map (torch.Tensor): A tensor of shape `[num_ranges]`,
-            representing the attn_type of each range.
-
-    Returns:
-        tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        A tuple containing five tensors:
-        - merge_outer_ranges (torch.Tensor): The consecutive and unique ranges
-          extracted from `outer_ranges`. Shape: `[num_ranges, 2]`.
-        - sorted_outer_ranges (torch.Tensor): The original `outer_ranges` tensor
-          after being sorted. Shape: `[num_ranges, 2]`.
-        - sorted_inner_ranges (torch.Tensor): The original `inner_ranges` tensor,
-          reordered to match the sorting of `outer_ranges`. Shape: `[num_ranges, 2]`.
-        - range_map (torch.Tensor): The inverse index map. A tensor of shape
-          `[num_ranges]`, where the value `range_map[i]` is the index of
-          `sorted_outer_ranges[i]` in the `merge_outer_ranges` tensor.
-        - unique_count (torch.Tensor): A scalar tensor containing a single
-          integer, representing the number of unique ranges in `merge_outer_ranges`.
-
-    Example:
-        >>> outer_ranges = torch.tensor([[20, 30], [10, 20], [10, 20], [20, 30]], device='cuda', type=torch.int32)
-        >>> inner_ranges = torch.tensor([[100, 110], [120, 130], [140, 150], [160, 170]], device='cuda', type=torch.int32)
-        >>> attn_type_map = torch.tensor([0, 1, 0, 0], device='cuda', type=torch.int32)
-        >>> (
-        ...     merge_outer_ranges,
-        ...     sorted_outer_ranges,
-        ...     sorted_inner_ranges,
-        ...     sorted_attn_type_map,
-        ...     range_map,
-        ...     unique_count,
-        ... ) = merge_ranges(outer_ranges, inner_ranges, attn_type_map)
-        >>> print("Unique Merged Outer Ranges:", merge_outer_ranges)
-        Unique Merged Outer Ranges:
-         tensor([[10, 20],
-                [20, 30],
-                [0, 0],
-                [0, 0]])
-        >>> print("Sorted Outer Ranges:", sorted_outer_ranges)
-        Sorted Outer Ranges:
-         tensor([[10, 20],
-                [10, 20],
-                [20, 30],
-                [20, 30]])
-        >>> print("Sorted Inner Ranges (paired with sorted outer):", sorted_inner_ranges)
-        Sorted Inner Ranges (paired with sorted outer):
-         tensor([[120, 130],
-                [140, 150],
-                [100, 110],
-                [160, 170]])
-        >>> print("Sorted Attention Type Map:", sorted_attn_type_map)
-        Sorted Attention Type Map:
-         tensor([1, 0, 0, 0])
-        >>> print("Range Map (inverse indices):", range_map)
-        Range Map (inverse indices):
-         tensor([0, 2, 0, 0])
-        >>> print("Unique Count:", unique_count)
-        Unique Count:
-         tensor(2, dtype=torch.int32)
-    """
-    assert (
-        is_magi_attn_ext_installed
-    ), "magi_attn_ext must be installed to use merge_ranges function."
-
-    sorted_idx, is_sorted = magi_attn_ext.argsort_ranges(outer_ranges)
-    # Reorder q/k ranges and attn_type_map in a single kernel based on the sorted index.
-    (
-        sorted_outer_ranges,
-        sorted_inner_ranges,
-        sorted_attn_type_map,
-    ) = magi_attn_ext.reorder_ranges_and_attn_type_maps(
-        outer_ranges, inner_ranges, attn_type_map, sorted_idx, is_sorted
-    )
-
-    if attn_type_map is None:
-        sorted_attn_type_map = None
-
-    (
-        merge_outer_ranges,
-        range_map,
-        unique_count,
-    ) = magi_attn_ext.unique_consecutive_pairs(sorted_outer_ranges)
-
-    return (
-        merge_outer_ranges,
-        sorted_outer_ranges,
-        sorted_inner_ranges,
-        sorted_attn_type_map,
-        range_map,
-        unique_count,
-    )
-
-
-@contextmanager
-def maybe_profile_ffa_ctx(event_name: str):
-    if profile_mode:
-        magi_attn_ext.start_event(event_name)
-
-    yield
-
-    if profile_mode:
-        magi_attn_ext.stop_event(event_name)
 
 
 # -------------------       ffa forward   ------------------- #
@@ -371,8 +249,7 @@ def _flex_flash_attn_forward(
     return_max_logits: bool = False,
     max_logits: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
-    if profile_mode:  # NOTE: stop_event is called inside the kernel
-        magi_attn_ext.start_event("fwd_prepare")
+    start_ffa_prepare_event("fwd_prepare")
 
     # make all input tensors contiguous before initializing output buffers
     q, k, v, sink, q_ranges, k_ranges = [
@@ -662,8 +539,7 @@ def _flex_flash_attn_backward(
     sparse_k_block_size: int = 1,
     dlse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    if profile_mode:  # NOTE: stop_event is called inside the kernel
-        magi_attn_ext.start_event("bwd_prepare")
+    start_ffa_prepare_event("bwd_prepare")
 
     # make all input tensors contiguous before initializing output buffers
     # NOTE: in backward, torch.compiler allows neither making nor checking contiguity
@@ -824,30 +700,6 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             q.shape[-1] ** (-0.5) if softmax_scale is None else softmax_scale
         )
 
-        assert not (
-            block_sparse and index_sparse_indices is not None
-        ), "block_sparse and index_sparse_indices are mutually exclusive."
-
-        if q_ranges is not None:
-            assert q_ranges.size(0) == k_ranges.size(0), (
-                f"q_ranges and k_ranges must have the same number of ranges, "
-                f"but got {q_ranges.size(0)} and {k_ranges.size(0)} respectively."
-            )
-
-            if attn_type_map is not None:
-                assert attn_type_map.size(0) == q_ranges.size(0), (
-                    f"attn_type_map must have the same number of ranges as q_ranges, "
-                    f"but got {attn_type_map.size(0)} and {q_ranges.size(0)} respectively."
-                )
-
-        if block_sparse:
-            range_merge = True
-
-        if disable_bwd_dkv_atomic_reduction and bwd_inner_loop_k is True:
-            raise RuntimeError(
-                "When disable_bwd_dkv_atomic_reduction is true, bwd_inner_loop_k must not be True."
-            )
-
         # ---- FA4 backend fast path ---- #
         if (
             not lse_requires_grad
@@ -895,28 +747,14 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         # ---- FFA (native) backend ---- #
         ctx.use_fa4_backend = False
 
-        if range_merge:
-            with maybe_profile_ffa_ctx("fwd_range_merge"):
-                (
-                    merge_q_ranges,
-                    fwd_q_ranges,
-                    fwd_k_ranges,
-                    fwd_attn_type_map,
-                    fwd_qk_map,
-                    fwd_unique_count,
-                ) = merge_ranges(q_ranges, k_ranges, attn_type_map=attn_type_map)
-
-            if block_sparse:
-                # Sparse paths always use (128, 128) tile — swap_ab is forbidden.
-                # TODO: tune tile size for sparse TFLOPS (kBlockM=64 with small q_block_size)
-                ref_block_size = (128, 128)
-        else:
-            fwd_q_ranges = q_ranges
-            fwd_k_ranges = k_ranges
-            fwd_attn_type_map = attn_type_map
-            merge_q_ranges = None
-            fwd_qk_map = None
-            fwd_unique_count = None
+        fwd_ranges = prepare_ffa_ranges(
+            q_ranges,
+            k_ranges,
+            attn_type_map,
+            merge=range_merge,
+            outer_q=True,
+            profile_label="fwd_range_merge",
+        )
 
         if not torch.compiler.is_compiling():
             global _ffa_sparse_k_block_size
@@ -930,9 +768,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             sink_layout=sink_layout,
             out=None,
             lse=None,
-            q_ranges=fwd_q_ranges,
-            k_ranges=fwd_k_ranges,
-            attn_type_map=fwd_attn_type_map,
+            q_ranges=fwd_ranges.q,
+            k_ranges=fwd_ranges.k,
+            attn_type_map=fwd_ranges.mask,
             softmax_scale=softmax_scale,
             softcap=softcap,
             out_type=q.dtype
@@ -945,9 +783,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             ref_block_size=ref_block_size,
             max_outer_range_width=max_outer_range_width,
             range_merge=range_merge,
-            merge_q_ranges=merge_q_ranges,
-            fwd_qk_map=fwd_qk_map,
-            fwd_unique_count=fwd_unique_count,
+            merge_q_ranges=fwd_ranges.outer,
+            fwd_qk_map=fwd_ranges.mapping,
+            fwd_unique_count=fwd_ranges.unique_count,
             swap_ab=swap_ab,
             pack_gqa=pack_gqa,
             block_sparse=block_sparse,
@@ -986,12 +824,12 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             out,
             lse,
             # 2. Range Merge Tensors
-            q_ranges if not save_merge_info else fwd_q_ranges,
-            k_ranges if not save_merge_info else fwd_k_ranges,
-            attn_type_map if not save_merge_info else fwd_attn_type_map,
-            merge_q_ranges if save_merge_info else None,
-            fwd_qk_map if save_merge_info else None,
-            fwd_unique_count if save_merge_info else None,
+            q_ranges if not save_merge_info else fwd_ranges.q,
+            k_ranges if not save_merge_info else fwd_ranges.k,
+            attn_type_map if not save_merge_info else fwd_ranges.mask,
+            fwd_ranges.outer if save_merge_info else None,
+            fwd_ranges.mapping if save_merge_info else None,
+            fwd_ranges.unique_count if save_merge_info else None,
             # 3. IndexSparse Tensors
             index_sparse_indices if index_sparse else None,
         ]
@@ -1045,40 +883,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dq = dq.to(q.dtype)
             dk = dk.to(k.dtype)
             dv = dv.to(v.dtype)
-            return (
-                dq,  # q
-                dk,  # k
-                dv,  # v
-                None,  # sink
-                None,  # sink_layout
-                None,  # q_ranges
-                None,  # k_ranges
-                None,  # attn_type_map
-                None,  # softmax_scale
-                None,  # softcap
-                None,  # deterministic
-                None,  # sm_margin
-                None,  # disable_fwd_atomic_reduction
-                None,  # disable_bwd_dkv_atomic_reduction
-                None,  # disable_bwd_dq_atomic_reduction
-                None,  # ref_block_size
-                None,  # max_outer_range_width
-                None,  # range_merge
-                None,  # swap_ab
-                None,  # pack_gqa
-                None,  # cat_gqa
-                None,  # block_sparse
-                None,  # index_sparse
-                None,  # bwd_inner_loop_k
-                None,  # return_max_logits
-                None,  # index_sparse_indices
-                None,  # inner_indices_cnt
-                None,  # sparse_k_block_size
-                None,  # lse_requires_grad
-                None,  # bwd_q_ranges
-                None,  # bwd_k_ranges
-                None,  # bwd_attn_type_map
-            )
+            return (dq, dk, dv) + (None,) * (len(ctx.needs_input_grad) - 3)
 
         # ---- FFA (native) backend backward ---- #
 
@@ -1105,26 +910,11 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             ctx.bwd_inner_loop_k if ctx.bwd_inner_loop_k is not None else False
         )
 
-        if ctx.disable_bwd_dkv_atomic_reduction and bwd_inner_loop_k:
-            raise RuntimeError(
-                "disable_bwd_dkv_atomic_reduction is incompatible with bwd_inner_loop_k=True (InnerLoopK)."
-            )
-
         if dout is None:
             dout = torch.zeros_like(out)
 
         if ctx.index_sparse:
-            assert (
-                q_ranges is None and k_ranges is None
-            ), "IndexSparse BWD does not use q_ranges/k_ranges; they should be None"
-
-            bwd_q_ranges = None
-            bwd_k_ranges = None
-            bwd_attn_type_map = None
-            merge_k_ranges = None
-            bwd_kq_map = None
-            bwd_unique_count = None
-            bwd_range_merge = False
+            bwd_ranges = FFARanges(None, None, None)
 
             if not bwd_inner_loop_k:
                 # IndexSparse BWD InnerLoopQ: outer=K block, inner=Q from inner_indices
@@ -1152,57 +942,25 @@ class FlexFlashAttnFunc(torch.autograd.Function):
                 ctx.inner_indices_cnt = _inner_topk
 
             # else: IndexSparse BWD InnerLoopK — use forward's topk_indices directly
-        elif ctx.range_merge:
-            bwd_range_merge = True
-            with maybe_profile_ffa_ctx("bwd_range_merge"):
-                if bwd_inner_loop_k:
-                    if merge_q_ranges is not None:
-                        # Reuse the forward range merge results directly
-                        (
-                            bwd_q_ranges,
-                            bwd_k_ranges,
-                            bwd_attn_type_map,
-                            merge_k_ranges,
-                            bwd_kq_map,
-                            bwd_unique_count,
-                        ) = (
-                            q_ranges,
-                            k_ranges,
-                            attn_type_map,
-                            merge_q_ranges,
-                            fwd_qk_map,
-                            fwd_unique_count,
-                        )
-                    else:
-                        # InnerLoopK: outer loop is Q (m_blocks), merge by Q ranges
-                        (
-                            merge_k_ranges,
-                            bwd_q_ranges,
-                            bwd_k_ranges,
-                            bwd_attn_type_map,
-                            bwd_kq_map,
-                            bwd_unique_count,
-                        ) = merge_ranges(
-                            q_ranges, k_ranges, attn_type_map=attn_type_map
-                        )
-                else:
-                    # InnerLoopQ: outer loop is K (n_blocks), merge by K ranges
-                    (
-                        merge_k_ranges,
-                        bwd_k_ranges,
-                        bwd_q_ranges,
-                        bwd_attn_type_map,
-                        bwd_kq_map,
-                        bwd_unique_count,
-                    ) = merge_ranges(k_ranges, q_ranges, attn_type_map=attn_type_map)
-        else:
-            bwd_range_merge = False
-            bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map = (
+        elif merge_q_ranges is not None:
+            # InnerLoopK can reuse forward's Q-ordered merge for an unchanged mask.
+            bwd_ranges = FFARanges(
                 q_ranges,
                 k_ranges,
                 attn_type_map,
+                merge_q_ranges,
+                fwd_qk_map,
+                fwd_unique_count,
             )
-            merge_k_ranges, bwd_kq_map, bwd_unique_count = None, None, None
+        else:
+            bwd_ranges = prepare_ffa_ranges(
+                q_ranges,
+                k_ranges,
+                attn_type_map,
+                merge=ctx.range_merge,
+                outer_q=bwd_inner_loop_k,
+                profile_label="bwd_range_merge",
+            )
 
         if not torch.compiler.is_compiling():
             global _ffa_sparse_k_block_size
@@ -1221,9 +979,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dk=None,
             dv=None,
             dsink=None,
-            q_ranges=bwd_q_ranges,
-            k_ranges=bwd_k_ranges,
-            attn_type_map=bwd_attn_type_map,
+            q_ranges=bwd_ranges.q,
+            k_ranges=bwd_ranges.k,
+            attn_type_map=bwd_ranges.mask,
             softmax_scale=ctx.softmax_scale,
             softcap=ctx.softcap,
             dq_type=q.dtype if ctx.disable_bwd_dq_atomic_reduction else torch.float32,
@@ -1233,10 +991,10 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             disable_bwd_dq_atomic_reduction=ctx.disable_bwd_dq_atomic_reduction,
             deterministic=ctx.deterministic,
             sm_margin=ctx.sm_margin,
-            range_merge=bwd_range_merge,
-            merge_k_ranges=merge_k_ranges,
-            bwd_kq_map=bwd_kq_map,
-            bwd_unique_count=bwd_unique_count,
+            range_merge=bwd_ranges.outer is not None,
+            merge_k_ranges=bwd_ranges.outer,
+            bwd_kq_map=bwd_ranges.mapping,
+            bwd_unique_count=bwd_ranges.unique_count,
             bwd_inner_loop_k=bwd_inner_loop_k,
             pack_gqa=ctx.pack_gqa,
             cat_gqa=ctx.cat_gqa,
@@ -1257,40 +1015,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
                 assert dsink is not None  # mypy
                 dsink = dsink.to(sink.dtype)
 
-        return (
-            dq,  # q
-            dk,  # k
-            dv,  # v
-            dsink,  # sink
-            None,  # sink_layout
-            None,  # q_ranges
-            None,  # k_ranges
-            None,  # attn_type_map
-            None,  # softmax_scale
-            None,  # softcap
-            None,  # deterministic
-            None,  # sm_margin
-            None,  # disable_fwd_atomic_reduction
-            None,  # disable_bwd_dkv_atomic_reduction
-            None,  # disable_bwd_dq_atomic_reduction
-            None,  # ref_block_size
-            None,  # max_outer_range_width
-            None,  # range_merge
-            None,  # swap_ab
-            None,  # pack_gqa
-            None,  # cat_gqa
-            None,  # block_sparse
-            None,  # index_sparse
-            None,  # bwd_inner_loop_k
-            None,  # return_max_logits
-            None,  # index_sparse_indices
-            None,  # inner_indices_cnt
-            None,  # sparse_k_block_size
-            None,  # lse_requires_grad
-            None,  # bwd_q_ranges
-            None,  # bwd_k_ranges
-            None,  # bwd_attn_type_map
-        )
+        return (dq, dk, dv, dsink) + (None,) * (len(ctx.needs_input_grad) - 4)
 
 
 # -------------------       ffa interface   ------------------- #
@@ -1332,20 +1057,31 @@ def flex_flash_attn_func(
     bwd_attn_type_map: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """
-    An interface similar to flash attention that doesn't require distributed environment, dispatch or undispatch.
-    Directly call magi_attn_kernel to get attention output and lse. This is faster when you don't need context parallel.
+    Compute attention over local Q, K and V with a range mask or indexed keys.
+    This interface does not perform context-parallel dispatch or undispatch.
 
     Args:
-        lse_requires_grad (bool): Differentiate the FP32 log-sum-exp output.
-            Defaults to False. Enabling it selects native FFA.
         q (torch.Tensor): Query tensor.
+
         k (torch.Tensor): Key tensor.
+
         v (torch.Tensor): Value tensor.
 
         q_ranges (torch.Tensor, optional): Query ranges tensor to represent the attn mask.
             Mutually exclusive with ``index_sparse_indices``.
+
         k_ranges (torch.Tensor, optional): Key ranges tensor to represent the attn mask.
             Must be provided together with ``q_ranges``.
+
+        attn_type_map (torch.Tensor, optional): One int32 mask type per range pair.
+            Defaults to ``None`` to apply full attention for all ranges:
+
+                - 0: full attention
+                - 1: causal attention
+                - 2: inverse causal attention
+                - 3: bidirectional causal attention
+
+            More information about the attention type map can be found in the ``Note`` below.
 
         index_sparse_indices (torch.Tensor, optional): IndexSparse token indices.
             Shape: ``(total_q, num_kv_heads, max_topk)``, dtype=int32.
@@ -1355,43 +1091,25 @@ def flex_flash_attn_func(
             Mutually exclusive with ``q_ranges``.
             The kernel scans trailing ``-1`` entries to determine loop count and
             invalid count internally — no Python-side preprocessing is needed.
-            ``max_topk`` (last dim) must be a multiple of tile_size (128, or 64 if swap_ab).
-            The mask representation theoretically supports block-level KV (``sparse_k_block_size > 1``)
-            but currently only ``sparse_k_block_size=1`` (token-level) is implemented.
+            ``max_topk * sparse_k_block_size`` must be a multiple of the K tile size (128).
+
         q_block_size (int, optional): Q block size. Defaults to ``1``.
             Currently only ``1`` (per-token Q granularity) is supported.
-        sparse_k_block_size (int, optional): K block size for inner-loop contiguity. Defaults to ``1``.
-            Must be a positive power of 2 (1, 2, 4, 8, 16, 32, 64, 128, 256, ...).
-            For ``index_sparse``: specifies the granularity of K indices (each index covers
-            ``sparse_k_block_size`` tokens). When ``sparse_k_block_size >= 128``, inner KV loads use TMA 2D;
-            when ``sparse_k_block_size < 128``, inner KV loads use CpAsync scatter with per-token
-            gather. Both paths are correct; TMA 2D is faster for large contiguous blocks.
-            For ``block_sparse``: with a shared range layout, the default is inferred
-            from the uniform K range size. With separate backward ranges, the default
-            of 1 uses scatter loads because the two layouts can have different widths.
-            Not compatible with ``swap_ab``.
 
-        max_seqlen_q (int | None, optional): Maximum sequence length for query. Defaults to ``None``.
-            If provided, enables optimization for tile_scheduler. Most recommended to set this when using
-            range_merge(for block sparse attention).
-        attn_type_map (torch.Tensor, optional): Attention type map tensor with dtype=torch.int32,
-            Defaults to ``None`` to apply full attention for all ranges.
-            The values specify the attention type for each token:
-
-                - 0: full attention
-                - 1: causal attention
-                - 2: inverse causal attention
-                - 3: bidirectional causal attention
-
-            More information about the attention type map can be found in the ``Note`` below.
+        sparse_k_block_size (int, optional): Host-provided contiguous K block size.
+            Defaults to ``1`` for scatter loads. Supply a larger size when the sparse
+            layout supports contiguous loads. For IndexSparse this also sets the
+            number of key tokens represented by one index and must be a power of two.
 
         sink (torch.Tensor, optional): Learnable sink token tensor.
             Defaults to ``None`` to not apply attention sink.
+
         sink_layout (AttnSinkLayout, optional): the layout of the sink tokens.
             Defaults to "sh". Available Options: "sh", "ssh".
 
         softmax_scale (float, optional): Softmax scale.
             Defaults to ``None`` to use: ``1/sqrt(head_dim)``.
+
         softcap (float, optional): Softcap. Defaults to ``0.0``.
 
         deterministic (bool, optional): Whether to use deterministic attention. Defaults to ``False``.
@@ -1447,15 +1165,6 @@ def flex_flash_attn_func(
             Whether to automatically merge k_ranges for the same q_range. Defaults to ``False``.
             **Note:** This flag is useful for sparse attention scenarios but still under development.
 
-        bwd_q_ranges (torch.Tensor, optional):
-            Query ranges for a separate backward traversal. Together with
-            ``bwd_k_ranges`` and ``bwd_attn_type_map``, these must describe the
-            same mask as the forward ranges. A separate layout selects native FFA.
-        bwd_k_ranges (torch.Tensor, optional):
-            Key ranges paired with ``bwd_q_ranges``.
-        bwd_attn_type_map (torch.Tensor, optional):
-            Mask type per backward range. Required if the forward type map is set.
-
         swap_ab (bool, optional): Whether to swap the order of A and B operands for the matmul operation
             (i.e. transpose `C=A x B^T` to `C^T= B x A^T`) in attention forward passes. Defaults to ``False``.
             **Not compatible with sparse attention** (``block_sparse`` or ``index_sparse``).
@@ -1499,13 +1208,25 @@ def flex_flash_attn_func(
             according to the Muon QK-Clip technique introduced in Kimi K2: https://arxiv.org/pdf/2507.20534.pdf.
             Defaults to ``False``.
 
+        lse_requires_grad (bool): Differentiate the FP32 log-sum-exp output.
+            Defaults to False. Enabling it selects native FFA.
+
+        bwd_q_ranges (torch.Tensor, optional):
+            Query ranges for a separate backward traversal. Together with
+            ``bwd_k_ranges`` and ``bwd_attn_type_map``, these must describe the
+            same mask as the forward ranges. A separate layout selects native FFA.
+
+        bwd_k_ranges (torch.Tensor, optional):
+            Key ranges paired with ``bwd_q_ranges``.
+
+        bwd_attn_type_map (torch.Tensor, optional):
+            Mask type per backward range. Required if the forward type map is set.
+
     Returns:
         tuple[torch.Tensor, AttnForwardMeta]:
-            - out (torch.Tensor): Attention output tensor
-            - meta (AttnForwardMeta): Meta information of the attention forward pass,
-                for now, including lse (torch.Tensor) with dtype=torch.float32,
-                and max_logits (torch.Tensor) with dtype=torch.float32,
-                if ``return_max_logits`` is ``True``, otherwise ``None``.
+            - out (torch.Tensor): Attention output in the query dtype.
+            - meta (AttnForwardMeta): FP32 log-sum-exp and optional FP32 maximum logits.
+                Maximum logits are returned when ``return_max_logits`` is ``True``.
 
     Shape:
         - q: (num_tokens_q, num_heads_q, head_dim)
@@ -1617,219 +1338,96 @@ def flex_flash_attn_func(
                 0 0 0 0 1
     """
 
-    bwd_inner_loop_k = swap_bwd_qk_loop
-    max_outer_range_width = max_seqlen_q
-
-    # ── Sparse mask input validation ──
-    # Auto-infer index_sparse from tensor presence.
-    if index_sparse_indices is not None:
-        index_sparse = True
-    _has_ranges = q_ranges is not None
-    _num_sparse_inputs = int(_has_ranges) + int(index_sparse)
-    assert _num_sparse_inputs == 1, (
-        "Exactly one of (q_ranges + k_ranges) or index_sparse_indices must be provided. "
-        f"Got: q_ranges={'set' if _has_ranges else 'None'}, "
-        f"index_sparse_indices={'set' if index_sparse else 'None'}"
+    index_sparse = index_sparse or index_sparse_indices is not None
+    validate_ffa_mask(
+        q_ranges,
+        k_ranges,
+        attn_type_map,
+        index_sparse_indices,
+        block_sparse=block_sparse,
+        index_sparse=index_sparse,
+        swap_ab=swap_ab,
     )
-    assert not (
-        block_sparse and index_sparse
-    ), "block_sparse and index_sparse_indices are mutually exclusive."
-    assert not (
-        swap_ab and (block_sparse or index_sparse)
-    ), "swap_ab is not supported with sparse attention (block_sparse or index_sparse)."
-    if _has_ranges:
-        assert k_ranges is not None, "k_ranges must be provided together with q_ranges"
-
-    if block_sparse:
-        assert not swap_ab, (
-            "swap_ab is not supported with block_sparse — sparse paths use scatter/TMA "
-            "load modes that are incompatible with the swapped matmul layout."
-        )
-        # BlockSparse uses the same sparse_k_block_size mechanism as IndexSparse to
-        # tell the kernel whether inner tiles can use contiguous TMA loads.
-        # With separate layouts, the forward range widths cannot be used to
-        # infer the backward contiguity or the backward tile schedule.
-        assert k_ranges is not None, "block_sparse requires k_ranges"
-        if sparse_k_block_size <= 1 and bwd_q_ranges is None:
-            sparse_k_block_size = (k_ranges[0, 1] - k_ranges[0, 0]).item()
-
-        assert (
-            sparse_k_block_size >= 1
-        ), f"block_sparse: sparse_k_block_size must be >= 1, got {sparse_k_block_size}"
-
-        if is_sanity_check_enable():
-            assert q_ranges is not None
-            k_sizes = k_ranges[:, 1] - k_ranges[:, 0]
-            if not (k_sizes == k_sizes[0]).all().item():
-                warnings.warn(
-                    f"block_sparse: non-uniform k_ranges detected "
-                    f"(sizes in [{k_sizes.min().item()}, {k_sizes.max().item()}]). "
-                    f"range_merge will normalize them to ref_block_size.",
-                    stacklevel=2,
-                )
-
-        if max_outer_range_width is None and bwd_q_ranges is None:
-            max_outer_range_width = q_block_size
-
-    # ── index_sparse_indices direct path: kernel reads indices directly ──
-    if index_sparse:
-        assert index_sparse_indices is not None
-        assert index_sparse_indices.dim() == 3, (
-            f"index_sparse_indices must be 3D (total_q, num_kv_heads, max_topk), "
-            f"got shape {index_sparse_indices.shape}"
-        )
-        assert q_block_size == 1, (
-            "Currently only q_block_size=1 (per-token Q granularity) is supported "
-            f"for index_sparse_indices input, got q_block_size={q_block_size}"
-        )
-        tile_size = 128
-        assert (
-            sparse_k_block_size >= 1
-            and (sparse_k_block_size & (sparse_k_block_size - 1)) == 0
-        ), f"sparse_k_block_size must be a positive power of 2, got {sparse_k_block_size}"
-        if sparse_k_block_size > 128:
-            assert (
-                sparse_k_block_size % 128 == 0
-            ), f"sparse_k_block_size > 128 must be a multiple of 128, got {sparse_k_block_size}"
-        total_q_idx, nhk_idx, max_topk_per_head = index_sparse_indices.shape
-        if (total_q_idx, nhk_idx) != (q.size(0), k.size(1)):
-            raise ValueError(
-                "IndexSparse needs one index row per query token and KV head"
-            )
-        if sparse_k_block_size > 1:
-            effective_topk = max_topk_per_head * sparse_k_block_size
-            assert effective_topk % tile_size == 0, (
-                f"effective topk (max_topk_per_head={max_topk_per_head} * sparse_k_block_size={sparse_k_block_size} "
-                f"= {effective_topk}) must be a multiple of tile_size={tile_size}."
-            )
-        else:
-            assert max_topk_per_head % tile_size == 0, (
-                f"index_sparse_indices last dim (max_topk_per_head={max_topk_per_head}) must be a multiple "
-                f"of tile_size={tile_size}. Pad with -1 if needed."
-            )
-        # Keep 3D: kernel uses nhk (from shape_K) and bidh_kv to index
-        # directly into dim-1 — no flatten/unflatten needed.
-        index_sparse_indices = index_sparse_indices.contiguous()
-
-        # IndexSparse uses indices, not ranges — assert ranges are not provided
-        assert q_ranges is None and k_ranges is None, (
-            "IndexSparse path requires index_sparse_indices only; "
-            "q_ranges/k_ranges must not be provided simultaneously."
-        )
-
-        range_merge = False
-        if max_outer_range_width is None:
-            max_outer_range_width = q_block_size
-        # IndexSparse: fixed (128, tile_size) tile — q_block_size=1 means PackGQA fills M dim.
-        # TODO: tune kBlockM for non-PackGQA or small-head scenarios
-        ref_block_size = (128, tile_size)
-
-    assert not (
-        bwd_inner_loop_k is True and deterministic
-    ), "Deterministic mode is not supported when bwd_inner_loop_k is True."
-
-    if (bwd_q_ranges is None) != (bwd_k_ranges is None):
-        raise ValueError("bwd_q_ranges and bwd_k_ranges must be provided together")
-    if bwd_q_ranges is None:
-        if bwd_attn_type_map is not None:
-            raise ValueError("bwd_attn_type_map requires backward Q and K ranges")
-    else:
-        assert bwd_k_ranges is not None
-        if q_ranges is None or k_ranges is None or index_sparse:
-            raise ValueError(
-                "A separate backward layout requires an attention range mask"
-            )
-        if bwd_q_ranges.shape != bwd_k_ranges.shape:
-            raise ValueError("Backward Q and K ranges must have the same shape")
-        if bwd_attn_type_map is None and attn_type_map is not None:
-            raise ValueError("bwd_attn_type_map is required when attn_type_map is set")
-        if bwd_attn_type_map is not None and bwd_attn_type_map.shape != (
-            bwd_q_ranges.size(0),
-        ):
-            raise ValueError("bwd_attn_type_map must have one entry per backward range")
+    validate_bwd_layout(
+        bwd_q_ranges,
+        bwd_k_ranges,
+        bwd_attn_type_map,
+        attn_type_map=attn_type_map,
+        index_sparse=index_sparse,
+    )
+    max_outer_range_width = max_seqlen_q
+    bwd_inner_loop_k = swap_bwd_qk_loop
+    inner_indices_cnt = 0
 
     if (
         not lse_requires_grad
         and bwd_q_ranges is None
         and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
     ):
-        check_fa4_installation()
-        _FA4_UNSUPPORTED = {
-            "sink": sink is not None,
-            "deterministic": deterministic,
-            "sm_margin": sm_margin != 0,
-            "disable_fwd_atomic_reduction": disable_fwd_atomic_reduction,
-            "disable_bwd_dkv_atomic_reduction": disable_bwd_dkv_atomic_reduction,
-            "ref_block_size": ref_block_size is not None,
-            "max_seqlen_q": max_outer_range_width is not None,
-            "range_merge": range_merge,
-            "swap_ab": swap_ab,
-            "pack_gqa": pack_gqa,
-            "cat_gqa": cat_gqa,
-            "block_sparse": block_sparse,
-            "index_sparse": index_sparse,
-            "bwd_inner_loop_k": bwd_inner_loop_k,
-            "return_max_logits": return_max_logits,
-        }
-        bad = [name for name, active in _FA4_UNSUPPORTED.items() if active]
-        assert not bad, (
-            f"FA4 backend does not support the following features: {bad}. "
-            f"Please disable them or switch off the FA4 backend "
-            f"(unset MAGI_ATTENTION_FA4_BACKEND)."
+        validate_fa4_options(
+            sink=sink is not None,
+            deterministic=deterministic,
+            sm_margin=sm_margin != 0,
+            disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
+            disable_bwd_dkv_atomic_reduction=disable_bwd_dkv_atomic_reduction,
+            ref_block_size=ref_block_size is not None,
+            max_seqlen_q=max_seqlen_q is not None,
+            range_merge=range_merge,
+            swap_ab=swap_ab,
+            pack_gqa=pack_gqa,
+            cat_gqa=cat_gqa,
+            block_sparse=block_sparse,
+            index_sparse=index_sparse,
+            swap_bwd_qk_loop=swap_bwd_qk_loop,
+            return_max_logits=return_max_logits,
         )
 
-    # Per-head topk width (dim-2 of the 3D tensor), NOT nhk * topk_per_head.
-    inner_indices_cnt = (
-        index_sparse_indices.shape[2]
-        if index_sparse and index_sparse_indices is not None
-        else 0
-    )
-
-    # ── Auto-set sparse flags ──
-    if block_sparse:
+    if index_sparse:
+        assert index_sparse_indices is not None
+        validate_index_sparse(
+            index_sparse_indices,
+            num_queries=q.size(0),
+            num_kv_heads=k.size(1),
+            q_block_size=q_block_size,
+            sparse_k_block_size=sparse_k_block_size,
+            tile_size=128,
+        )
+        index_sparse_indices = index_sparse_indices.contiguous()
+        inner_indices_cnt = index_sparse_indices.shape[-1]
+        max_outer_range_width = q_block_size if max_seqlen_q is None else max_seqlen_q
+        ref_block_size = (128, 128)
+        range_merge = False
+    elif block_sparse:
+        assert k_ranges is not None
+        validate_block_sparse(k_ranges, sparse_k_block_size)
+        if max_seqlen_q is None and bwd_q_ranges is None:
+            max_outer_range_width = q_block_size
+        ref_block_size = (128, 128)
         range_merge = True
 
-    _is_sparse = block_sparse or index_sparse
-    if _is_sparse:
+    if index_sparse or block_sparse:
+        flags = sparse_ffa_flags(
+            num_q_heads=q.size(1),
+            num_kv_heads=k.size(1),
+            block_sparse=block_sparse,
+            pack_gqa=pack_gqa,
+            cat_gqa=cat_gqa,
+            inner_loop_k=bwd_inner_loop_k,
+            sparse_k_block_size=sparse_k_block_size,
+            disable_dkv_atomic=disable_bwd_dkv_atomic_reduction,
+            disable_dq_atomic=disable_bwd_dq_atomic_reduction,
+        )
+        pack_gqa = flags.pack_gqa
+        bwd_inner_loop_k = flags.inner_loop_k
         disable_fwd_atomic_reduction = True
+        disable_bwd_dkv_atomic_reduction = flags.disable_dkv_atomic
+        disable_bwd_dq_atomic_reduction = flags.disable_dq_atomic
 
-        _is_mha = q.size(1) == k.size(1)
-
-        # BlockSparse: fwd_qk_map from merge_ranges assumes PackGQA layout.
-        # Without pack_gqa=True, the tile→range lookup produces wrong K ranges
-        # → incorrect attention output.  IndexSparse doesn't use qk_map (uses
-        # explicit per-token indices) so pack_gqa=False is safe there.
-        if block_sparse and not pack_gqa and not cat_gqa and k.size(1) == 1:
-            pack_gqa = True
-
-        _gqa_safe = _is_mha or pack_gqa or cat_gqa
-
-        # IndexSparse auto-infer BWD loop mode: when kbs < kBlockN (128),
-        # inner K loads use CpAsync scatter → LoopQ's inverted-index inner
-        # loop degenerates (each K block touched by ~all Q tokens).
-        # LoopK keeps the inner loop bounded (topk / kBlockN iterations).
-        if index_sparse and bwd_inner_loop_k is None and sparse_k_block_size < 128:
-            bwd_inner_loop_k = True
-
-        # IndexSparse + LoopK: each Q-tile (M=128) must cover exactly one
-        # original seq position's packed heads.  When pack_gqa_factor < 128,
-        # one Q-tile spans multiple seq positions with different index patterns
-        # → BWD dQ is incorrect.  Fall back to LoopQ.
-        if index_sparse and bwd_inner_loop_k is True and pack_gqa:
-            _pack_f = q.size(1) // k.size(1)
-            if _pack_f < 128:
-                bwd_inner_loop_k = None
-
-        # BWD InnerLoopQ (bwd_inner_loop_k != True): dKV is outer accumulation.
-        # Safe only when GQA heads are packed (no cross-CTA dKV overlap).
-        if _is_sparse and bwd_inner_loop_k is not True and _gqa_safe:
-            disable_bwd_dkv_atomic_reduction = True
-
-        # BWD InnerLoopK (bwd_inner_loop_k == True): dQ is outer accumulation.
-        # Each CTA owns a unique Q block — safe regardless of GQA config.
-        if bwd_inner_loop_k is True:
-            disable_bwd_dq_atomic_reduction = True
-
+    validate_bwd_schedule(
+        inner_loop_k=bwd_inner_loop_k,
+        deterministic=deterministic,
+        disable_dkv_atomic=disable_bwd_dkv_atomic_reduction,
+    )
     out, lse, max_logits = FlexFlashAttnFunc.apply(
         q,
         k,
@@ -1865,4 +1463,5 @@ def flex_flash_attn_func(
         bwd_k_ranges,
         bwd_attn_type_map,
     )
+
     return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
