@@ -79,6 +79,14 @@ class DistAttnFunc(torch.autograd.Function):
             local_max_logits: [num_heads_q] when return_max_logits is True
         """
         dist_attn_runtime._check_forward_args(global_sink, return_max_logits)
+        if dist_attn_runtime.use_symm_grpcoll and not dist_attn_runtime.skip_comm:
+            dist_attn_runtime.ensure_symm_window_capacity(
+                local_q=local_q,
+                local_k=local_k,
+                local_v=local_v,
+                global_sink=global_sink,
+                need_bwd=any(ctx.needs_input_grad),
+            )
 
         if dist_attn_runtime.no_overlap and not dist_attn_runtime.skip_comm:
             return DistAttnFunc._no_overlap_forward(
@@ -184,6 +192,8 @@ class DistAttnFunc(torch.autograd.Function):
             )
             if return_max_logits and partial_remote_meta is not None:
                 partial_local_max_logits = partial_remote_meta.max_logits
+
+            dist_attn_runtime.release_consumed_remote_tensors()
 
             # reset kernel barrier for next stage
             kernel_barrier_reduce.reset()
@@ -627,6 +637,8 @@ class DistAttnFunc(torch.autograd.Function):
                 softcap=softcap,
                 sink=global_sink,
             )
+
+            dist_attn_runtime.release_consumed_remote_tensors()
 
             # reduce ith partial dq,dkv
             # overlapped with (i+1)th bwd partial attn and maybe (i+2)th pre-fetch
