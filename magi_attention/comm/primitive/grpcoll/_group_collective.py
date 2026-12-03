@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import overload
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 import torch.distributed as dist
 
 from magi_attention import env
 from magi_attention.comm.work import WorkWithPostProcessFn
-from magi_attention.common.enum import GroupReduceOp, NativeGrpCollImpl
+from magi_attention.common.enum import (
+    GroupReduceOp,
+    GrpCollBufferName,
+    NativeGrpCollImpl,
+)
 from magi_attention.utils import nvtx
 
 from ._a2av_grpcoll_impl import a2av_group_cast_impl, a2av_group_reduce_impl
@@ -29,6 +35,9 @@ from ._group_collective_hier import (
 )
 from ._native_grpcoll_impl import native_group_cast_impl, native_group_reduce_impl
 from ._symm_grpcoll_impl import symm_group_cast_impl, symm_group_reduce_impl
+
+if TYPE_CHECKING:
+    from magi_attention.magi_attn_ext import KernelBarrier
 
 __all__ = [
     "group_cast",
@@ -53,7 +62,11 @@ def group_cast(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -72,7 +85,11 @@ def group_cast(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -91,7 +108,11 @@ def group_cast(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Group cast interface
 
@@ -157,6 +178,14 @@ def group_cast(
                 ``GrpCollSymmCastResult`` holds a lease on a symmetric receive slot whose tensor views remain valid
                 until ``work.release(stream=...)`` is called after all consumer stream reads complete.
 
+        zero_copy (bool): when ``True`` (supported exclusively by ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``),
+            returns zero-copy tensor views directly into the symmetric receive slot rather than copying
+            into an output buffer. Defaults to ``False``.
+        buffer_name (str | GrpCollBufferName | None): named communication buffer selector. Under
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, ``None`` maps to ``GrpCollBufferName.GroupCastDefault``.
+            Defaults to ``None``.
+        kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
+            communication launch. Defaults to ``None``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -167,6 +196,10 @@ def group_cast(
     """
 
     if env.comm.is_hierarchical_comm_enable():
+        if zero_copy:
+            raise ValueError(
+                "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+            )
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group-cast
         return hier_group_cast_impl_with_a2av(
             input_tensor=input,
@@ -180,11 +213,18 @@ def group_cast(
             cast_lse=cast_lse,
             input_lse=input_lse,
             output_lse=output_lse,
+            buffer_name=buffer_name,
+            kernel_barrier=kernel_barrier,
             **kwargs,
         )
 
     match env.comm.native_grpcoll_impl():
         case NativeGrpCollImpl.SYMM:
+            symm_buffer_name: str | GrpCollBufferName = (
+                GrpCollBufferName.GroupCastDefault
+                if buffer_name is None
+                else buffer_name
+            )
             return symm_group_cast_impl(
                 input=input,
                 output=output,
@@ -197,9 +237,19 @@ def group_cast(
                 cast_lse=cast_lse,
                 input_lse=input_lse,
                 output_lse=output_lse,
+                zero_copy=zero_copy,
+                buffer_name=symm_buffer_name,
+                kernel_barrier=kernel_barrier,
                 **kwargs,
             )
         case NativeGrpCollImpl.V1:
+            if zero_copy:
+                raise ValueError(
+                    "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+                )
+            v1_buffer_name: str | GrpCollBufferName = (
+                "default" if buffer_name is None else buffer_name
+            )
             return native_group_cast_impl(
                 input=input,
                 output=output,
@@ -212,10 +262,17 @@ def group_cast(
                 cast_lse=cast_lse,
                 input_lse=input_lse,
                 output_lse=output_lse,
+                buffer_name=v1_buffer_name,
+                kernel_barrier=kernel_barrier,
                 **kwargs,
             )
         case None:
             pass
+
+    if zero_copy:
+        raise ValueError(
+            "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+        )
 
     # fall back to the a2a-v implementation
     return a2av_group_cast_impl(
@@ -230,6 +287,8 @@ def group_cast(
         cast_lse=cast_lse,
         input_lse=input_lse,
         output_lse=output_lse,
+        buffer_name=buffer_name,
+        kernel_barrier=kernel_barrier,
         **kwargs,
     )
 
@@ -253,7 +312,11 @@ def group_reduce(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -274,7 +337,11 @@ def group_reduce(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -295,7 +362,11 @@ def group_reduce(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Group reduce interface
 
@@ -382,6 +453,13 @@ def group_reduce(
                 and head dimensions of input/output tensors (with right-padded ``seqlen`` allowed when matching
                 right-padded ``input`` / ``output`` buffers under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
 
+        zero_copy (bool): not supported by ``group_reduce``; passing ``True`` raises ``ValueError``.
+            Defaults to ``False``.
+        buffer_name (str | GrpCollBufferName | None): named communication buffer selector. Under
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, ``None`` maps to ``GrpCollBufferName.GroupReduceDefault``.
+            Defaults to ``None``.
+        kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
+            communication launch. Defaults to ``None``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -390,6 +468,9 @@ def group_reduce(
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
     """
+
+    if zero_copy:
+        raise ValueError("zero_copy=True is not supported by group_reduce")
 
     if env.comm.is_hierarchical_comm_enable():
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group collective
@@ -408,11 +489,18 @@ def group_reduce(
             comm_dtype=comm_dtype,
             input_lse=input_lse,
             output_lse=output_lse,
+            buffer_name=buffer_name,
+            kernel_barrier=kernel_barrier,
             **kwargs,
         )
 
     match env.comm.native_grpcoll_impl():
         case NativeGrpCollImpl.SYMM:
+            symm_buffer_name: str | GrpCollBufferName = (
+                GrpCollBufferName.GroupReduceDefault
+                if buffer_name is None
+                else buffer_name
+            )
             return symm_group_reduce_impl(
                 input=input,
                 output=output,
@@ -427,9 +515,14 @@ def group_reduce(
                 comm_dtype=comm_dtype,
                 input_lse=input_lse,
                 output_lse=output_lse,
+                buffer_name=symm_buffer_name,
+                kernel_barrier=kernel_barrier,
                 **kwargs,
             )
         case NativeGrpCollImpl.V1:
+            v1_buffer_name: str | GrpCollBufferName = (
+                "default" if buffer_name is None else buffer_name
+            )
             return native_group_reduce_impl(
                 input=input,
                 output=output,
@@ -444,6 +537,8 @@ def group_reduce(
                 comm_dtype=comm_dtype,
                 input_lse=input_lse,
                 output_lse=output_lse,
+                buffer_name=v1_buffer_name,
+                kernel_barrier=kernel_barrier,
                 **kwargs,
             )
         case None:
@@ -464,5 +559,7 @@ def group_reduce(
         comm_dtype=comm_dtype,
         input_lse=input_lse,
         output_lse=output_lse,
+        buffer_name=buffer_name,
+        kernel_barrier=kernel_barrier,
         **kwargs,
     )

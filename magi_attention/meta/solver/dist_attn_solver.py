@@ -36,6 +36,7 @@ from magi_attention.common.enum import (
     AttnMaskType,
     AttnOverlapMode,
     MagiAttentionKernelBackend,
+    NativeGrpCollImpl,
 )
 from magi_attention.common.range import AttnRange
 from magi_attention.common.ranges import AttnRanges
@@ -122,8 +123,8 @@ class BaseDistAttnSolver(ABC):
             strategy (Literal["min", "max", "auto"], optional):
                 The strategy to choose split alignment. Defaults to "min".
         """
-        if not env.comm.is_native_grpcoll_enable():
-            # a2a-v backend does not need split alignment
+        if env.comm.native_grpcoll_impl() != NativeGrpCollImpl.V1:
+            # a2a-v and symmetric-memory backends operate at single-token granularity
             return 1
 
         dtype = (
