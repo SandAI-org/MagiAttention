@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import torch
 import torch.distributed as dist
@@ -24,6 +24,10 @@ from magi_attention.comm.primitive.grpcoll._group_collective_hier import (
     init_hier_group_cast_meta_solver,
     init_hier_group_reduce_meta_solver,
 )
+from magi_attention.comm.primitive.grpcoll._handle import (
+    GrpCollHandle,
+    GrpCollSymmHandle,
+)
 from magi_attention.comm.primitive.grpcoll.utils import (
     _calc_group_cast_a2a_input_meta_args,
     _calc_group_cast_a2a_output_meta_args,
@@ -33,7 +37,7 @@ from magi_attention.comm.primitive.grpcoll.utils import (
     get_native_group_cast_meta,
     get_num_rdma_recv_tokens,
 )
-from magi_attention.common.enum import GroupReduceOp
+from magi_attention.common.enum import GroupReduceOp, NativeGrpCollImpl
 from magi_attention.utils import format_dict_field, format_list_field
 
 
@@ -398,8 +402,8 @@ class NativeGroupCollectiveArg(GroupCollectiveArg):
         super().__post_init__()
 
         assert (
-            env.comm.is_native_grpcoll_enable()
-        ), "This arg dataclass is only supported for native grpcoll."
+            env.comm.native_grpcoll_impl() == NativeGrpCollImpl.V1
+        ), "NativeGroupCollectiveArg is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=1."
         assert (
             not env.comm.is_hierarchical_comm_enable()
         ), "This arg dataclass is not supported for hierarchical comm for now."
@@ -569,6 +573,143 @@ class NativeGroupCollectiveArg(GroupCollectiveArg):
 
 
 @dataclass(repr=False)
+class SymmGroupCollectiveArg(GroupCollectiveArg):
+    """Host routing and cached handle arguments for symmetric-memory group collectives."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+
+        assert (
+            env.comm.native_grpcoll_impl() == NativeGrpCollImpl.SYMM
+        ), "SymmGroupCollectiveArg is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm."
+        assert (
+            not env.comm.is_hierarchical_comm_enable()
+        ), "SymmGroupCollectiveArg is not supported for hierarchical comm."
+
+        self._check_split_alignment()
+
+        self._group_cast_args_dict = super().to_group_cast_args()
+        self._group_reduce_args_dict = super().to_group_reduce_args()
+
+        self.compute_send_recv_token_counts()
+
+        in_splits_tok = [int(v) for v in self.input_split_size_list]
+        out_splits_tok = [int(v) for v in self.output_split_size_list]
+        dst_idx_tok = [[int(r) for r in dsts] for dsts in self.dst_indices_list]
+        src_idx_tok = [int(r) for r in self.src_index_list]
+        local_meta = (in_splits_tok, out_splits_tok, dst_idx_tok, src_idx_tok)
+
+        if self.world_size == 1:
+            if self.group is not None and dist.is_initialized():
+                ws = dist.get_world_size(self.group)
+                assert ws == 1, f"group world_size ({ws}) != 1"
+                assert (
+                    dist.get_rank(self.group) == self.rank == 0
+                ), f"group rank ({dist.get_rank(self.group)}) != self.rank ({self.rank})"
+            gathered: list[Any] = [local_meta]
+        else:
+            ws = dist.get_world_size(self.group)
+            assert (
+                ws == self.world_size
+            ), f"group world_size ({ws}) != self.world_size ({self.world_size})"
+            assert (
+                dist.get_rank(self.group) == self.rank
+            ), f"group rank ({dist.get_rank(self.group)}) != self.rank ({self.rank})"
+            gathered = [None] * ws
+            dist.all_gather_object(gathered, local_meta, group=self.group)
+
+        self.symm_handle = GrpCollSymmHandle(
+            num_tokens=sum(in_splits_tok),
+            num_recv_tokens=sum(out_splits_tok),
+            input_split_sizes_per_rank=[item[0] for item in gathered],
+            output_split_sizes_per_rank=[item[1] for item in gathered],
+            dst_indices_per_rank=[item[2] for item in gathered],
+            src_index_per_rank=[item[3] for item in gathered],
+        )
+
+        self._preprocess_args_for_split_alignment()
+
+        handle_dict: dict[str, GrpCollHandle | None] = {
+            "group_cast": self.symm_handle,
+            "group_reduce": self.symm_handle,
+        }
+        self._group_cast_args_dict["native_grpcoll_handle_dict"] = handle_dict
+        self._group_reduce_args_dict["native_grpcoll_handle_dict"] = handle_dict
+
+    def _check_split_alignment(self) -> None:
+        if self.split_alignment < 1:
+            raise ValueError(
+                f"split_alignment must be >= 1, got {self.split_alignment}"
+            )
+        if self.split_alignment > 1:
+            for idx, split in enumerate(self.input_split_size_list):
+                assert split % self.split_alignment == 0, (
+                    f"Each input split size must be multiple of {self.split_alignment}, "
+                    f"but got {self.input_split_size_list=}, where the {idx}-th {split=}"
+                )
+            for idx, split in enumerate(self.output_split_size_list):
+                assert split % self.split_alignment == 0, (
+                    f"Each output split size must be multiple of {self.split_alignment}, "
+                    f"but got {self.output_split_size_list=}, where the {idx}-th {split=}"
+                )
+
+    def _preprocess_args_for_split_alignment(self) -> None:
+        # DEVIATION: split sizes in internal dicts are divided by split_alignment
+        # Reason: group_cast/group_reduce kwargs represent alignment-scaled split units
+        #   when split_alignment > 1, while symm_group_cast_impl/symm_group_reduce_impl
+        #   multiply back by split_alignment to recover token counts.
+        # Recovery: multiply by self.split_alignment (or read self.input_split_size_list /
+        #   self.output_split_size_list) to recover original token-granularity sizes.
+        if self.split_alignment > 1:
+            self._group_cast_args_dict["input_split_sizes"] = [
+                split // self.split_alignment
+                for split in self._group_cast_args_dict["input_split_sizes"]
+            ]
+            self._group_cast_args_dict["output_split_sizes"] = [
+                split // self.split_alignment
+                for split in self._group_cast_args_dict["output_split_sizes"]
+            ]
+            self._group_reduce_args_dict[
+                "input_split_sizes"
+            ] = self._group_cast_args_dict["output_split_sizes"]
+            self._group_reduce_args_dict[
+                "output_split_sizes"
+            ] = self._group_cast_args_dict["input_split_sizes"]
+
+            self._group_cast_args_dict["split_alignment"] = self.split_alignment
+            self._group_reduce_args_dict["split_alignment"] = self.split_alignment
+
+    def to_group_cast_args(self) -> dict[str, Any]:
+        return self._group_cast_args_dict
+
+    def to_group_reduce_args(self) -> dict[str, Any]:
+        return self._group_reduce_args_dict
+
+    def __repr__(self) -> str:  # pragma: no cover
+        base_repr_str = super().__repr__()
+        first_paren_idx = base_repr_str.find("(")
+        if first_paren_idx != -1:
+            base_repr_str = (
+                f"{self.__class__.__name__}{base_repr_str[first_paren_idx:]}"
+            )
+        base_repr_lines = base_repr_str.splitlines()
+        base_repr_str_without_closing = "\n".join(base_repr_lines[:-1])
+        indent = ""
+        repr_str = f"{base_repr_str_without_closing.rstrip(',')},\n"
+        repr_str += f"{indent}    # Generated by __post_init__:\n"
+        repr_str += format_dict_field(
+            "_group_cast_args_dict", self._group_cast_args_dict, indent
+        )
+        repr_str += format_dict_field(
+            "_group_reduce_args_dict",
+            self._group_reduce_args_dict,
+            indent,
+        )
+        repr_str += f"{indent})"
+        return repr_str
+
+
+@dataclass(repr=False)
 class CommMeta:
     # for k,v comm in fwd and dk,dv comm in bwd
     # NOTE: this denotes sk or sv, not sk + sv
@@ -625,11 +766,15 @@ class CommMeta:
             f"but got {self.num_heads_q=} and {self.num_heads_kv=}"
         )
         self._num_heads_per_group = self.num_heads_q // self.num_heads_kv
+        self._native_grpcoll_impl = env.comm.native_grpcoll_impl()
 
-        if env.comm.is_native_grpcoll_enable():
-            self._init_native_grpcoll_args()
-        else:
-            self._init_a2av_based_grpcoll_args()
+        match self._native_grpcoll_impl:
+            case NativeGrpCollImpl.V1:
+                self._init_native_grpcoll_args()
+            case NativeGrpCollImpl.SYMM:
+                self._init_symm_grpcoll_args()
+            case None:
+                self._init_a2av_based_grpcoll_args()
 
     def _init_a2av_based_grpcoll_args(self):
         """If using a2a-v based group collective,
@@ -762,6 +907,26 @@ class CommMeta:
                     **qo_group_collective_kwargs,
                 )
 
+    def _init_symm_grpcoll_args(self) -> None:
+        """Convert per-stage ``GroupCollectiveArg`` entries into ``SymmGroupCollectiveArg``
+        with pre-gathered ``GrpCollSymmHandle`` dictionaries.
+        """
+        for stage in range(self.overlap_degree):
+            kv_arg = self.kv_group_collective_args_list[stage]
+            if not isinstance(kv_arg, SymmGroupCollectiveArg):
+                self.kv_group_collective_args_list[stage] = SymmGroupCollectiveArg(
+                    **vars(kv_arg),
+                )
+
+            if env.comm.is_qo_comm_enable():
+                qo_arg = self.qo_group_collective_args_list[stage]
+                if qo_arg is not None and not isinstance(
+                    qo_arg, SymmGroupCollectiveArg
+                ):
+                    self.qo_group_collective_args_list[stage] = SymmGroupCollectiveArg(
+                        **vars(qo_arg),
+                    )
+
     def __repr__(self) -> str:  # pragma: no cover
         indent = ""
         repr_str = f"CommMeta(overlap_degree={self.overlap_degree},\n"
@@ -790,7 +955,7 @@ class CommMeta:
         # Generated fields from __post_init__
         repr_str += f"{indent}    # Generated by __post_init__:\n"
         repr_str += f"{indent}    num_heads_per_group={self.num_heads_per_group},\n"
-        if not env.comm.is_native_grpcoll_enable():
+        if self._native_grpcoll_impl is None:
             # num_remote_qo_do_tokens_per_stage
             repr_str += f"{indent}    num_remote_qo_do_tokens_per_stage={self.num_remote_qo_do_tokens_per_stage},\n"
             # qo_do_group_collective_args_list
