@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -33,6 +34,11 @@
 namespace magi_attn_comm::grpcoll_symm {
 
 namespace {
+
+uint64_t next_transfer_plan_id() noexcept {
+  static std::atomic<uint64_t> counter{0};
+  return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
 struct SplitSpan {
   size_t tok_off = 0;
@@ -278,6 +284,7 @@ TransferPlan compile_group_cast_plan(
       "All per-rank group_cast routing tables must have length world_size");
 
   TransferPlan plan;
+  plan.plan_id = next_transfer_plan_id();
   plan.kind = TransferPlanKind::kCast;
   plan.rank = rank;
   plan.world_size = world_size;
@@ -453,6 +460,7 @@ TransferPlan compile_group_reduce_plan(
       "All per-rank group_reduce routing tables must have length world_size");
 
   TransferPlan plan;
+  plan.plan_id = next_transfer_plan_id();
   plan.kind = TransferPlanKind::kReduce;
   plan.rank = rank;
   plan.world_size = world_size;

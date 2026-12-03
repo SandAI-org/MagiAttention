@@ -150,7 +150,10 @@ class SymmGrpCollBuffer:
             int,
             tuple[
                 weakref.ReferenceType[GrpCollSymmHandle],
-                dict[tuple[Any, ...], tuple[symm.TransferPlan, torch.Tensor]],
+                dict[
+                    tuple[Any, ...],
+                    tuple[symm.TransferPlan, symm.PreStagedDescriptors],
+                ],
             ],
         ] = {}
 
@@ -216,13 +219,15 @@ class SymmGrpCollBuffer:
 
     def _ensure_handle_subcache(
         self, handle: GrpCollSymmHandle
-    ) -> dict[tuple[Any, ...], tuple[symm.TransferPlan, torch.Tensor]]:
+    ) -> dict[tuple[Any, ...], tuple[symm.TransferPlan, symm.PreStagedDescriptors]]:
         handle_id = id(handle)
         entry = self._plan_cache.get(handle_id)
         if entry is not None and entry[0]() is handle:
             return entry[1]
 
-        sub_cache: dict[tuple[Any, ...], tuple[symm.TransferPlan, torch.Tensor]] = {}
+        sub_cache: dict[
+            tuple[Any, ...], tuple[symm.TransferPlan, symm.PreStagedDescriptors]
+        ] = {}
 
         def _evict_dead_handle(
             dead_ref: weakref.ReferenceType[GrpCollSymmHandle],
@@ -244,7 +249,7 @@ class SymmGrpCollBuffer:
         input_tb: tuple[int, ...],
         num_heads: int,
         lse_elem_bytes: int,
-    ) -> tuple[symm.TransferPlan, torch.Tensor]:
+    ) -> tuple[symm.TransferPlan, symm.PreStagedDescriptors]:
         sub_cache = self._ensure_handle_subcache(handle)
         sub_key = ("cast", input_tb, num_heads, lse_elem_bytes)
         cached_entry = sub_cache.get(sub_key)
@@ -284,7 +289,7 @@ class SymmGrpCollBuffer:
         num_heads: int,
         lse_elem_bytes: int,
         requires_dtype_cast: bool,
-    ) -> tuple[symm.TransferPlan, torch.Tensor]:
+    ) -> tuple[symm.TransferPlan, symm.PreStagedDescriptors]:
         sub_cache = self._ensure_handle_subcache(handle)
         sub_key = (
             "reduce",

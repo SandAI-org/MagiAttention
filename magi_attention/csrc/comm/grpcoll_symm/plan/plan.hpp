@@ -46,6 +46,7 @@ struct CeSegment {
 };
 
 struct TransferPlan {
+  uint64_t plan_id = 0;
   TransferPlanKind kind = TransferPlanKind::kCast;
   int rank = 0;
   int world_size = 1;
