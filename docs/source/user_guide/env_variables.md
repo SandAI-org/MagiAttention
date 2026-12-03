@@ -409,6 +409,13 @@ This is only supposed to be used for development. Please do NOT enable it in pro
 
 Toggle this env variable to `1` to enable debug-time checks and diagnostics for the CuteDSL FFA kernels.
 
+**MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS**
+
+- **Defaults to:** `0`
+- **Used by:** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeout_ms`
+
+Set this env variable to a positive integer (in milliseconds) to launch a 1-CTA watchdog polling kernel before symmetric-memory `group_cast` / `group_reduce` stream signal waits. When set to `0`, the watchdog kernel is disabled; negative values or non-integer strings raise `ValueError`.
+
 ## For Build
 
 ### JIT

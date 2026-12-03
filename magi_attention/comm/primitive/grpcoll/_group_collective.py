@@ -19,7 +19,7 @@ import torch.distributed as dist
 
 from magi_attention import env
 from magi_attention.comm.work import WorkWithPostProcessFn
-from magi_attention.common.enum import GroupReduceOp
+from magi_attention.common.enum import GroupReduceOp, NativeGrpCollImpl
 from magi_attention.utils import nvtx
 
 from ._a2av_grpcoll_impl import a2av_group_cast_impl, a2av_group_reduce_impl
@@ -28,6 +28,7 @@ from ._group_collective_hier import (
     hier_group_reduce_impl_with_a2av,
 )
 from ._native_grpcoll_impl import native_group_cast_impl, native_group_reduce_impl
+from ._symm_grpcoll_impl import symm_group_cast_impl, symm_group_reduce_impl
 
 __all__ = [
     "group_cast",
@@ -171,22 +172,39 @@ def group_cast(
             **kwargs,
         )
 
-    if env.comm.is_native_grpcoll_enable():
-        # NOTE: a feature under early development
-        return native_group_cast_impl(
-            input=input,
-            output=output,
-            input_split_sizes=input_split_sizes,
-            output_split_sizes=output_split_sizes,
-            dst_indices=dst_indices,
-            src_index=src_index,
-            group=group,
-            async_op=async_op,
-            cast_lse=cast_lse,
-            input_lse=input_lse,
-            output_lse=output_lse,
-            **kwargs,
-        )
+    match env.comm.native_grpcoll_impl():
+        case NativeGrpCollImpl.SYMM:
+            return symm_group_cast_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_indices=dst_indices,
+                src_index=src_index,
+                group=group,
+                async_op=async_op,
+                cast_lse=cast_lse,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                **kwargs,
+            )
+        case NativeGrpCollImpl.V1:
+            return native_group_cast_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_indices=dst_indices,
+                src_index=src_index,
+                group=group,
+                async_op=async_op,
+                cast_lse=cast_lse,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                **kwargs,
+            )
+        case None:
+            pass
 
     # fall back to the a2a-v implementation
     return a2av_group_cast_impl(
@@ -369,25 +387,43 @@ def group_reduce(
             **kwargs,
         )
 
-    if env.comm.is_native_grpcoll_enable():
-        # NOTE: the new feature under development
-        # which might be the default implementation in the future
-        return native_group_reduce_impl(
-            input=input,
-            output=output,
-            input_split_sizes=input_split_sizes,
-            output_split_sizes=output_split_sizes,
-            dst_index=dst_index,
-            src_indices=src_indices,
-            group=group,
-            async_op=async_op,
-            reduce_op=reduce_op,
-            acc_reduce=acc_reduce,
-            comm_dtype=comm_dtype,
-            input_lse=input_lse,
-            output_lse=output_lse,
-            **kwargs,
-        )
+    match env.comm.native_grpcoll_impl():
+        case NativeGrpCollImpl.SYMM:
+            return symm_group_reduce_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_index=dst_index,
+                src_indices=src_indices,
+                group=group,
+                async_op=async_op,
+                reduce_op=reduce_op,
+                acc_reduce=acc_reduce,
+                comm_dtype=comm_dtype,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                **kwargs,
+            )
+        case NativeGrpCollImpl.V1:
+            return native_group_reduce_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_index=dst_index,
+                src_indices=src_indices,
+                group=group,
+                async_op=async_op,
+                reduce_op=reduce_op,
+                acc_reduce=acc_reduce,
+                comm_dtype=comm_dtype,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                **kwargs,
+            )
+        case None:
+            pass
 
     # fall back to the original a2a-v implementation
     return a2av_group_reduce_impl(

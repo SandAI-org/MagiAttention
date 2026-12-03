@@ -971,6 +971,25 @@ msgid ""
 "diagnostics for the CuteDSL FFA kernels."
 msgstr "将此环境变量设为 `1` 以为 CuteDSL FFA 内核启用调试期检查和诊断。"
 
+#: ../../source/user_guide/env_variables.md:412
+msgid "**MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS**"
+msgstr "**MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS**"
+
+#: ../../source/user_guide/env_variables.md:415
+msgid "**Used by:** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeout_ms`"
+msgstr "**使用方：** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeout_ms`"
+
+#: ../../source/user_guide/env_variables.md:417
+msgid ""
+"Set this env variable to a positive integer (in milliseconds) to launch a "
+"1-CTA watchdog polling kernel before symmetric-memory `group_cast` / "
+"`group_reduce` stream signal waits. When set to `0`, the watchdog kernel "
+"is disabled; negative values or non-integer strings raise `ValueError`."
+msgstr ""
+"将此环境变量设为正整数（单位为毫秒），可在对称内存 `group_cast` / `group_reduce` "
+"流信号等待前启动单 CTA 超时轮询诊断内核。设为 `0` 时关闭该诊断内核；负数或非整数字符串将抛出 "
+"`ValueError`。"
+
 #: ../../source/user_guide/env_variables.md:392
 msgid "For Build"
 msgstr "构建相关"

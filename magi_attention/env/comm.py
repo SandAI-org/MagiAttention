@@ -35,6 +35,7 @@ __all__ = [
     "is_bwd_high_precision_reduce_enable",
     "native_grpcoll_impl",
     "is_native_grpcoll_enable",
+    "grpcoll_symm_debug_wait_timeout_ms",
     "dsink_all_reduce_op",
 ]
 
@@ -175,6 +176,35 @@ def native_grpcoll_impl() -> NativeGrpCollImpl | None:
 def is_native_grpcoll_enable() -> bool:
     """Return whether any native group-collective implementation (``"1"`` or ``"symm"``) is enabled."""
     return native_grpcoll_impl() is not None
+
+
+def grpcoll_symm_debug_wait_timeout_ms() -> int:
+    """Return the watchdog timeout in milliseconds from ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS``.
+
+    Defaults to ``0`` (disabled). Must be a non-negative base-10 integer string with no surrounding whitespace.
+
+    Raises:
+        ValueError: If ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS`` is negative or not a clean integer.
+    """
+    raw = os.environ.get("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "0")
+    if not raw or raw != raw.strip():
+        raise ValueError(
+            "Invalid MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS="
+            f"{raw!r}; expected a non-negative integer."
+        )
+    try:
+        timeout_ms = int(raw, 10)
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS="
+            f"{raw!r}; expected a non-negative integer."
+        ) from exc
+    if timeout_ms < 0:
+        raise ValueError(
+            "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS must be >= 0, "
+            f"got {timeout_ms}."
+        )
+    return timeout_ms
 
 
 def dsink_all_reduce_op() -> str:
