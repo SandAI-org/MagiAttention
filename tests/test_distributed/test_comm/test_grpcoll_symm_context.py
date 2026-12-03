@@ -12,9 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import datetime
-from pathlib import Path
-
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
@@ -26,74 +23,15 @@ from magi_attention.testing.dist_common import (
     skip_if_world_size_filtered,
     with_comms,
 )
+from magi_attention.testing.grpcoll_symm_cases import (
+    LoopbackTcpStoreMixin,
+    extract_nccl_comm_ptr,
+)
 from magi_attention.testing.utils import switch_env
 
 
-def _extract_nccl_comm_ptr(group: dist.ProcessGroup) -> int:
-    """Bind the ProcessGroupNCCL communicator to current_device via barrier, then read _comm_ptr()."""
-    dev = torch.cuda.current_device()
-    dist.barrier(group, device_ids=[dev])
-    backend = group._get_backend(torch.device("cuda", dev))
-    comm_ptr = int(backend._comm_ptr())
-    if comm_ptr == 0:
-        raise RuntimeError("ProcessGroupNCCL._comm_ptr() returned 0 after barrier")
-    return comm_ptr
-
-
-class TestGrpCollSymmContextBase(DistTestBase):
+class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
     """Distributed validation of SymmContext, SymmWindow, DeviceStreamPool, EventPool, and driver checks."""
-
-    @property
-    def backend(self) -> str:
-        return "nccl"
-
-    def _spawn_processes(self) -> None:
-        # Hold a master TCPStore in the parent process across spawn to avoid port TOCTOU races
-        # and c10d::FileStore flock EAGAIN on FUSE TMPDIR.
-        self._tcp_master_store: dist.TCPStore | None = dist.TCPStore(
-            "127.0.0.1",
-            0,
-            self.world_size,
-            is_master=True,
-            wait_for_workers=False,
-        )
-        Path(self.file_name).write_text(
-            str(self._tcp_master_store.port), encoding="utf-8"
-        )
-        super()._spawn_processes()
-
-    def tearDown(self) -> None:
-        try:
-            super().tearDown()
-        finally:
-            self._tcp_master_store = None
-
-    def init_pg(self) -> None:
-        tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
-        client_store = dist.TCPStore(
-            "127.0.0.1",
-            tcp_port,
-            self.world_size,
-            is_master=False,
-            timeout=datetime.timedelta(minutes=30),
-        )
-        dist.init_process_group(
-            backend=self.backend,
-            store=client_store,
-            world_size=self.world_size,
-            rank=self.rank,
-            timeout=datetime.timedelta(minutes=30),
-        )
-        torch.cuda.set_device(self.rank)
-        self._set_random_seed()
-
-    def destroy_pg(self) -> None:
-        dist.barrier(device_ids=[torch.cuda.current_device()])
-        dist.destroy_process_group()
-
-    @property
-    def process_group(self) -> dist.ProcessGroup:
-        return dist.distributed_c10d._get_default_group()
 
     @property
     def world_size(self) -> int:
@@ -129,7 +67,7 @@ class TestGrpCollSymmContextBase(DistTestBase):
 
         # 2. Verify CUDA_DEVICE_MAX_CONNECTIONS=1 and invalid values are rejected cleanly
         # before binding DeviceStreamPool state so subsequent valid initialization succeeds.
-        comm_ptr = _extract_nccl_comm_ptr(self.process_group)
+        comm_ptr = extract_nccl_comm_ptr(self.process_group)
         group_ranks = dist.get_process_group_ranks(self.process_group)
         self.assertEqual(group_ranks, list(range(ws)))
 
@@ -362,7 +300,7 @@ class TestGrpCollSymmContextBase(DistTestBase):
             nb_opts.config.blocking = 0
             dup_pg = dist.new_group(ranks=list(range(ws)), pg_options=nb_opts)
             assert dup_pg is not None
-            dup_comm_ptr = _extract_nccl_comm_ptr(dup_pg)
+            dup_comm_ptr = extract_nccl_comm_ptr(dup_pg)
             ctx_dup = symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
             self.assertEqual(ctx_dup.bound_group_ranks(), group_ranks)
             self.assertEqual(ctx_dup.ensure_data_window(0, 32 * 1024), 32 * 1024)
@@ -374,7 +312,7 @@ class TestGrpCollSymmContextBase(DistTestBase):
                 sub_pg = dist.new_group(ranks=[0])
                 if rank == 0:
                     assert sub_pg is not None
-                    sub_comm_ptr = _extract_nccl_comm_ptr(sub_pg)
+                    sub_comm_ptr = extract_nccl_comm_ptr(sub_pg)
                     with self.assertRaisesRegex(
                         RuntimeError, "Mismatched ProcessGroup global rank membership"
                     ):
@@ -391,7 +329,7 @@ class TestGrpCollSymmContextBase(DistTestBase):
                 assert rev_pg is not None
                 rev_group_ranks = dist.get_process_group_ranks(rev_pg)
                 self.assertEqual(rev_group_ranks, rev_ranks)
-                rev_comm_ptr = _extract_nccl_comm_ptr(rev_pg)
+                rev_comm_ptr = extract_nccl_comm_ptr(rev_pg)
                 with self.assertRaisesRegex(
                     RuntimeError, "Mismatched ProcessGroup global rank membership"
                 ):

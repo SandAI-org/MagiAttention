@@ -14,14 +14,99 @@
 
 from __future__ import annotations
 
+import datetime
 import random
 from dataclasses import dataclass
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
 
 __all__ = [
+    "LoopbackTcpStoreMixin",
     "SymmCastRouteCase",
+    "extract_nccl_comm_ptr",
     "strip_right_padded_output_splits",
     "generate_symm_cast_route_cases",
 ]
+
+
+def extract_nccl_comm_ptr(group: dist.ProcessGroup) -> int:
+    """Bind ``ProcessGroupNCCL`` to ``current_device`` via device barrier and return ``_comm_ptr()``."""
+    dev = torch.cuda.current_device()
+    dist.barrier(group, device_ids=[dev])
+    backend = group._get_backend(torch.device("cuda", dev))
+    comm_ptr = int(backend._comm_ptr())
+    if comm_ptr == 0:
+        raise RuntimeError("ProcessGroupNCCL._comm_ptr() returned 0 after barrier")
+    return comm_ptr
+
+
+class LoopbackTcpStoreMixin:
+    """Mixin for ``DistTestBase`` subclasses holding a parent ``TCPStore`` listener across worker spawn."""
+
+    file_name: str
+    rank: int
+    _tcp_master_store: dist.TCPStore | None = None
+
+    @property
+    def world_size(self) -> int:
+        return 1
+
+    @property
+    def backend(self) -> str:
+        return "nccl"
+
+    def _spawn_processes(self) -> None:
+        # Hold a master TCPStore in the parent process across spawn to avoid ephemeral port TOCTOU races
+        # and c10d::FileStore flock EAGAIN on FUSE TMPDIR.
+        self._tcp_master_store = dist.TCPStore(
+            "127.0.0.1",
+            0,
+            self.world_size,
+            is_master=True,
+            wait_for_workers=False,
+        )
+        Path(self.file_name).write_text(
+            str(self._tcp_master_store.port), encoding="utf-8"
+        )
+        super()._spawn_processes()  # type: ignore[misc]
+
+    def tearDown(self) -> None:
+        try:
+            super().tearDown()  # type: ignore[misc]
+        finally:
+            self._tcp_master_store = None
+
+    def _init_loopback_process_group(self) -> None:
+        tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
+        client_store = dist.TCPStore(
+            "127.0.0.1",
+            tcp_port,
+            self.world_size,
+            is_master=False,
+            timeout=datetime.timedelta(minutes=30),
+        )
+        dist.init_process_group(
+            backend=self.backend,
+            store=client_store,
+            world_size=self.world_size,
+            rank=self.rank,
+            timeout=datetime.timedelta(minutes=30),
+        )
+        torch.cuda.set_device(self.rank)
+
+    def init_pg(self) -> None:
+        self._init_loopback_process_group()
+        self._set_random_seed()  # type: ignore[attr-defined]
+
+    def destroy_pg(self) -> None:
+        dist.barrier(device_ids=[torch.cuda.current_device()])
+        dist.destroy_process_group()
+
+    @property
+    def process_group(self) -> dist.ProcessGroup:
+        return dist.distributed_c10d._get_default_group()
 
 
 @dataclass(frozen=True)

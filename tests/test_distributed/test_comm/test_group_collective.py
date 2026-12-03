@@ -12,10 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import datetime
 import importlib.util
 from functools import partial
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -52,6 +50,7 @@ from magi_attention.testing.dist_common import (
     with_comms,
 )
 from magi_attention.testing.grpcoll_symm_cases import (
+    LoopbackTcpStoreMixin,
     SymmCastRouteCase,
     generate_symm_cast_route_cases,
     strip_right_padded_output_splits,
@@ -65,50 +64,9 @@ from magi_attention.testing.utils import (
 from magi_attention.utils import wrap_to_list
 
 
-class TestGroupCollective(DistTestBase):
-    @property
-    def backend(self) -> str:
-        return "nccl"
-
-    def _spawn_processes(self) -> None:
-        # Hold a master TCPStore in the parent process across spawn to avoid port TOCTOU races
-        # and c10d::FileStore flock EAGAIN on FUSE TMPDIR.
-        self._tcp_master_store: dist.TCPStore | None = dist.TCPStore(
-            "127.0.0.1",
-            0,
-            self.world_size,
-            is_master=True,
-            wait_for_workers=False,
-        )
-        Path(self.file_name).write_text(
-            str(self._tcp_master_store.port), encoding="utf-8"
-        )
-        super()._spawn_processes()
-
-    def tearDown(self) -> None:
-        try:
-            super().tearDown()
-        finally:
-            self._tcp_master_store = None
-
+class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
     def init_pg(self):
-        tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
-        client_store = dist.TCPStore(
-            "127.0.0.1",
-            tcp_port,
-            self.world_size,
-            is_master=False,
-            timeout=datetime.timedelta(minutes=30),
-        )
-        dist.init_process_group(
-            backend=self.backend,
-            store=client_store,
-            world_size=self.world_size,
-            rank=self.rank,
-            timeout=datetime.timedelta(minutes=30),
-        )
-        torch.cuda.set_device(self.rank)
-        self._set_random_seed()
+        super().init_pg()
 
         # -----    set up for hier comm   ---- #
 
@@ -167,8 +125,7 @@ class TestGroupCollective(DistTestBase):
 
     def destroy_pg(self) -> None:
         grpcoll_buffer_mgr.release_group(self.process_group)
-        dist.barrier(device_ids=[torch.cuda.current_device()])
-        dist.destroy_process_group()
+        super().destroy_pg()
 
     @property
     def device(self) -> int:
@@ -177,10 +134,6 @@ class TestGroupCollective(DistTestBase):
     @property
     def dtype(self) -> torch.dtype:
         return torch.bfloat16
-
-    @property
-    def process_group(self):
-        return dist.distributed_c10d._get_default_group()
 
     @property
     def world_size(self) -> int:
@@ -1664,62 +1617,18 @@ class TestGroupCollective(DistTestBase):
                 raise ValueError(f"Invalid handle type: {type(handle)}")
 
 
-class TestSymmGroupCastBase(DistTestBase):
+class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
     """Comprehensive ws = 1..8 symmetric-memory group_cast test suite."""
 
     timeout: int = 600
 
-    @property
-    def backend(self) -> str:
-        return "nccl"
-
-    def _spawn_processes(self) -> None:
-        self._tcp_master_store: dist.TCPStore | None = dist.TCPStore(
-            "127.0.0.1",
-            0,
-            self.world_size,
-            is_master=True,
-            wait_for_workers=False,
-        )
-        Path(self.file_name).write_text(
-            str(self._tcp_master_store.port), encoding="utf-8"
-        )
-        super()._spawn_processes()
-
-    def tearDown(self) -> None:
-        try:
-            super().tearDown()
-        finally:
-            self._tcp_master_store = None
-
     def init_pg(self) -> None:
-        tcp_port = int(Path(self.file_name).read_text(encoding="utf-8").strip())
-        client_store = dist.TCPStore(
-            "127.0.0.1",
-            tcp_port,
-            self.world_size,
-            is_master=False,
-            timeout=datetime.timedelta(minutes=30),
-        )
-        dist.init_process_group(
-            backend=self.backend,
-            store=client_store,
-            world_size=self.world_size,
-            rank=self.rank,
-            timeout=datetime.timedelta(minutes=30),
-        )
-        torch.cuda.set_device(self.rank)
-        self._set_random_seed()
+        super().init_pg()
         grpcoll_buffer_mgr.initialize(group=self.process_group, config=GrpCollConfig())
 
     def destroy_pg(self) -> None:
         grpcoll_buffer_mgr.release_group(self.process_group)
-        dist.barrier(device_ids=[torch.cuda.current_device()])
-        dist.destroy_process_group()
-
-    @property
-    def process_group(self) -> dist.ProcessGroup:
-        return dist.distributed_c10d._get_default_group()
+        super().destroy_pg()
 
     @property
     def device(self) -> torch.device:
@@ -2953,6 +2862,9 @@ class TestSymmGroupCastBase(DistTestBase):
                     w_verify.release()
                 self.assertFalse(w_verify.is_released)
                 got_ver_x = w_verify.wait_post_process()
+                foreign_wait_ev = torch.cuda.Event()
+                foreign_wait_ev.record(torch.cuda.current_stream(foreign_dev))
+            own_default_stream.wait_event(foreign_wait_ev)
             self._assert_bitwise_match(
                 got_ver_x,
                 None,
@@ -3105,8 +3017,8 @@ class TestSymmGroupCastBase(DistTestBase):
         self.assertTrue(torch.equal(padded_buf[:4], x_route))
         self.assertTrue(torch.equal(got_plse[:4], lse_route))
 
-        # In-place mutation of caller dst_indices or handle lists must raise ValueError on reuse,
-        # and a failed cast must not populate an empty handle_dict.
+        # In-place mutation of handle public lists (or clearing them) must preserve the immutable
+        # snapshot and raise ValueError on cached reuse, and a failed cast must leave handle_dict empty.
         mut_dst = [[rank], [rank]]
         mut_hdict: dict[str, GrpCollHandle | None] = {}
         group_cast(
@@ -3120,15 +3032,43 @@ class TestSymmGroupCastBase(DistTestBase):
             async_op=False,
             native_grpcoll_handle_dict=mut_hdict,
         ).wait_post_process()
-        mut_dst[1].clear()
+        cached_mut_h = mut_hdict["group_cast"]
+        assert isinstance(cached_mut_h, GrpCollSymmHandle)
+        cached_mut_h.dst_indices_per_rank[rank][1].clear()
+        self.assertEqual(
+            cached_mut_h.snapshot_cast_routing_tables()[2][rank], [[rank], [rank]]
+        )
         with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
             group_cast(
                 input=x_route,
                 output=None,
                 input_split_sizes=[2, 2],
-                output_split_sizes=[2],
-                dst_indices=mut_dst,
-                src_index=[rank],
+                output_split_sizes=[2, 2],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=mut_hdict,
+            )
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            group_cast(
+                input=x_route,
+                output=None,
+                input_split_sizes=[2, 2],
+                output_split_sizes=[2, 2],
+                dst_indices=[[rank], []],
+                src_index=[rank, rank],
+                group=self.process_group,
+                native_grpcoll_handle_dict=mut_hdict,
+            )
+        cached_mut_h.dst_indices_per_rank.clear()
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            group_cast(
+                input=x_route,
+                output=None,
+                input_split_sizes=[2, 2],
+                output_split_sizes=[2, 2],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
                 group=self.process_group,
                 native_grpcoll_handle_dict=mut_hdict,
             )
