@@ -79,11 +79,14 @@ class DistAttnRuntime:
         calc_meta: CalcMeta,
         cp_group_gc: dist.ProcessGroup,
         cp_group_gr: dist.ProcessGroup,
+        *,
+        dsink_all_reduce_op: str | None = None,
     ):
         self.comm_meta = comm_meta
         self.calc_meta = calc_meta
         self.cp_group_gc = cp_group_gc
         self.cp_group_gr = cp_group_gr
+        self._dsink_all_reduce_op = dsink_all_reduce_op
         self.overlap_degree = comm_meta.overlap_degree
         self.no_overlap = calc_meta.no_overlap
 
@@ -1030,11 +1033,14 @@ class DistAttnRuntime:
 
     @property
     def dsink_reduce_op(self) -> ReduceOp | None:
+        op = self._dsink_all_reduce_op
+        if op is None:
+            op = env.comm.dsink_all_reduce_op()
         return {
             "none": None,
             "sum": ReduceOp.SUM,
             "avg": ReduceOp.AVG,
-        }[env.comm.dsink_all_reduce_op()]
+        }[op]
 
     @property
     def fwd_kernel_barrier_fetch_target(self) -> int:
@@ -2242,7 +2248,7 @@ class DistAttnRuntime:
                     "The dsink reduction is skipped by default "
                     "since usually the training framework will handle it automatically. "
                     "However, under the scenarios w/o any framework mechanism to reduce parameters across cp ranks, "
-                    "you can set the env var `MAGI_ATTENTION_DSINK_ALL_REDUCE_OP` to `sum` "
+                    "you can set `DistAttnConfig.dsink_all_reduce_op` to `sum` "
                     "to let `magi_attention` apply reduction. Otherwise, you might need to reduce the dsink manually."
                     ""
                 )
