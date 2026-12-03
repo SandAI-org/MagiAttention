@@ -5435,6 +5435,111 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             )
         self.assertEqual(empty_fail_hdict, {})
 
+        # 9. PreStagedDescriptors cross-buffer and cross-plan binding checks (group_reduce & group_cast):
+        # passing descriptors uploaded by buf_a into buf_b, or descriptors from another TransferPlan
+        # (even of identical byte size), must raise RuntimeError before mutating epoch!
+        buf_a = grpcoll_buffer_mgr.get_symm_buffer(
+            self.process_group, GrpCollBufferName.GroupReduceDefault
+        ).native_buffer
+        buf_b = grpcoll_buffer_mgr.get_symm_buffer(
+            self.process_group, GrpCollBufferName.GroupCastQO
+        ).native_buffer
+        self.assertNotEqual(buf_a.buffer_instance_id, buf_b.buffer_instance_id)
+
+        self_in_per_rank = [[4] for _ in range(ws)]
+        self_out_per_rank = [[4] for _ in range(ws)]
+        self_dst_per_rank = [[r] for r in range(ws)]
+        self_srcs_per_rank = [[[r]] for r in range(ws)]
+        self_cast_dsts_per_rank = [[[r]] for r in range(ws)]
+        tb_512 = [4 * 2 * 64]
+
+        red_plan_1 = symm.compile_group_reduce_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=self_in_per_rank,
+            output_split_sizes_per_rank=self_out_per_rank,
+            dst_index_per_rank=self_dst_per_rank,
+            src_indices_per_rank=self_srcs_per_rank,
+            input_tb=tb_512,
+            comm_tb=tb_512,
+            output_tb=tb_512,
+        )
+        red_plan_2 = symm.compile_group_reduce_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=self_in_per_rank,
+            output_split_sizes_per_rank=self_out_per_rank,
+            dst_index_per_rank=self_dst_per_rank,
+            src_indices_per_rank=self_srcs_per_rank,
+            input_tb=tb_512,
+            comm_tb=tb_512,
+            output_tb=tb_512,
+        )
+        self.assertNotEqual(red_plan_1.plan_id, red_plan_2.plan_id)
+
+        staged_red_a1 = buf_a.upload_plan_descriptors(red_plan_1)
+        staged_red_a2 = buf_a.upload_plan_descriptors(red_plan_2)
+        self.assertEqual(staged_red_a1.total_bytes, staged_red_a2.total_bytes)
+
+        ep_a_before = buf_a.epoch
+        ep_b_before = buf_b.epoch
+        with self.assertRaisesRegex(RuntimeError, "SymmBuffer instance"):
+            buf_b.group_reduce(
+                inputs=[self_x],
+                plan=red_plan_1,
+                acc_reduce=False,
+                pre_staged_descriptors=staged_red_a1,
+            )
+        self.assertEqual(buf_b.epoch, ep_b_before)
+
+        with self.assertRaisesRegex(RuntimeError, "plan_id"):
+            buf_a.group_reduce(
+                inputs=[self_x],
+                plan=red_plan_1,
+                acc_reduce=False,
+                pre_staged_descriptors=staged_red_a2,
+            )
+        self.assertEqual(buf_a.epoch, ep_a_before)
+
+        cast_plan_1 = symm.compile_group_cast_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=self_in_per_rank,
+            output_split_sizes_per_rank=self_out_per_rank,
+            dst_indices_per_rank=self_cast_dsts_per_rank,
+            src_index_per_rank=self_dst_per_rank,
+            input_tb=tb_512,
+        )
+        cast_plan_2 = symm.compile_group_cast_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=self_in_per_rank,
+            output_split_sizes_per_rank=self_out_per_rank,
+            dst_indices_per_rank=self_cast_dsts_per_rank,
+            src_index_per_rank=self_dst_per_rank,
+            input_tb=tb_512,
+        )
+        staged_cast_a1 = buf_a.upload_plan_descriptors(cast_plan_1)
+        staged_cast_a2 = buf_a.upload_plan_descriptors(cast_plan_2)
+
+        with self.assertRaisesRegex(RuntimeError, "SymmBuffer instance"):
+            buf_b.group_cast(
+                inputs=[self_x],
+                plan=cast_plan_1,
+                force_sm_send=True,
+                pre_staged_descriptors=staged_cast_a1,
+            )
+        self.assertEqual(buf_b.epoch, ep_b_before)
+
+        with self.assertRaisesRegex(RuntimeError, "plan_id"):
+            buf_a.group_cast(
+                inputs=[self_x],
+                plan=cast_plan_1,
+                force_sm_send=True,
+                pre_staged_descriptors=staged_cast_a2,
+            )
+        self.assertEqual(buf_a.epoch, ep_a_before)
+
     def _execute_full_symm_reduce_suite(self) -> None:
         ws = self.world_size
         if self.rank == 0:

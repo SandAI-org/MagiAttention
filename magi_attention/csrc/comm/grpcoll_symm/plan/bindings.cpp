@@ -192,6 +192,7 @@ void register_plan(py::module_& m) {
 
   py::class_<TransferPlan>(m, "TransferPlan")
       .def_readonly("kind", &TransferPlan::kind)
+      .def_readonly("plan_id", &TransferPlan::plan_id)
       .def_readonly("rank", &TransferPlan::rank)
       .def_readonly("world_size", &TransferPlan::world_size)
       .def_readonly("num_groups", &TransferPlan::num_groups)

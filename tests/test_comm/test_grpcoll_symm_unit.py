@@ -570,6 +570,7 @@ class TestGrpCollSymmUnit(TestCase):
             src_index_per_rank=src_index,
             input_tb=[320],
         )
+        self.assertGreater(fused_plan.plan_id, 0)
         self.assertEqual(fused_plan.local_cast_layout.group_tb[0], 320)
         self.assertEqual(fused_plan.local_cast_layout.group_bytes[0], 4 * 320)
 
@@ -583,6 +584,7 @@ class TestGrpCollSymmUnit(TestCase):
             src_index_per_rank=src_index,
             input_tb=[192, 128],
         )
+        self.assertGreater(unequal_cast_plan.plan_id, fused_plan.plan_id)
         self.assertEqual(unequal_cast_plan.local_cast_layout.group_tb[0], 192)
         self.assertEqual(unequal_cast_plan.local_cast_layout.group_tb[1], 128)
 

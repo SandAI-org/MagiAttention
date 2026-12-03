@@ -144,9 +144,9 @@ def group_cast(
             only required and used when ``cast_lse`` is ``True``
 
             NOTE:
-                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors,
-                and for now we only support ``float32`` dtype for lse tensors (or ``float32`` / ``float64`` under
-                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
+                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
+                ``float32`` and ``float64`` are supported by the ``all2all_v`` backend and
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, while ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` supports ``float32``.
                 2. the shapes of input/output lse tensors must be 2D ``[seqlen, num_heads]`` under
                 ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` (or 3D ``[seqlen, num_heads, head_dim]`` / 2D ``[seqlen, num_heads]``
                 depending on backend), aligned with the token dimension of input/output tensors.
@@ -155,6 +155,9 @@ def group_cast(
                 until ``work.release(stream=...)`` is called after all consumer stream reads complete.
 
         kwargs: additional keyword arguments, varying from different implementations
+            (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
+            on ``async_op=True`` hot paths)
 
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
@@ -344,9 +347,10 @@ def group_reduce(
             - "lse": log-sum-exp weighted average reduction, with lse correction
 
             NOTE:
-                if reduce_op is "lse", the user is required to pass "input_lse" and "output_lse",
-                and we only support input/output with shape [seqlen, num_heads, head_dim]
-                while input_lse/output_lse with shape [seqlen, num_heads] for now
+                if reduce_op is "lse", the user is required to pass ``input_lse`` (and ``output_lse`` when
+                ``acc_reduce=True``; when ``acc_reduce=False`` under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``,
+                ``output_lse`` is optional and allocated automatically when omitted), with input/output shaped
+                ``[seqlen, num_heads, head_dim]`` and input_lse/output_lse shaped ``[seqlen, num_heads]``
 
         acc_reduce (bool): whether to accumulate the reduction to the given output buffer. Defaults to ``True``.
 
@@ -363,14 +367,17 @@ def group_reduce(
             only required and used if reduce_op is "lse"
 
             NOTE:
-                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors,
-                supporting ``float32`` dtype (or ``float32`` / ``float64`` under
-                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
+                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
+                ``float32`` and ``float64`` are supported by the ``all2all_v`` backend and
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, while ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` supports ``float32``.
                 2. the shapes of input/output lse tensors must be 2D ``[seqlen, num_heads]`` aligned with the token
                 and head dimensions of input/output tensors (with right-padded ``seqlen`` allowed when matching
                 right-padded ``input`` / ``output`` buffers under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
 
         kwargs: additional keyword arguments, varying from different implementations
+            (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
+            on ``async_op=True`` hot paths)
 
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function

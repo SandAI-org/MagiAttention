@@ -37,6 +37,82 @@
 
 namespace magi_attn_comm::grpcoll_symm {
 
+class SymmBuffer;
+
+// Opaque handle to immutable [chunk_tasks, reduce_splits, reduce_src_entries]
+// uploaded asynchronously onto the producing SymmBuffer's comm_stream(buf_idx_).
+// Bound to (buffer_instance_id, plan_id) so first-use GPU stream ordering on
+// comm_stream(buf_idx_) (-> ev_sent_ -> reduce_stream) and descriptor layout
+// integrity are enforced before window sizing or epoch advancement.
+class PreStagedDescriptors {
+ public:
+  const at::Tensor& buffer() const noexcept {
+    return buffer_;
+  }
+
+  uint64_t buffer_instance_id() const noexcept {
+    return buffer_instance_id_;
+  }
+
+  uint64_t plan_id() const noexcept {
+    return plan_id_;
+  }
+
+  int device_id() const noexcept {
+    return device_id_;
+  }
+
+  TransferPlanKind kind() const noexcept {
+    return kind_;
+  }
+
+  size_t tasks_bytes() const noexcept {
+    return tasks_bytes_;
+  }
+
+  size_t splits_bytes() const noexcept {
+    return splits_bytes_;
+  }
+
+  size_t entries_bytes() const noexcept {
+    return entries_bytes_;
+  }
+
+  size_t total_bytes() const noexcept {
+    return tasks_bytes_ + splits_bytes_ + entries_bytes_;
+  }
+
+ private:
+  friend class SymmBuffer;
+
+  PreStagedDescriptors(
+      at::Tensor buffer,
+      uint64_t buffer_instance_id,
+      uint64_t plan_id,
+      int device_id,
+      TransferPlanKind kind,
+      size_t tasks_bytes,
+      size_t splits_bytes,
+      size_t entries_bytes)
+      : buffer_(std::move(buffer)),
+        buffer_instance_id_(buffer_instance_id),
+        plan_id_(plan_id),
+        device_id_(device_id),
+        kind_(kind),
+        tasks_bytes_(tasks_bytes),
+        splits_bytes_(splits_bytes),
+        entries_bytes_(entries_bytes) {}
+
+  at::Tensor buffer_;
+  uint64_t buffer_instance_id_ = 0;
+  uint64_t plan_id_ = 0;
+  int device_id_ = -1;
+  TransferPlanKind kind_ = TransferPlanKind::kCast;
+  size_t tasks_bytes_ = 0;
+  size_t splits_bytes_ = 0;
+  size_t entries_bytes_ = 0;
+};
+
 // Owns per-named-buffer multi-slot state (epoch progression, zero-copy slot occupancy,
 // stream-0-safe release signaling, race-free pinned/device descriptor staging, and
 // monotonic symmetric data window sizing) on top of a shared SymmContext.
@@ -60,6 +136,10 @@ class SymmBuffer {
 
   int buf_idx() const noexcept {
     return buf_idx_;
+  }
+
+  uint64_t buffer_instance_id() const noexcept {
+    return buffer_instance_id_;
   }
 
   int num_slots() const noexcept {
@@ -88,12 +168,15 @@ class SymmBuffer {
   size_t ensure_capacity(size_t min_slot_bytes);
 
   // Packs immutable [chunk_tasks, reduce_splits, reduce_src_entries] into a pinned host
-  // buffer and asynchronously copies them into a 16B-aligned CUDA uint8 tensor on
-  // comm_stream(buf_idx_) for zero-copy, sync-free reuse across warmed epochs.
-  at::Tensor upload_plan_descriptors(const TransferPlan& plan);
+  // buffer and asynchronously copies them into a 16B-aligned CUDA uint8 tensor on this
+  // SymmBuffer's comm_stream(buf_idx_). First-use stream ordering relies on consuming the
+  // returned PreStagedDescriptors on this same SymmBuffer instance.
+  PreStagedDescriptors upload_plan_descriptors(const TransferPlan& plan);
 
   // Executes Phases A-I of symmetric group_cast and returns
-  // (outputs, output_lse, slot_idx, epoch, done_event).
+  // (outputs, output_lse, slot_idx, epoch, done_event). When pre_staged_descriptors is
+  // supplied, it must originate from upload_plan_descriptors(plan) on this SymmBuffer so
+  // first-use H2D ordering on comm_stream(buf_idx_) holds without extra cross-stream waits.
   CastReturnTuple group_cast(
       const std::vector<at::Tensor>& inputs,
       const TransferPlan& plan,
@@ -105,10 +188,12 @@ class SymmBuffer {
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
-      const std::optional<at::Tensor>& pre_staged_descriptors = std::nullopt);
+      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt);
 
   // Executes Phases A-I of dual-stream symmetric group_reduce across comm_stream and
-  // reduce_stream bridged by ev_sent_, returning (outputs, output_lse, done_event).
+  // reduce_stream bridged by ev_sent_, returning (outputs, output_lse, done_event). When
+  // pre_staged_descriptors is supplied, it must originate from upload_plan_descriptors(plan)
+  // on this SymmBuffer so comm_stream(buf_idx_) -> ev_sent_ -> reduce_stream orders H2D upload.
   ReduceReturnTuple group_reduce(
       const std::vector<at::Tensor>& inputs,
       const TransferPlan& plan,
@@ -122,7 +207,7 @@ class SymmBuffer {
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
-      const std::optional<at::Tensor>& pre_staged_descriptors = std::nullopt);
+      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt);
 
   // Releases a zero-copy receive slot on release_stream (including legacy NULL stream 0)
   // and pushes released_from = expected_epoch to all world_size - 1 remote peers.
@@ -171,6 +256,7 @@ class SymmBuffer {
   void release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream);
 
   std::shared_ptr<SymmContext> ctx_;
+  uint64_t buffer_instance_id_ = 0;
   int buf_idx_ = -1;
   int num_slots_ = 0;
   uint64_t epoch_ = 0;

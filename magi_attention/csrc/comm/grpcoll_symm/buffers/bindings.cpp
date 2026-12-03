@@ -30,10 +30,18 @@ namespace py = pybind11;
 namespace magi_attn_comm::grpcoll_symm {
 
 void register_buffers(py::module_& m) {
+  py::class_<PreStagedDescriptors>(m, "PreStagedDescriptors")
+      .def_property_readonly("buffer_instance_id", &PreStagedDescriptors::buffer_instance_id)
+      .def_property_readonly("plan_id", &PreStagedDescriptors::plan_id)
+      .def_property_readonly("device_id", &PreStagedDescriptors::device_id)
+      .def_property_readonly("kind", &PreStagedDescriptors::kind)
+      .def_property_readonly("total_bytes", &PreStagedDescriptors::total_bytes);
+
   py::class_<SymmBuffer, std::shared_ptr<SymmBuffer>>(m, "SymmBuffer")
       .def(py::init<std::shared_ptr<SymmContext>, int, int>(), py::arg("ctx"), py::arg("buf_idx"), py::arg("num_slots"))
       .def("destroy", &SymmBuffer::destroy)
       .def_property_readonly("is_destroyed", &SymmBuffer::is_destroyed)
+      .def_property_readonly("buffer_instance_id", &SymmBuffer::buffer_instance_id)
       .def_property_readonly("buf_idx", &SymmBuffer::buf_idx)
       .def_property_readonly("num_slots", &SymmBuffer::num_slots)
       .def_property_readonly("epoch", &SymmBuffer::epoch)

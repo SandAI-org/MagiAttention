@@ -19,6 +19,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -87,9 +88,15 @@ size_t compute_tensor_token_bytes(const at::Tensor& t) {
   return trailing_numel * elem_bytes;
 }
 
+uint64_t next_symm_buffer_instance_id() noexcept {
+  static std::atomic<uint64_t> counter{0};
+  return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 } // namespace
 
-SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_slots) : ctx_(std::move(ctx)), buf_idx_(buf_idx), num_slots_(num_slots) {
+SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_slots)
+    : ctx_(std::move(ctx)), buffer_instance_id_(next_symm_buffer_instance_id()), buf_idx_(buf_idx), num_slots_(num_slots) {
   SYMM_HOST_ASSERT(ctx_ != nullptr && !ctx_->is_closed(), "SymmBuffer requires an open non-null SymmContext");
   SYMM_HOST_ASSERT(buf_idx_ >= 0 && buf_idx_ < kNumBuffers, "buf_idx out of range [0, kNumBuffers)");
   SYMM_HOST_ASSERT(num_slots_ >= 1 && num_slots_ <= kMaxSlots, "num_slots out of range [1, kMaxSlots]");
@@ -301,7 +308,7 @@ size_t SymmBuffer::ensure_capacity(size_t min_slot_bytes) {
   return registered_win;
 }
 
-at::Tensor SymmBuffer::upload_plan_descriptors(const TransferPlan& plan) {
+PreStagedDescriptors SymmBuffer::upload_plan_descriptors(const TransferPlan& plan) {
   check_alive();
   const int dev_id = ctx_->device_id();
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_id));
@@ -311,6 +318,7 @@ at::Tensor SymmBuffer::upload_plan_descriptors(const TransferPlan& plan) {
   CUDA_RUNTIME_CHECK(cudaStreamIsCapturing(caller_stream.stream(), &capture_status));
   SYMM_HOST_ASSERT(capture_status == cudaStreamCaptureStatusNone, "grpcoll_symm upload_plan_descriptors does not support CUDA Graph stream capture");
 
+  SYMM_HOST_ASSERT(plan.plan_id != 0, "TransferPlan must be produced by compile_group_cast_plan or compile_group_reduce_plan");
   SYMM_HOST_ASSERT(plan.rank == ctx_->group_rank() && plan.world_size == ctx_->group_size(), "TransferPlan (rank, world_size) does not match SymmContext");
   SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<size_t>::max() / sizeof(ChunkTask), "chunk_tasks byte size overflow");
   SYMM_HOST_ASSERT(plan.reduce_splits.size() <= std::numeric_limits<size_t>::max() / sizeof(ReduceSplitDesc), "reduce_splits byte size overflow");
@@ -330,7 +338,7 @@ at::Tensor SymmBuffer::upload_plan_descriptors(const TransferPlan& plan) {
 
   const auto dev_opts = torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA, dev_id);
   if (total_bytes == 0) {
-    return at::empty({0}, dev_opts);
+    return PreStagedDescriptors(at::empty({0}, dev_opts), buffer_instance_id_, plan.plan_id, dev_id, plan.kind, tasks_bytes, splits_bytes, entries_bytes);
   }
 
   const auto host_opts = torch::TensorOptions().dtype(torch::kByte).device(torch::kCPU).pinned_memory(true);
@@ -354,7 +362,7 @@ at::Tensor SymmBuffer::upload_plan_descriptors(const TransferPlan& plan) {
   at::Tensor dev_buf = at::empty({static_cast<int64_t>(total_bytes)}, dev_opts);
   SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(dev_buf.data_ptr()) % kDataUnitBytes == 0, "Uploaded plan descriptor tensor must be 16-byte aligned");
   dev_buf.copy_(host_pinned, /*non_blocking=*/true);
-  return dev_buf;
+  return PreStagedDescriptors(std::move(dev_buf), buffer_instance_id_, plan.plan_id, dev_id, plan.kind, tasks_bytes, splits_bytes, entries_bytes);
 }
 
 size_t SymmBuffer::acquire_pinned_staging(size_t nbytes) {
@@ -387,8 +395,9 @@ size_t SymmBuffer::acquire_pinned_staging(size_t nbytes) {
     return *first_idle_idx;
   }
 
-  // All existing pinned staging buffers have an H2D DMA in flight; allocate a new
-  // pooled pinned buffer instead of blocking the host thread on cudaEventSynchronize.
+  // All existing pinned staging buffers have an H2D DMA in flight; reserve vector
+  // capacity up front so push_back is noexcept and cannot leak fresh.pinned_ptr.
+  pinned_staging_pool_.reserve(pinned_staging_pool_.size() + 1);
   const size_t new_cap = align_up(nbytes, kSlotAlignBytes);
   PinnedStagingBuffer fresh{};
   fresh.h2d_done_event = ctx_->acquire_event();
@@ -566,7 +575,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
     bool force_sm_send,
     std::optional<magi_attn_ext::KernelBarrier> kernel_barrier,
     int64_t debug_wait_timeout_ms,
-    const std::optional<at::Tensor>& pre_staged_descriptors) {
+    const std::optional<PreStagedDescriptors>& pre_staged_descriptors) {
   // ---------------------------------------------------------------------------
   // Phase A: Stream capture check & input/output/LSE/plan validation
   // ---------------------------------------------------------------------------
@@ -664,7 +673,18 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<size_t>::max() / sizeof(ChunkTask), "chunk_tasks byte size overflow");
   const size_t full_tasks_bytes = plan.chunk_tasks.size() * sizeof(ChunkTask);
   if (pre_staged_descriptors.has_value()) {
-    const at::Tensor& desc = *pre_staged_descriptors;
+    const PreStagedDescriptors& staged = *pre_staged_descriptors;
+    SYMM_HOST_ASSERT(
+        staged.buffer_instance_id() == buffer_instance_id_,
+        "pre_staged_descriptors belongs to SymmBuffer instance " + std::to_string(staged.buffer_instance_id()) + ", expected " + std::to_string(buffer_instance_id_));
+    SYMM_HOST_ASSERT(
+        staged.plan_id() != 0 && staged.plan_id() == plan.plan_id,
+        "pre_staged_descriptors plan_id (" + std::to_string(staged.plan_id()) + ") does not match TransferPlan plan_id (" + std::to_string(plan.plan_id) + ")");
+    SYMM_HOST_ASSERT(staged.kind() == plan.kind && staged.device_id() == dev_id, "pre_staged_descriptors kind or device_id does not match SymmBuffer::group_cast");
+    SYMM_HOST_ASSERT(
+        staged.tasks_bytes() == full_tasks_bytes && staged.splits_bytes() == 0 && staged.entries_bytes() == 0,
+        "pre_staged_descriptors section sizes do not match cast TransferPlan");
+    const at::Tensor& desc = staged.buffer();
     SYMM_HOST_ASSERT(desc.defined() && desc.is_cuda() && desc.get_device() == dev_id, "pre_staged_descriptors must be a defined CUDA tensor on SymmContext device");
     SYMM_HOST_ASSERT(desc.dim() == 1 && desc.scalar_type() == at::kByte && desc.is_contiguous(), "pre_staged_descriptors must be a 1D contiguous uint8 tensor");
     SYMM_HOST_ASSERT(
@@ -706,7 +726,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
     }
   }
   if (pre_staged_descriptors.has_value() && full_tasks_bytes > 0) {
-    pre_staged_descriptors->record_stream(comm_stream);
+    pre_staged_descriptors->buffer().record_stream(comm_stream);
   }
 
   std::vector<at::Tensor> result_outputs;
@@ -883,7 +903,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   } else {
     const ChunkTask* d_tasks = nullptr;
     if (pre_staged_descriptors.has_value()) {
-      d_tasks = full_tasks_bytes > 0 ? reinterpret_cast<const ChunkTask*>(pre_staged_descriptors->data_ptr()) : nullptr;
+      d_tasks = full_tasks_bytes > 0 ? reinterpret_cast<const ChunkTask*>(pre_staged_descriptors->buffer().data_ptr()) : nullptr;
     } else {
       d_tasks = static_cast<const ChunkTask*>(stage_descriptors(s, pinned_idx, plan.chunk_tasks.data(), full_tasks_bytes, raw_comm_stream));
     }
@@ -990,7 +1010,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
     bool force_sm_send,
     std::optional<magi_attn_ext::KernelBarrier> kernel_barrier,
     int64_t debug_wait_timeout_ms,
-    const std::optional<at::Tensor>& pre_staged_descriptors) {
+    const std::optional<PreStagedDescriptors>& pre_staged_descriptors) {
   // ---------------------------------------------------------------------------
   // Phase A: Stream capture check & input/output/LSE/comm_dtype/plan validation
   // ---------------------------------------------------------------------------
@@ -1149,7 +1169,18 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   const size_t expected_pre_staged_bytes = full_tasks_bytes + splits_bytes + entries_bytes;
 
   if (pre_staged_descriptors.has_value()) {
-    const at::Tensor& desc = *pre_staged_descriptors;
+    const PreStagedDescriptors& staged = *pre_staged_descriptors;
+    SYMM_HOST_ASSERT(
+        staged.buffer_instance_id() == buffer_instance_id_,
+        "pre_staged_descriptors belongs to SymmBuffer instance " + std::to_string(staged.buffer_instance_id()) + ", expected " + std::to_string(buffer_instance_id_));
+    SYMM_HOST_ASSERT(
+        staged.plan_id() != 0 && staged.plan_id() == plan.plan_id,
+        "pre_staged_descriptors plan_id (" + std::to_string(staged.plan_id()) + ") does not match TransferPlan plan_id (" + std::to_string(plan.plan_id) + ")");
+    SYMM_HOST_ASSERT(staged.kind() == plan.kind && staged.device_id() == dev_id, "pre_staged_descriptors kind or device_id does not match SymmBuffer::group_reduce");
+    SYMM_HOST_ASSERT(
+        staged.tasks_bytes() == full_tasks_bytes && staged.splits_bytes() == splits_bytes && staged.entries_bytes() == entries_bytes,
+        "pre_staged_descriptors section sizes do not match reduce TransferPlan");
+    const at::Tensor& desc = staged.buffer();
     SYMM_HOST_ASSERT(desc.defined() && desc.is_cuda() && desc.get_device() == dev_id, "pre_staged_descriptors must be a defined CUDA tensor on SymmContext device");
     SYMM_HOST_ASSERT(desc.dim() == 1 && desc.scalar_type() == at::kByte && desc.is_contiguous(), "pre_staged_descriptors must be a 1D contiguous uint8 tensor");
     SYMM_HOST_ASSERT(
@@ -1194,8 +1225,8 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   size_t pinned_idx = 0;
   if (pre_staged_descriptors.has_value()) {
     if (expected_pre_staged_bytes > 0) {
-      pre_staged_descriptors->record_stream(comm_stream);
-      pre_staged_descriptors->record_stream(reduce_stream);
+      pre_staged_descriptors->buffer().record_stream(comm_stream);
+      pre_staged_descriptors->buffer().record_stream(reduce_stream);
     }
   } else {
     reserve_descriptor_staging(s, total_desc_bytes, raw_comm_stream);
@@ -1301,7 +1332,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   // ---------------------------------------------------------------------------
   StagedReduceDescriptors staged_descs{};
   if (pre_staged_descriptors.has_value()) {
-    const auto* base = static_cast<const uint8_t*>(pre_staged_descriptors->data_ptr());
+    const auto* base = static_cast<const uint8_t*>(pre_staged_descriptors->buffer().data_ptr());
     staged_descs.d_tasks = (!use_ce && full_tasks_bytes > 0) ? reinterpret_cast<const ChunkTask*>(base) : nullptr;
     staged_descs.d_splits = splits_bytes > 0 ? reinterpret_cast<const ReduceSplitDesc*>(base + full_tasks_bytes) : nullptr;
     staged_descs.d_entries = entries_bytes > 0 ? reinterpret_cast<const ReduceSrcEntry*>(base + full_tasks_bytes + splits_bytes) : nullptr;
