@@ -25,9 +25,12 @@ import torch.distributed as dist
 __all__ = [
     "LoopbackTcpStoreMixin",
     "SymmCastRouteCase",
+    "SymmReduceRouteCase",
     "extract_nccl_comm_ptr",
     "strip_right_padded_output_splits",
+    "strip_right_padded_input_splits",
     "generate_symm_cast_route_cases",
+    "generate_symm_reduce_route_cases",
 ]
 
 
@@ -122,6 +125,19 @@ class SymmCastRouteCase:
     padded_output_seqlen_per_rank: list[int] | None = None
 
 
+@dataclass(frozen=True)
+class SymmReduceRouteCase:
+    """Deterministic per-rank routing descriptor for symmetric ``group_reduce`` testing across ``ws = 1..8``."""
+
+    name: str
+    world_size: int
+    input_split_sizes_per_rank: list[list[int]]
+    output_split_sizes_per_rank: list[list[int]]
+    dst_index_per_rank: list[list[int]]
+    src_indices_per_rank: list[list[list[int]]]
+    padded_input_seqlen_per_rank: list[int] | None = None
+
+
 def strip_right_padded_output_splits(
     output_split_sizes: list[int],
     src_index: list[int],
@@ -141,6 +157,27 @@ def strip_right_padded_output_splits(
             )
         end -= 1
     return list(output_split_sizes[:end]), list(src_index[:end])
+
+
+def strip_right_padded_input_splits(
+    input_split_sizes: list[int],
+    dst_index: list[int],
+    world_size: int,
+) -> tuple[list[int], list[int]]:
+    """Strip trailing ``(0, world_size)`` right-padding entries from ``group_reduce`` sender splits."""
+    if len(input_split_sizes) != len(dst_index):
+        raise ValueError(
+            f"Length mismatch: len(input_split_sizes)={len(input_split_sizes)} "
+            f"!= len(dst_index)={len(dst_index)}"
+        )
+    end = len(input_split_sizes)
+    while end > 0 and dst_index[end - 1] == world_size:
+        if input_split_sizes[end - 1] != 0:
+            raise ValueError(
+                "Right-padded dst_index == world_size requires input_split_size == 0"
+            )
+        end -= 1
+    return list(input_split_sizes[:end]), list(dst_index[:end])
 
 
 def _derive_receiver_tables(
@@ -332,6 +369,198 @@ def generate_symm_cast_route_cases(
             dst_indices_per_rank=[[list(d) for d in dl] for dl in mix_dsts],
             src_index_per_rank=pad_src,
             padded_output_seqlen_per_rank=pad_max_seqlen,
+        )
+    )
+
+    return cases
+
+
+def _derive_reduce_sender_tables(
+    world_size: int,
+    output_split_sizes_per_rank: list[list[int]],
+    src_indices_per_rank: list[list[list[int]]],
+    rng: random.Random,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Derive stable per-sender ``(input_split_sizes, dst_index)`` preserving per-``(src, owner)`` FIFO order."""
+    outgoing_by_src_and_dst: list[list[list[int]]] = [
+        [[] for _ in range(world_size)] for _ in range(world_size)
+    ]
+    for owner_rank in range(world_size):
+        out_splits = output_split_sizes_per_rank[owner_rank]
+        src_lists = src_indices_per_rank[owner_rank]
+        for split_sz, srcs in zip(out_splits, src_lists):
+            if split_sz <= 0:
+                continue
+            for src_rank in sorted(set(srcs)):
+                outgoing_by_src_and_dst[src_rank][owner_rank].append(split_sz)
+
+    input_split_sizes_per_rank: list[list[int]] = []
+    dst_index_per_rank: list[list[int]] = []
+    for src_rank in range(world_size):
+        cursors = [0] * world_size
+        active_dsts = [
+            d for d in range(world_size) if outgoing_by_src_and_dst[src_rank][d]
+        ]
+        in_splits: list[int] = []
+        dst_list: list[int] = []
+        while active_dsts:
+            chosen_dst = rng.choice(active_dsts)
+            idx = cursors[chosen_dst]
+            in_splits.append(outgoing_by_src_and_dst[src_rank][chosen_dst][idx])
+            dst_list.append(chosen_dst)
+            cursors[chosen_dst] = idx + 1
+            if cursors[chosen_dst] >= len(
+                outgoing_by_src_and_dst[src_rank][chosen_dst]
+            ):
+                active_dsts.remove(chosen_dst)
+        input_split_sizes_per_rank.append(in_splits)
+        dst_index_per_rank.append(dst_list)
+
+    return input_split_sizes_per_rank, dst_index_per_rank
+
+
+def generate_symm_reduce_route_cases(
+    world_size: int,
+    base_seed: int = 20260409,
+) -> list[SymmReduceRouteCase]:
+    """Build deterministic ``ws = 1..8`` ``group_reduce`` route cases across empty, coalesced, 0-src, and padded splits."""
+    if not (1 <= world_size <= 8):
+        raise ValueError(f"world_size must be in [1, 8], got {world_size}")
+
+    rng = random.Random(base_seed + 1013 * world_size)
+    cases: list[SymmReduceRouteCase] = []
+
+    # 1. All-empty splits across all ranks (0-source and 0-dest everywhere).
+    cases.append(
+        SymmReduceRouteCase(
+            name=f"ws{world_size}_all_empty",
+            world_size=world_size,
+            input_split_sizes_per_rank=[[] for _ in range(world_size)],
+            output_split_sizes_per_rank=[[] for _ in range(world_size)],
+            dst_index_per_rank=[[] for _ in range(world_size)],
+            src_indices_per_rank=[[] for _ in range(world_size)],
+        )
+    )
+
+    # 2. Adjacent same-owner splits with > 64 KiB payload to exercise interval coalescing and multi-chunk SM send.
+    coal_out: list[list[int]] = []
+    coal_srcs: list[list[list[int]]] = []
+    for r in range(world_size):
+        prev = (r - 1) % world_size
+        srcs_a = sorted({r, prev})
+        coal_out.append([140 + r * 3, 135 + r * 2, 16])
+        coal_srcs.append([srcs_a, srcs_a, [r]])
+    coal_in, coal_dst = _derive_reduce_sender_tables(
+        world_size, coal_out, coal_srcs, random.Random(base_seed + 19 * world_size)
+    )
+    cases.append(
+        SymmReduceRouteCase(
+            name=f"ws{world_size}_coalesced_multi_chunk",
+            world_size=world_size,
+            input_split_sizes_per_rank=coal_in,
+            output_split_sizes_per_rank=coal_out,
+            dst_index_per_rank=coal_dst,
+            src_indices_per_rank=coal_srcs,
+        )
+    )
+
+    # 3. Seeded mixed uncovered (0-source), zero-length, unicast, and multi-source splits.
+    mix_out: list[list[int]] = []
+    mix_srcs: list[list[list[int]]] = []
+    all_ranks = list(range(world_size))
+    for r in range(world_size):
+        r_out: list[int] = []
+        r_srcs: list[list[int]] = []
+        for s_idx in range(4):
+            if s_idx == 0:
+                fanin = min(world_size, rng.randint(1, max(1, min(4, world_size))))
+                chosen = sorted(rng.sample(all_ranks, fanin))
+                r_out.append(rng.randint(2, 9))
+                r_srcs.append(chosen)
+            elif s_idx == 1:
+                # Uncovered output split (0 sources, non-zero tokens).
+                r_out.append(rng.randint(1, 5))
+                r_srcs.append([])
+            elif s_idx == 2:
+                # Zero-token output split with non-empty source list.
+                r_out.append(0)
+                r_srcs.append([all_ranks[(r + 1) % world_size]])
+            else:
+                chosen = (
+                    all_ranks[:]
+                    if (r + s_idx) % 2 == 0
+                    else [all_ranks[(r + 2) % world_size]]
+                )
+                r_out.append(rng.randint(2, 11))
+                r_srcs.append(chosen)
+        mix_out.append(r_out)
+        mix_srcs.append(r_srcs)
+    mix_in, mix_dst = _derive_reduce_sender_tables(world_size, mix_out, mix_srcs, rng)
+    cases.append(
+        SymmReduceRouteCase(
+            name=f"ws{world_size}_seeded_mixed_unicast_multicast",
+            world_size=world_size,
+            input_split_sizes_per_rank=mix_in,
+            output_split_sizes_per_rank=mix_out,
+            dst_index_per_rank=mix_dst,
+            src_indices_per_rank=mix_srcs,
+        )
+    )
+
+    # 4. Asymmetric 0-sender rank and 0-owner (empty reduce_splits) rank.
+    asym_out: list[list[int]] = []
+    asym_srcs: list[list[list[int]]] = []
+    if world_size == 1:
+        asym_out.append([0, 6, 0])
+        asym_srcs.append([[0], [], [0]])
+    else:
+        sender_candidates = list(range(1, world_size))
+        for r in range(world_size):
+            if r == world_size - 1:
+                # 0-owner rank: owns 0 output tokens (reduce_splits is empty) while sending to peers.
+                asym_out.append([])
+                asym_srcs.append([])
+            elif r == 0:
+                # Rank 0 sends 0 tokens (excluded from sender_candidates) while owning reductions from peers.
+                asym_out.append([4, 3])
+                asym_srcs.append([sender_candidates, [world_size - 1]])
+            else:
+                asym_out.append([3 + r, 2])
+                asym_srcs.append([sorted({r, world_size - 1}), sender_candidates])
+    asym_in, asym_dst = _derive_reduce_sender_tables(
+        world_size, asym_out, asym_srcs, random.Random(base_seed + 37 * world_size)
+    )
+    cases.append(
+        SymmReduceRouteCase(
+            name=f"ws{world_size}_asymmetric_zero_sender_zero_owner",
+            world_size=world_size,
+            input_split_sizes_per_rank=asym_in,
+            output_split_sizes_per_rank=asym_out,
+            dst_index_per_rank=asym_dst,
+            src_indices_per_rank=asym_srcs,
+        )
+    )
+
+    # 5. Right-padded (0, world_size) input splits with padded max_input_seqlen.
+    pad_in: list[list[int]] = []
+    pad_dst: list[list[int]] = []
+    pad_max_in_seqlen: list[int] = []
+    for r in range(world_size):
+        pad_len = (r % 3) + 1
+        in_r = list(mix_in[r]) + [0] * pad_len
+        dst_r = list(mix_dst[r]) + [world_size] * pad_len
+        pad_in.append(in_r)
+        pad_dst.append(dst_r)
+        pad_max_in_seqlen.append(sum(mix_in[r]) + 6 + r)
+    cases.append(
+        SymmReduceRouteCase(
+            name=f"ws{world_size}_right_padded_max_input_seqlen",
+            world_size=world_size,
+            input_split_sizes_per_rank=pad_in,
+            output_split_sizes_per_rank=[list(x) for x in mix_out],
+            dst_index_per_rank=pad_dst,
+            src_indices_per_rank=[[list(s) for s in sl] for sl in mix_srcs],
+            padded_input_seqlen_per_rank=pad_max_in_seqlen,
         )
     )
 

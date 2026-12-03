@@ -950,10 +950,63 @@ class TestGrpCollSymmUnit(TestCase):
             )
         )
 
+        # Transposed group_reduce route matching, including right-padded (0, ws) sender entries.
+        red_in, red_out, red_dst, red_srcs = handle.snapshot_reduce_routing_tables()
+        self.assertEqual(red_in, out_splits)
+        self.assertEqual(red_out, in_splits)
+        self.assertEqual(red_dst, src_index)
+        self.assertEqual(red_srcs[0], orig_dst_rank0)
+        self.assertTrue(
+            handle.matches_local_reduce_route(
+                rank=0,
+                world_size=ws,
+                out_tokens=1,
+                in_splits=out_splits[0],
+                out_splits=in_splits[0],
+                dst_index=src_index[0],
+                src_indices=orig_dst_rank0,
+            )
+        )
+        self.assertTrue(
+            handle.matches_local_reduce_route(
+                rank=0,
+                world_size=ws,
+                out_tokens=1,
+                in_splits=list(out_splits[0]) + [0, 0],
+                out_splits=in_splits[0],
+                dst_index=list(src_index[0]) + [ws, ws],
+                src_indices=orig_dst_rank0,
+            )
+        )
+        # Non-zero right-padded split or non-tail ws entry must fail matches_local_reduce_route.
+        self.assertFalse(
+            handle.matches_local_reduce_route(
+                rank=0,
+                world_size=ws,
+                out_tokens=1,
+                in_splits=list(out_splits[0]) + [2],
+                out_splits=in_splits[0],
+                dst_index=list(src_index[0]) + [ws],
+                src_indices=orig_dst_rank0,
+            )
+        )
+        self.assertFalse(
+            handle.matches_local_reduce_route(
+                rank=0,
+                world_size=ws,
+                out_tokens=1,
+                in_splits=[0] + list(out_splits[0]),
+                out_splits=in_splits[0],
+                dst_index=[ws] + list(src_index[0]),
+                src_indices=orig_dst_rank0,
+            )
+        )
+
         # Mutating handle public lists in place must preserve snapshot_cast_routing_tables()
-        # and cause matches_local_cast_route() to return False cleanly (even if cleared).
+        # and cause both matches_local_cast_route() and matches_local_reduce_route() to return False.
         handle.dst_indices_per_rank[0][0].clear()
         self.assertEqual(handle.snapshot_cast_routing_tables()[2][0], orig_dst_rank0)
+        self.assertEqual(handle.snapshot_reduce_routing_tables()[3][0], orig_dst_rank0)
         self.assertFalse(
             handle.matches_local_cast_route(
                 rank=0,
@@ -963,6 +1016,17 @@ class TestGrpCollSymmUnit(TestCase):
                 out_splits=out_splits[0],
                 dst_indices=orig_dst_rank0,
                 src_index=src_index[0],
+            )
+        )
+        self.assertFalse(
+            handle.matches_local_reduce_route(
+                rank=0,
+                world_size=ws,
+                out_tokens=1,
+                in_splits=out_splits[0],
+                out_splits=in_splits[0],
+                dst_index=src_index[0],
+                src_indices=orig_dst_rank0,
             )
         )
         handle.dst_indices_per_rank.clear()
@@ -976,6 +1040,17 @@ class TestGrpCollSymmUnit(TestCase):
                 out_splits=out_splits[0],
                 dst_indices=orig_dst_rank0,
                 src_index=src_index[0],
+            )
+        )
+        self.assertFalse(
+            handle.matches_local_reduce_route(
+                rank=0,
+                world_size=ws,
+                out_tokens=1,
+                in_splits=out_splits[0],
+                out_splits=in_splits[0],
+                dst_index=src_index[0],
+                src_indices=orig_dst_rank0,
             )
         )
 
