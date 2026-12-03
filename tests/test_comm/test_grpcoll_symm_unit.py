@@ -934,6 +934,51 @@ class TestGrpCollSymmUnit(TestCase):
         self.assertEqual(handle.num_tokens, 1)
         self.assertEqual(handle.num_recv_tokens, sum(out_splits[0]))
 
+        # Mutating caller lists after construction must not affect the handle or its snapshot.
+        orig_dst_rank0 = [list(d) for d in handle.dst_indices_per_rank[0]]
+        dst_indices[0][0].clear()
+        self.assertEqual(handle.dst_indices_per_rank[0], orig_dst_rank0)
+        self.assertTrue(
+            handle.matches_local_cast_route(
+                rank=0,
+                world_size=ws,
+                num_tokens=1,
+                in_splits=in_splits[0],
+                out_splits=out_splits[0],
+                dst_indices=orig_dst_rank0,
+                src_index=src_index[0],
+            )
+        )
+
+        # Mutating handle public lists in place must preserve snapshot_cast_routing_tables()
+        # and cause matches_local_cast_route() to return False cleanly (even if cleared).
+        handle.dst_indices_per_rank[0][0].clear()
+        self.assertEqual(handle.snapshot_cast_routing_tables()[2][0], orig_dst_rank0)
+        self.assertFalse(
+            handle.matches_local_cast_route(
+                rank=0,
+                world_size=ws,
+                num_tokens=1,
+                in_splits=in_splits[0],
+                out_splits=out_splits[0],
+                dst_indices=orig_dst_rank0,
+                src_index=src_index[0],
+            )
+        )
+        handle.dst_indices_per_rank.clear()
+        self.assertEqual(handle.world_size, ws)
+        self.assertFalse(
+            handle.matches_local_cast_route(
+                rank=0,
+                world_size=ws,
+                num_tokens=1,
+                in_splits=in_splits[0],
+                out_splits=out_splits[0],
+                dst_indices=orig_dst_rank0,
+                src_index=src_index[0],
+            )
+        )
+
         with self.assertRaises(ValueError):
             GrpCollSymmHandle(
                 num_tokens=-1,

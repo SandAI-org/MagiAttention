@@ -260,9 +260,15 @@ class GrpCollSymmHandle(GrpCollHandle):
         """Check whether the immutable route snapshot and fields match the supplied local cast route."""
         in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
         if (
-            len(in_snap) != world_size
+            rank < 0
+            or rank >= world_size
+            or len(in_snap) != world_size
             or self._num_tokens_snapshot != num_tokens
             or self.num_tokens != num_tokens
+            or len(self.input_split_sizes_per_rank) != world_size
+            or len(self.output_split_sizes_per_rank) != world_size
+            or len(self.dst_indices_per_rank) != world_size
+            or len(self.src_index_per_rank) != world_size
         ):
             return False
         if (

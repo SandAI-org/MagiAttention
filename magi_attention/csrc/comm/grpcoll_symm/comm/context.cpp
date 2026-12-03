@@ -766,7 +766,6 @@ void SymmContext::deregister_data_window(int buf_idx) {
 uint64_t SymmContext::attach_buffer(int buf_idx, int num_slots) {
   check_open();
   check_buf_idx(buf_idx);
-  SYMM_HOST_ASSERT(num_slots >= 1 && num_slots <= kMaxSlots, "num_slots out of range [1, kMaxSlots]");
   const size_t idx = static_cast<size_t>(buf_idx);
   SYMM_HOST_ASSERT(!buffer_attached_[idx], "A SymmBuffer is already attached to SymmContext for buf_idx=" + std::to_string(buf_idx));
   if (retired_epoch_[idx] > 0) {
