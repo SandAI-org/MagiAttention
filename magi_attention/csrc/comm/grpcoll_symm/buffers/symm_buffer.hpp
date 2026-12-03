@@ -46,10 +46,6 @@ class SymmBuffer;
 // integrity are enforced before window sizing or epoch advancement.
 class PreStagedDescriptors {
  public:
-  const at::Tensor& buffer() const noexcept {
-    return buffer_;
-  }
-
   uint64_t buffer_instance_id() const noexcept {
     return buffer_instance_id_;
   }
@@ -84,6 +80,10 @@ class PreStagedDescriptors {
 
  private:
   friend class SymmBuffer;
+
+  const at::Tensor& buffer() const noexcept {
+    return buffer_;
+  }
 
   PreStagedDescriptors(
       at::Tensor buffer,
