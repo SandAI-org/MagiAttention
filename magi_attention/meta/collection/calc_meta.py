@@ -21,6 +21,7 @@ from magi_attention import env
 from magi_attention.common import AttnRanges
 from magi_attention.common.enum import MagiAttentionKernelBackend
 from magi_attention.common.range import AttnRange
+from magi_attention.common.range_merge import merge_ranges
 from magi_attention.utils import (
     format_dict_field,
     format_list_field,
@@ -174,8 +175,6 @@ class AttnArg:
 
         if env.general.is_range_merge_enable():
             # lazy import to avoid circular import
-            from magi_attention.functional.ffa_utils import merge_ranges
-
             # merge q_ranges to reduce the number of unique ranges
             (
                 merge_q_ranges,
@@ -257,8 +256,6 @@ class AttnArg:
 
         if env.general.is_range_merge_enable():
             # lazy import to avoid circular import
-            from magi_attention.functional.ffa_utils import merge_ranges
-
             # merge k_ranges to reduce the number of unique ranges
             (
                 merge_k_ranges,

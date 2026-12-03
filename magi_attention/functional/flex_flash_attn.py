@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import torch
-from packaging import version
 
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta
@@ -21,17 +20,23 @@ from magi_attention.common.enum import AttnSinkLayout, MagiAttentionKernelBacken
 from magi_attention.common.ranges import AttnRanges
 from magi_attention.meta.collection.calc_meta import FA4AttnArg
 from magi_attention.utils import nvtx
-from magi_attention.utils.sparse_utils import invert_index_sparse_indices
+from magi_attention.utils.arch import is_blackwell
 
 from ._flex_flash_attn_jit import _snapshot_env, get_ffa_jit_mod
 from .fa4 import fa4_bwd, fa4_fwd
 from .ffa_utils import (
     FFARanges,
+    contiguous_ffa_inputs,
     maybe_profile_ffa_ctx,
+    prepare_ffa_bwd_buffers,
+    prepare_ffa_fwd_buffers,
     prepare_ffa_ranges,
+    prepare_index_sparse_bwd,
     profile_mode,
     sparse_ffa_flags,
     start_ffa_prepare_event,
+    torch_custom_op,
+    torch_register_fake,
     validate_block_sparse,
     validate_bwd_layout,
     validate_bwd_schedule,
@@ -40,48 +45,16 @@ from .ffa_utils import (
     validate_index_sparse,
 )
 
-# copied from https://github.com/Dao-AILab/flash-attention/blob/v2.8.2/flash_attn/flash_attn_interface.py#L56-73
-is_torch_compile_supported = version.parse(torch.__version__) >= version.parse("2.4.0")
-if is_torch_compile_supported:
-    _torch_custom_op_wrapper = torch.library.custom_op
-    _torch_register_fake_wrapper = torch.library.register_fake
-else:
-
-    def noop_custom_op_wrapper(
-        name, fn=None, /, *, mutates_args, device_types=None, schema=None
-    ):
-        def wrap(func):
-            return func
-
-        if fn is None:
-            return wrap
-        return fn
-
-    def noop_register_fake_wrapper(op, fn=None, /, *, lib=None, _stacklevel=1):
-        def wrap(func):
-            return func
-
-        if fn is None:
-            return wrap
-        return fn
-
-    _torch_custom_op_wrapper = noop_custom_op_wrapper
-    _torch_register_fake_wrapper = noop_register_fake_wrapper
-
 # sparse_k_block_size is a compile-time constant for JIT kernel selection.
 # Passed via module-level var to avoid adding it to the custom_op schema
 # (PyTorch custom_op has issues with extra int params shifting mutated tensor indices).
 _ffa_sparse_k_block_size: int = 1
 
 
-def maybe_contiguous(x: torch.Tensor) -> torch.Tensor:
-    return x.contiguous() if x is not None and x.stride(-1) != 1 else x
-
-
 # -------------------       ffa forward   ------------------- #
 
 
-@_torch_custom_op_wrapper(
+@torch_custom_op(
     "flex_flash_attn::_flex_flash_attn_forward_compilable",
     # NOTE: had better NOT use "out" in args since it is a reserved special arg for torch.compile
     mutates_args=("out_", "lse", "max_logits"),
@@ -178,7 +151,7 @@ def _flex_flash_attn_forward_compilable(
     )
 
 
-@_torch_register_fake_wrapper("flex_flash_attn::_flex_flash_attn_forward_compilable")
+@torch_register_fake("flex_flash_attn::_flex_flash_attn_forward_compilable")
 def _flex_flash_attn_forward_compilable_fake(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -251,44 +224,18 @@ def _flex_flash_attn_forward(
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     start_ffa_prepare_event("fwd_prepare")
 
-    # make all input tensors contiguous before initializing output buffers
-    q, k, v, sink, q_ranges, k_ranges = [
-        maybe_contiguous(x) for x in (q, k, v, sink, q_ranges, k_ranges)
-    ]
-
-    out = (
-        torch.empty_like(
-            q,
-            dtype=out_type
-            or (q.dtype if disable_fwd_atomic_reduction else torch.float32),
-            device=q.device,
-        )
-        if out is None
-        else out
+    q, k, v, sink, q_ranges, k_ranges = contiguous_ffa_inputs(
+        q, k, v, sink, q_ranges, k_ranges
     )
-    lse = (
-        torch.full(
-            (q.size(0), q.size(1)),
-            fill_value=float("-inf"),
-            dtype=torch.float32,
-            device=q.device,
-        )
-        if lse is None
-        else lse
+    out, lse, max_logits = prepare_ffa_fwd_buffers(
+        q,
+        out=out,
+        lse=lse,
+        max_logits=max_logits,
+        out_type=out_type,
+        disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
+        return_max_logits=return_max_logits,
     )
-    if return_max_logits and max_logits is None:
-        max_logits = torch.full(
-            (q.size(1),),
-            fill_value=float("-inf"),
-            dtype=torch.float32,
-            device=q.device,
-        )
-    if return_max_logits:
-        assert q.size(1) <= 128, (
-            f"num_qheads ({q.size(1)}) must be <= 128 because the epilogue shmem "
-            "for max_logits reduction is fixed at 128 in C++ code. You can increase "
-            "the shmem size by increasing the `smem_max_logits` in `epilogue_fwd.hpp`."
-        )
 
     if ref_block_size is not None:
         kblock_m, kblock_n = ref_block_size
@@ -341,7 +288,7 @@ def _flex_flash_attn_forward(
 # -------------------       ffa backward   ------------------- #
 
 
-@_torch_custom_op_wrapper(
+@torch_custom_op(
     "flex_flash_attn::_flex_flash_attn_backward_compilable",
     mutates_args=("dq", "dk", "dv", "dsink"),
     device_types="cuda",
@@ -456,7 +403,7 @@ def _flex_flash_attn_backward_compilable(
     )
 
 
-@_torch_register_fake_wrapper("flex_flash_attn::_flex_flash_attn_backward_compilable")
+@torch_register_fake("flex_flash_attn::_flex_flash_attn_backward_compilable")
 def _flex_flash_attn_backward_compilable_fake(
     dout: torch.Tensor,
     q: torch.Tensor,
@@ -539,72 +486,61 @@ def _flex_flash_attn_backward(
     sparse_k_block_size: int = 1,
     dlse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    start_ffa_prepare_event("bwd_prepare")
-
-    # make all input tensors contiguous before initializing output buffers
-    # NOTE: in backward, torch.compiler allows neither making nor checking contiguity
-    # so we just skip here, but check inside the kernel
-    if not torch.compiler.is_compiling():
-        dout, q, k, v, sink, out, q_ranges, k_ranges, merge_k_ranges, bwd_kq_map = [
-            maybe_contiguous(x)
-            for x in (
-                dout,
-                q,
-                k,
-                v,
-                sink,
-                out,
-                q_ranges,
-                k_ranges,
-                merge_k_ranges,
-                bwd_kq_map,
-            )
-        ]
-
-    # InnerLoopK + disable_bwd_dq_atomic_reduction: dQ is outer, epilogue uses per-element
-    # direct store (one CTA per Q block) → empty_like is safe, no zero-init needed.
-    # Otherwise dQ is inner → mainloop uses TMA_REDUCE_ADD → must be zeros.
-    dq = (
-        (
-            torch.empty_like(q, dtype=dq_type or q.dtype)
-            if disable_bwd_dq_atomic_reduction and bwd_inner_loop_k
-            else torch.zeros_like(q, dtype=dq_type or torch.float32)
+    if (
+        range_merge
+        and merge_k_ranges is None
+        and bwd_kq_map is None
+        and bwd_unique_count is None
+    ):
+        ranges = prepare_ffa_ranges(
+            q_ranges,
+            k_ranges,
+            attn_type_map,
+            merge=True,
+            outer_q=bwd_inner_loop_k,
+            profile_label="bwd_range_merge",
         )
-        if dq is None
-        else dq
-    )
+        (
+            q_ranges,
+            k_ranges,
+            attn_type_map,
+            merge_k_ranges,
+            bwd_kq_map,
+            bwd_unique_count,
+        ) = ranges
 
-    clear_dkv = dk is None and dv is None
-    kv_covered_mask = None
-    if clear_dkv:
-        # skip clear dk and dv if no reduction
-        if disable_bwd_dkv_atomic_reduction:
-            if index_sparse and index_sparse_indices is not None:
-                dk = torch.empty_like(k, dtype=dk_type or k.dtype)
-                dv = torch.empty_like(v, dtype=dv_type or v.dtype)
-                # Coverage mask based on K-block structure: a block is covered
-                # when it has >= 1 valid Q entry (inverted index value >= 0).
-                total_k = k.size(0)
-                num_k_blocks = index_sparse_indices.size(0)
-                kbs_eff = total_k // num_k_blocks
-                per_block_covered = (
-                    index_sparse_indices.reshape(num_k_blocks, -1) >= 0
-                ).any(dim=1)
-                kv_covered_mask = per_block_covered.repeat_interleave(kbs_eff)
-            else:
-                dk = torch.empty_like(k, dtype=dk_type or k.dtype)
-                dv = torch.empty_like(v, dtype=dv_type or v.dtype)
-        else:
-            dk = torch.zeros_like(k, dtype=dk_type or torch.float32)
-            dv = torch.zeros_like(v, dtype=dv_type or torch.float32)
-    else:
-        dk = dk
-        dv = dv
-
-    dsink = (
-        (torch.zeros_like(sink, dtype=torch.float32) if dsink is None else dsink)
-        if sink is not None
-        else None
+    start_ffa_prepare_event("bwd_prepare")
+    # The compiled backward validates strides in the kernel.
+    if not torch.compiler.is_compiling():
+        (
+            dout,
+            q,
+            k,
+            v,
+            sink,
+            out,
+            q_ranges,
+            k_ranges,
+            merge_k_ranges,
+            bwd_kq_map,
+        ) = contiguous_ffa_inputs(
+            dout, q, k, v, sink, out, q_ranges, k_ranges, merge_k_ranges, bwd_kq_map
+        )
+    dq, dk, dv, dsink, kv_covered_mask = prepare_ffa_bwd_buffers(
+        q,
+        k,
+        v,
+        sink=sink,
+        dq=dq,
+        dk=dk,
+        dv=dv,
+        dsink=dsink,
+        dq_type=dq_type,
+        dk_type=dk_type,
+        dv_type=dv_type,
+        direct_dq=disable_bwd_dq_atomic_reduction and bwd_inner_loop_k,
+        direct_dkv=disable_bwd_dkv_atomic_reduction,
+        inverted_indices=index_sparse_indices if index_sparse else None,
     )
 
     # NOTE: we can not directly compile `_flex_flash_attn_backward`
@@ -653,6 +589,87 @@ def _flex_flash_attn_backward(
     )
 
     return dq, dk, dv, dsink
+
+
+@torch.no_grad
+def flex_flash_attn_range_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor,
+    q_ranges: torch.Tensor,
+    k_ranges: torch.Tensor,
+    sink: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Return FP32 gradients for full-attention ranges using the supplied output and LSE.
+
+    Args:
+        q (torch.Tensor): Query tensor of shape ``[Sq, Hq, D]``.
+        k (torch.Tensor): Key tensor of shape ``[Sk, Hkv, D]``.
+        v (torch.Tensor): Value tensor of shape ``[Sk, Hkv, Dv]``.
+        out (torch.Tensor): Final attention output, which may include other KV partials.
+        lse (torch.Tensor): Log-sum-exp of the final attention output.
+        dout (torch.Tensor): Gradient of the final attention output.
+        q_ranges (torch.Tensor): Query intervals of shape ``[N, 2]``.
+        k_ranges (torch.Tensor): Key intervals paired row by row with ``q_ranges``.
+        sink (torch.Tensor, optional): Sink logits of shape ``[num_sinks, Hq]``.
+        softmax_scale (float, optional): Score scale. Defaults to ``1 / sqrt(D)``.
+
+    Returns:
+        tuple: Gradients for Q, K, V and the optional sink.
+    """
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    if is_blackwell(q.device):
+        # CuTeDSL is only needed on this device path.
+        from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_bwd
+
+        return _flex_flash_attn_bwd(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            lse=lse,
+            dout=dout,
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            sink=sink,
+            softmax_scale=softmax_scale,
+            dq_type=torch.float32,
+            dk_type=torch.float32,
+            dv_type=torch.float32,
+        )
+
+    return _flex_flash_attn_backward(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        lse=lse,
+        dout=dout,
+        q_ranges=q_ranges,
+        k_ranges=k_ranges,
+        attn_type_map=None,
+        sink=None if sink is None else sink.float(),
+        sink_layout="sh",
+        dq=None,
+        dk=None,
+        dv=None,
+        dsink=None,
+        softmax_scale=softmax_scale,
+        softcap=0.0,
+        dq_type=torch.float32,
+        dk_type=torch.float32,
+        dv_type=torch.float32,
+        disable_bwd_dkv_atomic_reduction=False,
+        disable_bwd_dq_atomic_reduction=False,
+        deterministic=False,
+        range_merge=True,
+    )
 
 
 # -------------------       ffa autograd   ------------------- #
@@ -805,36 +822,21 @@ class FlexFlashAttnFunc(torch.autograd.Function):
 
         if not lse_requires_grad:
             ctx.mark_non_differentiable(lse)
-        if bwd_q_ranges is not None:
-            q_ranges, k_ranges, attn_type_map = (
-                bwd_q_ranges,
-                bwd_k_ranges,
-                bwd_attn_type_map,
-            )
-        save_merge_info = (
-            bwd_q_ranges is None and bwd_inner_loop_k is True and range_merge
-        )
-
-        tensors_to_save = [
-            # 1. Base Tensors
+        ctx.save_for_backward(
             q,
             k,
             v,
             sink,
             out,
             lse,
-            # 2. Range Merge Tensors
-            q_ranges if not save_merge_info else fwd_ranges.q,
-            k_ranges if not save_merge_info else fwd_ranges.k,
-            attn_type_map if not save_merge_info else fwd_ranges.mask,
-            fwd_ranges.outer if save_merge_info else None,
-            fwd_ranges.mapping if save_merge_info else None,
-            fwd_ranges.unique_count if save_merge_info else None,
-            # 3. IndexSparse Tensors
+            *FlexFlashAttnFunc._prepare_bwd_range_tensors(
+                forward=FFARanges(q_ranges, k_ranges, attn_type_map),
+                backward=FFARanges(bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map),
+                prepared_forward=fwd_ranges,
+                inner_loop_k=bwd_inner_loop_k,
+            ),
             index_sparse_indices if index_sparse else None,
-        ]
-
-        ctx.save_for_backward(*tensors_to_save)
+        )
 
         ctx.sink_layout = sink_layout
         ctx.softmax_scale = softmax_scale
@@ -855,6 +857,22 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         ctx.cat_gqa = cat_gqa
 
         return out, lse, max_logits
+
+    @staticmethod
+    def _prepare_bwd_range_tensors(
+        *,
+        forward: FFARanges,
+        backward: FFARanges,
+        prepared_forward: FFARanges,
+        inner_loop_k: bool | None,
+    ) -> FFARanges:
+        """Keep the explicit backward ranges or reuse the prepared Q-ordered ranges."""
+        if backward.q is not None:
+            return backward
+        if inner_loop_k and prepared_forward.outer is not None:
+            return prepared_forward
+
+        return forward
 
     @staticmethod
     def backward(
@@ -913,58 +931,17 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         if dout is None:
             dout = torch.zeros_like(out)
 
+        inner_indices_cnt = ctx.inner_indices_cnt
         if ctx.index_sparse:
-            bwd_ranges = FFARanges(None, None, None)
-
-            if not bwd_inner_loop_k:
-                # IndexSparse BWD InnerLoopQ: outer=K block, inner=Q from inner_indices
-                _loopq_kbs = ctx.sparse_k_block_size
-                nhk = k.size(1)
-                seqlen_k = v.size(0)
-
-                if _loopq_kbs > 1 and nhk != 1:
-                    raise NotImplementedError(
-                        f"IndexSparse BWD InnerLoopQ with sparse_k_block_size>1 requires nhk=1, "
-                        f"got nhk={nhk}. NHK>1 + kbs>1 has a flat-layout mismatch (P8-BUG-NHK)."
-                    )
-
-                # NOTE: invert_index_sparse_indices contains a GPU→CPU sync
-                # (counts.max().item()) to determine the padded inner_topk.
-                # This is acceptable for now as the inversion is O(nnz) and the
-                # sync cost is amortized by the BWD kernel runtime.
-                _inner_indices, _inner_topk = invert_index_sparse_indices(
-                    index_sparse_indices,
-                    seqlen_k=seqlen_k,
-                    sparse_k_block_size=_loopq_kbs,
-                    pad_multiple=64,
-                )
-                index_sparse_indices = _inner_indices.contiguous()
-                ctx.inner_indices_cnt = _inner_topk
-
-            # else: IndexSparse BWD InnerLoopK — use forward's topk_indices directly
-        elif merge_q_ranges is not None:
-            # InnerLoopK can reuse forward's Q-ordered merge for an unchanged mask.
-            bwd_ranges = FFARanges(
-                q_ranges,
-                k_ranges,
-                attn_type_map,
-                merge_q_ranges,
-                fwd_qk_map,
-                fwd_unique_count,
+            assert index_sparse_indices is not None
+            index_sparse_indices, inner_indices_cnt = prepare_index_sparse_bwd(
+                index_sparse_indices,
+                inner_loop_k=bwd_inner_loop_k,
+                inner_indices_cnt=inner_indices_cnt,
+                num_kv_heads=k.size(1),
+                seqlen_k=v.size(0),
+                sparse_k_block_size=ctx.sparse_k_block_size,
             )
-        else:
-            bwd_ranges = prepare_ffa_ranges(
-                q_ranges,
-                k_ranges,
-                attn_type_map,
-                merge=ctx.range_merge,
-                outer_q=bwd_inner_loop_k,
-                profile_label="bwd_range_merge",
-            )
-
-        if not torch.compiler.is_compiling():
-            global _ffa_sparse_k_block_size
-            _ffa_sparse_k_block_size = ctx.sparse_k_block_size
 
         dq, dk, dv, dsink = _flex_flash_attn_backward(
             dout=dout,
@@ -979,9 +956,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dk=None,
             dv=None,
             dsink=None,
-            q_ranges=bwd_ranges.q,
-            k_ranges=bwd_ranges.k,
-            attn_type_map=bwd_ranges.mask,
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            attn_type_map=attn_type_map,
             softmax_scale=ctx.softmax_scale,
             softcap=ctx.softcap,
             dq_type=q.dtype if ctx.disable_bwd_dq_atomic_reduction else torch.float32,
@@ -991,17 +968,17 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             disable_bwd_dq_atomic_reduction=ctx.disable_bwd_dq_atomic_reduction,
             deterministic=ctx.deterministic,
             sm_margin=ctx.sm_margin,
-            range_merge=bwd_ranges.outer is not None,
-            merge_k_ranges=bwd_ranges.outer,
-            bwd_kq_map=bwd_ranges.mapping,
-            bwd_unique_count=bwd_ranges.unique_count,
+            range_merge=ctx.range_merge and not ctx.index_sparse,
+            merge_k_ranges=merge_q_ranges,
+            bwd_kq_map=fwd_qk_map,
+            bwd_unique_count=fwd_unique_count,
             bwd_inner_loop_k=bwd_inner_loop_k,
             pack_gqa=ctx.pack_gqa,
             cat_gqa=ctx.cat_gqa,
             block_sparse=ctx.block_sparse,
             index_sparse=ctx.index_sparse,
             index_sparse_indices=index_sparse_indices,
-            inner_indices_cnt=ctx.inner_indices_cnt,
+            inner_indices_cnt=inner_indices_cnt,
             sparse_k_block_size=ctx.sparse_k_block_size,
             dlse=dlse,
         )

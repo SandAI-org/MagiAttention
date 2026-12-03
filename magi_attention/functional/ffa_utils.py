@@ -19,9 +19,12 @@ from contextlib import contextmanager
 from typing import NamedTuple
 
 import torch
+from packaging import version
 
+from magi_attention.common.range_merge import merge_ranges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
 from magi_attention.meta.collection.calc_meta import check_fa4_installation
+from magi_attention.utils.sparse_utils import invert_index_sparse_indices
 
 try:
     from magi_attention import magi_attn_ext  # type: ignore[attr-defined]
@@ -38,121 +41,37 @@ if profile_mode:
     ), "magi_attn_ext must be installed when profile mode is enabled."
 
 
+# copied from https://github.com/Dao-AILab/flash-attention/blob/v2.8.2/flash_attn/flash_attn_interface.py#L56-73
+is_torch_compile_supported = version.parse(torch.__version__) >= version.parse("2.4.0")
+if is_torch_compile_supported:
+    torch_custom_op = torch.library.custom_op
+    torch_register_fake = torch.library.register_fake
+else:
+
+    def noop_custom_op_wrapper(
+        name, fn=None, /, *, mutates_args, device_types=None, schema=None
+    ):
+        def wrap(func):
+            return func
+
+        if fn is None:
+            return wrap
+        return fn
+
+    def noop_register_fake_wrapper(op, fn=None, /, *, lib=None, _stacklevel=1):
+        def wrap(func):
+            return func
+
+        if fn is None:
+            return wrap
+        return fn
+
+    torch_custom_op = noop_custom_op_wrapper
+    torch_register_fake = noop_register_fake_wrapper
+
 # ---------------------------------------------------------------------------
 # Range preparation
 # ---------------------------------------------------------------------------
-
-
-def merge_ranges(
-    outer_ranges: torch.Tensor,
-    inner_ranges: torch.Tensor,
-    attn_type_map: torch.Tensor | None,
-) -> tuple[
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor,
-    torch.Tensor | None,
-    torch.Tensor,
-    torch.Tensor,
-]:
-    """Sorts and deduplicates range tensors that represent Q-K attention block pairs.
-
-    Args:
-        outer_ranges (torch.Tensor): A tensor of shape `[num_ranges, 2]`,
-            representing the outer ranges (e.g., Q-block ranges).
-        inner_ranges (torch.Tensor): A tensor of shape `[num_ranges, 2]`,
-            where each row is paired with the corresponding row in
-            `outer_ranges`, representing the inner ranges (e.g., K-block ranges).
-        attn_type_map (torch.Tensor): A tensor of shape `[num_ranges]`,
-            representing the attn_type of each range.
-
-    Returns:
-        tuple: Merged ranges, the reordered range pairs and type map,
-            the range map and the unique count.
-        - merge_outer_ranges (torch.Tensor): The consecutive and unique ranges
-          extracted from `outer_ranges`. Shape: `[num_ranges, 2]`.
-        - sorted_outer_ranges (torch.Tensor): The original `outer_ranges` tensor
-          after being sorted. Shape: `[num_ranges, 2]`.
-        - sorted_inner_ranges (torch.Tensor): The original `inner_ranges` tensor,
-          reordered to match the sorting of `outer_ranges`. Shape: `[num_ranges, 2]`.
-        - sorted_attn_type_map (torch.Tensor | None): Mask types in sorted order.
-        - range_map (torch.Tensor): The inverse index map. A tensor of shape
-          `[num_ranges]`, where the value `range_map[i]` is the index of
-          `sorted_outer_ranges[i]` in the `merge_outer_ranges` tensor.
-        - unique_count (torch.Tensor): A scalar tensor containing a single
-          integer, representing the number of unique ranges in `merge_outer_ranges`.
-
-    Example:
-        >>> outer_ranges = torch.tensor([[20, 30], [10, 20], [10, 20], [20, 30]], device='cuda', type=torch.int32)
-        >>> inner_ranges = torch.tensor([[100, 110], [120, 130], [140, 150], [160, 170]], device='cuda', type=torch.int32)
-        >>> attn_type_map = torch.tensor([0, 1, 0, 0], device='cuda', type=torch.int32)
-        >>> (
-        ...     merge_outer_ranges,
-        ...     sorted_outer_ranges,
-        ...     sorted_inner_ranges,
-        ...     sorted_attn_type_map,
-        ...     range_map,
-        ...     unique_count,
-        ... ) = merge_ranges(outer_ranges, inner_ranges, attn_type_map)
-        >>> print("Unique Merged Outer Ranges:", merge_outer_ranges)
-        Unique Merged Outer Ranges:
-         tensor([[10, 20],
-                [20, 30],
-                [0, 0],
-                [0, 0]])
-        >>> print("Sorted Outer Ranges:", sorted_outer_ranges)
-        Sorted Outer Ranges:
-         tensor([[10, 20],
-                [10, 20],
-                [20, 30],
-                [20, 30]])
-        >>> print("Sorted Inner Ranges (paired with sorted outer):", sorted_inner_ranges)
-        Sorted Inner Ranges (paired with sorted outer):
-         tensor([[120, 130],
-                [140, 150],
-                [100, 110],
-                [160, 170]])
-        >>> print("Sorted Attention Type Map:", sorted_attn_type_map)
-        Sorted Attention Type Map:
-         tensor([1, 0, 0, 0])
-        >>> print("Range Map (inverse indices):", range_map)
-        Range Map (inverse indices):
-         tensor([0, 2, 0, 0])
-        >>> print("Unique Count:", unique_count)
-        Unique Count:
-         tensor(2, dtype=torch.int32)
-    """
-    assert (
-        is_magi_attn_ext_installed
-    ), "magi_attn_ext must be installed to use merge_ranges function."
-
-    sorted_idx, is_sorted = magi_attn_ext.argsort_ranges(outer_ranges)
-    # Reorder q/k ranges and attn_type_map in a single kernel based on the sorted index.
-    (
-        sorted_outer_ranges,
-        sorted_inner_ranges,
-        sorted_attn_type_map,
-    ) = magi_attn_ext.reorder_ranges_and_attn_type_maps(
-        outer_ranges, inner_ranges, attn_type_map, sorted_idx, is_sorted
-    )
-
-    if attn_type_map is None:
-        sorted_attn_type_map = None
-
-    (
-        merge_outer_ranges,
-        range_map,
-        unique_count,
-    ) = magi_attn_ext.unique_consecutive_pairs(sorted_outer_ranges)
-
-    return (
-        merge_outer_ranges,
-        sorted_outer_ranges,
-        sorted_inner_ranges,
-        sorted_attn_type_map,
-        range_map,
-        unique_count,
-    )
 
 
 @contextmanager
@@ -376,3 +295,146 @@ def sparse_ffa_flags(
         disable_dkv_atomic or (not inner_loop_k and gqa_safe),
         disable_dq_atomic or inner_loop_k is True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Launch buffers
+# ---------------------------------------------------------------------------
+
+
+def contiguous_ffa_inputs(
+    *tensors: torch.Tensor | None,
+) -> tuple[torch.Tensor | None, ...]:
+    """Ensure unit last-dimension stride for the runtime inputs."""
+    return tuple(
+        x.contiguous() if x is not None and x.stride(-1) != 1 else x for x in tensors
+    )
+
+
+def prepare_ffa_fwd_buffers(
+    q: torch.Tensor,
+    *,
+    out: torch.Tensor | None,
+    lse: torch.Tensor | None,
+    max_logits: torch.Tensor | None,
+    out_type: torch.dtype | None,
+    disable_fwd_atomic_reduction: bool,
+    return_max_logits: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Initialize the forward outputs absent from the caller's buffers."""
+    out = (
+        torch.empty_like(
+            q,
+            dtype=out_type
+            or (q.dtype if disable_fwd_atomic_reduction else torch.float32),
+            device=q.device,
+        )
+        if out is None
+        else out
+    )
+    lse = (
+        torch.full(
+            (q.size(0), q.size(1)),
+            fill_value=float("-inf"),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        if lse is None
+        else lse
+    )
+    if return_max_logits and max_logits is None:
+        max_logits = torch.full(
+            (q.size(1),),
+            fill_value=float("-inf"),
+            dtype=torch.float32,
+            device=q.device,
+        )
+    if return_max_logits:
+        assert q.size(1) <= 128, (
+            f"num_qheads ({q.size(1)}) must be <= 128 because the epilogue shmem "
+            "for max_logits reduction is fixed at 128 in C++ code. You can increase "
+            "the shmem size by increasing the `smem_max_logits` in `epilogue_fwd.hpp`."
+        )
+
+    return out, lse, max_logits
+
+
+def prepare_ffa_bwd_buffers(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    sink: torch.Tensor | None,
+    dq: torch.Tensor | None,
+    dk: torch.Tensor | None,
+    dv: torch.Tensor | None,
+    dsink: torch.Tensor | None,
+    dq_type: torch.dtype | None,
+    dk_type: torch.dtype | None,
+    dv_type: torch.dtype | None,
+    direct_dq: bool,
+    direct_dkv: bool,
+    inverted_indices: torch.Tensor | None,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """Initialize gradients and identify untouched keys for direct-store IndexSparse."""
+    if dq is None:
+        # InnerLoopK direct stores overwrite dQ. Inner-loop reductions need zeros.
+        if direct_dq:
+            dq = torch.empty_like(q, dtype=dq_type or q.dtype)
+        else:
+            dq = torch.zeros_like(q, dtype=dq_type or torch.float32)
+
+    kv_covered_mask = None
+    if dk is None and dv is None:
+        if direct_dkv:
+            dk = torch.empty_like(k, dtype=dk_type or k.dtype)
+            dv = torch.empty_like(v, dtype=dv_type or v.dtype)
+            if inverted_indices is not None:
+                num_blocks = inverted_indices.size(0)
+                covered = (inverted_indices.reshape(num_blocks, -1) >= 0).any(dim=1)
+                kv_covered_mask = covered.repeat_interleave(k.size(0) // num_blocks)
+        else:
+            dk = torch.zeros_like(k, dtype=dk_type or torch.float32)
+            dv = torch.zeros_like(v, dtype=dv_type or torch.float32)
+
+    if sink is None:
+        dsink = None
+    elif dsink is None:
+        dsink = torch.zeros_like(sink, dtype=torch.float32)
+
+    return dq, dk, dv, dsink, kv_covered_mask
+
+
+def prepare_index_sparse_bwd(
+    indices: torch.Tensor,
+    *,
+    inner_loop_k: bool,
+    inner_indices_cnt: int,
+    num_kv_heads: int,
+    seqlen_k: int,
+    sparse_k_block_size: int,
+) -> tuple[torch.Tensor, int]:
+    """Use forward indices for InnerLoopK or invert them by K block for InnerLoopQ."""
+    if inner_loop_k:
+        return indices, inner_indices_cnt
+    if sparse_k_block_size > 1 and num_kv_heads != 1:
+        raise NotImplementedError(
+            "IndexSparse InnerLoopQ requires one KV head when sparse_k_block_size > 1, "
+            f"got {num_kv_heads!r}"
+        )
+
+    # The inversion uses a device scalar read to determine its padded width.
+    inverted, width = invert_index_sparse_indices(
+        indices,
+        seqlen_k=seqlen_k,
+        sparse_k_block_size=sparse_k_block_size,
+        pad_multiple=64,
+    )
+
+    return inverted.contiguous(), width
