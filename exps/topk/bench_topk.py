@@ -40,7 +40,7 @@ from typing import Any, NamedTuple, Optional
 
 import torch
 
-from magi_attention.kernel.cutedsl.topk import radix_topk
+from magi_attention.kernel.cutedsl.radix_topk import radix_topk
 from magi_attention.kernel.cutedsl.topk_stream import streaming_topk
 
 # ---------------------------------------------------------------------------
