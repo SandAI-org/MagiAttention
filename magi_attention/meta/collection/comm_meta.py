@@ -679,6 +679,36 @@ class SymmGroupCollectiveArg(GroupCollectiveArg):
             self._group_cast_args_dict["split_alignment"] = self.split_alignment
             self._group_reduce_args_dict["split_alignment"] = self.split_alignment
 
+    def _compute_group_cast_send_recv_token_counts(
+        self, reduce_op: Literal["sum", "max"] = "max"
+    ) -> None:
+        cast_send_tokens = sum(
+            split_size * len(dst_indice)
+            for split_size, dst_indice in zip(
+                self.input_split_size_list, self.dst_indices_list
+            )
+        )
+        cast_recv_tokens = sum(self.output_split_size_list)
+
+        self.group_cast_comm_tokens = self._reduce_send_recv_tokens(
+            cast_send_tokens, cast_recv_tokens, reduce_op
+        )
+
+    def _compute_group_reduce_send_recv_token_counts(
+        self, reduce_op: Literal["sum", "max"] = "max"
+    ) -> None:
+        reduce_send_tokens = sum(self.output_split_size_list)
+        reduce_recv_tokens = sum(
+            split_size * len(src_indice)
+            for split_size, src_indice in zip(
+                self.input_split_size_list, self.dst_indices_list
+            )
+        )
+
+        self.group_reduce_comm_tokens = self._reduce_send_recv_tokens(
+            reduce_send_tokens, reduce_recv_tokens, reduce_op
+        )
+
     def to_group_cast_args(self) -> dict[str, Any]:
         return self._group_cast_args_dict
 

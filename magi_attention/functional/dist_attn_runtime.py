@@ -886,11 +886,25 @@ class DistAttnRuntime:
         # cast final local dq to ref dtype
         local_dq = partial_local_dq.to(ref_local_dq.dtype)
 
-        # wait for all partial dkv reduced
+        # wait for all partial dkv reduced before post-processing
         for partial_dkv_reduce_work in self.partial_dkv_reduce_work_per_stage:
-            partial_local_dkv = partial_dkv_reduce_work.wait_post_process(
-                partial_local_dkv
-            )
+            partial_dkv_reduce_work._wait_work()
+        if (
+            self.is_asymmetric_kv
+            and self.use_native_grpcoll
+            and len(self.partial_dkv_reduce_work_per_stage) > 1
+        ):
+            for partial_dkv_reduce_work in self.partial_dkv_reduce_work_per_stage[:-1]:
+                partial_dkv_reduce_work.post_process_fn = lambda *args, **kwargs: None
+                partial_dkv_reduce_work._work_done = True
+            partial_local_dkv = self.partial_dkv_reduce_work_per_stage[
+                -1
+            ].wait_post_process(partial_local_dkv)
+        else:
+            for partial_dkv_reduce_work in self.partial_dkv_reduce_work_per_stage:
+                partial_local_dkv = partial_dkv_reduce_work.wait_post_process(
+                    partial_local_dkv
+                )
 
         # cast final local dkv to kv dtype and chunk to dk and dv
         if self.concat_kv:  # ref_local_dkv is a fused tensor
@@ -1044,17 +1058,11 @@ class DistAttnRuntime:
         local_k: torch.Tensor,
         local_v: torch.Tensor,
         global_sink: torch.Tensor | None = None,
-        need_bwd: bool | None = None,
+        need_bwd: bool = False,
     ) -> None:
         """Pre-compile stage plans and size all active symmetric buffers before forward."""
         if not self.use_symm_grpcoll or self.skip_comm or self.overlap_degree == 0:
             return
-
-        if need_bwd is None:
-            need_bwd = torch.is_grad_enabled() and any(
-                t is not None and t.requires_grad
-                for t in (local_q, local_k, local_v, global_sink)
-            )
 
         q_dtype = local_q.dtype
         kv_dtype = local_k.dtype
@@ -1081,8 +1089,8 @@ class DistAttnRuntime:
             slot_bytes: int,
         ) -> None:
             key = (grp, buf_name)
-            prev = req_bytes.get(key, 0)
-            if slot_bytes > prev:
+            prev = req_bytes.get(key)
+            if prev is None or slot_bytes > prev:
                 req_bytes[key] = slot_bytes
 
         if self.is_asymmetric_kv:
@@ -2052,14 +2060,25 @@ class DistAttnRuntime:
                 )
 
                 # Init remote qo_do buffers
-                remote_qo_do_buffer = torch.empty(
-                    (remote_qo_do_seqlen, num_heads, head_dim),
-                    dtype=dtype,
-                    device=device,
-                )
-                remote_qo_do_buffer = self._maybe_chunk(
-                    remote_qo_do_buffer, num_chunks=3
-                )
+                if self.is_asymmetric_kv:
+                    assert isinstance(local_qo_do, tuple) and len(local_qo_do) == 3
+                    remote_qo_do_buffer = tuple(
+                        torch.empty(
+                            (remote_lse_seqlen, *t.shape[1:]),
+                            dtype=t.dtype,
+                            device=device,
+                        )
+                        for t in local_qo_do
+                    )
+                else:
+                    remote_qo_do_buffer = torch.empty(
+                        (remote_qo_do_seqlen, num_heads, head_dim),
+                        dtype=dtype,
+                        device=device,
+                    )
+                    remote_qo_do_buffer = self._maybe_chunk(
+                        remote_qo_do_buffer, num_chunks=3
+                    )
 
             nvtx.start(
                 self._grpcoll_nvtx_event_name(
@@ -2245,8 +2264,8 @@ class DistAttnRuntime:
             # Init remote out/lse buffer
             if partial_remote_out is None:
                 # skipped for this rank, but still reduced from other ranks
-                partial_remote_out = torch.empty_like(
-                    ref_remote_out,
+                partial_remote_out = torch.empty(
+                    (*ref_remote_out.shape[:-1], partial_local_out.size(-1)),
                     dtype=self._maybe_hp_dtype(
                         ref_remote_out.dtype,
                         # out always in high-precision if using native grpcoll
@@ -2935,10 +2954,11 @@ class DistAttnRuntime:
             partial_global_dsink=partial_global_dsink,
         )
 
-        # if only one remote stage, num_of_degree = 0, get last remote stage work
-        # else, get self.overlap_degree - 1 remote stage
-        self.partial_dkv_reduce_work_per_stage[num_of_degree - 1]._wait_work()
+        for partial_dkv_reduce_work in self.partial_dkv_reduce_work_per_stage:
+            partial_dkv_reduce_work._wait_work()
         if not self.bwd_dq_use_acc and partial_host_dq is not None:
+            for partial_dq_reduce_work in self.partial_dq_reduce_work_per_stage:
+                partial_dq_reduce_work._wait_work()
             partial_local_dq.add_(partial_host_dq)
         if partial_host_dkv is not None:
             if self.concat_dkv:
@@ -2975,6 +2995,7 @@ class DistAttnRuntime:
             None,  # softmax_scale
             None,  # softcap
             None,  # return_max_logits
+            None,  # need_bwd
         )
 
     def _grpcoll_nvtx_event_name(
