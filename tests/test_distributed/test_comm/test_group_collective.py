@@ -4239,8 +4239,15 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             native_grpcoll_handle_dict=uf_hdict,
         ).wait_post_process()
         self.assertFalse(torch.isnan(got_a).any().item())
-        self.assertTrue(torch.equal(got_a, uf_ones))
-        self.assertTrue(torch.equal(got_lse_a, expected_uf_lse))
+        self._assert_reduce_match(
+            got_a,
+            got_lse_a,
+            [uf_ones],
+            expected_uf_lse,
+            4,
+            "lse_underflow/case_a",
+            bitwise=True,
+        )
 
         # Case B: init_out_lse = 0.0 (init_out = 2.0), inp_lse = -200.0 (inp = +/-inf) -> out == 2.0.
         out_b = uf_twos.clone()
@@ -4261,8 +4268,15 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             native_grpcoll_handle_dict=uf_hdict,
         ).wait_post_process()
         self.assertFalse(torch.isnan(got_b).any().item())
-        self.assertTrue(torch.equal(got_b, uf_twos))
-        self.assertTrue(torch.equal(got_lse_b, expected_uf_lse))
+        self._assert_reduce_match(
+            got_b,
+            got_lse_b,
+            [uf_twos],
+            expected_uf_lse,
+            4,
+            "lse_underflow/case_b",
+            bitwise=True,
+        )
 
     def _run_paired_cast_reduce_and_shared_buffer_interleaving(
         self, cast_case: SymmCastRouteCase
@@ -4837,9 +4851,14 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 native_grpcoll_handle_dict=hdict,
             )
             w.wait_post_process()
-        self.assertTrue(
-            torch.equal(got_sum, ref_sum),
-            msg="ws=1 1000-iter pure-self SUM bitwise mismatch",
+        self._assert_reduce_match(
+            got_sum,
+            None,
+            [ref_sum],
+            None,
+            5,
+            "ws1_1000_iter_self_sum",
+            bitwise=True,
         )
 
         # 2) AVG 1000-iteration pure-self acc_reduce=True loop
@@ -4863,9 +4882,14 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 native_grpcoll_handle_dict=hdict,
             )
             w.wait_post_process()
-        self.assertTrue(
-            torch.equal(got_avg, ref_avg),
-            msg="ws=1 1000-iter pure-self AVG bitwise mismatch",
+        self._assert_reduce_match(
+            got_avg,
+            None,
+            [ref_avg],
+            None,
+            5,
+            "ws1_1000_iter_self_avg",
+            bitwise=True,
         )
 
         # 3) LSE 1000-iteration pure-self acc_reduce=True loop
@@ -4909,13 +4933,14 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 native_grpcoll_handle_dict=hdict,
             )
             w.wait_post_process()
-        self.assertTrue(
-            torch.equal(got_lse_x, ref_lse_x),
-            msg="ws=1 1000-iter pure-self LSE output bitwise mismatch",
-        )
-        self.assertTrue(
-            torch.equal(got_lse_val, ref_lse_val),
-            msg="ws=1 1000-iter pure-self LSE value bitwise mismatch",
+        self._assert_reduce_match(
+            got_lse_x,
+            got_lse_val,
+            [ref_lse_x],
+            ref_lse_val,
+            5,
+            "ws1_1000_iter_self_lse",
+            bitwise=True,
         )
 
     def _run_delayed_peer_phase_d_staggered_cross_stream(
