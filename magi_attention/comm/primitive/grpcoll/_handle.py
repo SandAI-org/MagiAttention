@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import torch
@@ -22,6 +23,45 @@ __all__ = [
     "GrpCollInterHandle",
     "GrpCollSymmHandle",
 ]
+
+
+def _canonicalize_indexed_splits(
+    splits: Sequence[int],
+    indices: Sequence[int],
+    world_size: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Validate and strip right-tail ``(0, world_size)`` padding entries."""
+    if len(splits) != len(indices):
+        return None
+    seen_pad = False
+    unpadded_len = len(splits)
+    for pos, (sz, idx) in enumerate(zip(splits, indices)):
+        if idx == world_size:
+            if sz != 0:
+                return None
+            if not seen_pad:
+                seen_pad = True
+                unpadded_len = pos
+        else:
+            if seen_pad or idx < 0 or idx >= world_size or sz < 0:
+                return None
+    return tuple(splits[:unpadded_len]), tuple(indices[:unpadded_len])
+
+
+def _canonicalize_peer_sets(
+    peer_lists: Sequence[Sequence[int]],
+    world_size: int,
+) -> tuple[tuple[int, ...], ...] | None:
+    """Validate distinct peer ranks in ``[0, world_size)`` per split and sort ascending."""
+    out: list[tuple[int, ...]] = []
+    for peers in peer_lists:
+        seen: set[int] = set()
+        for r in peers:
+            if r < 0 or r >= world_size or r in seen:
+                return None
+            seen.add(r)
+        out.append(tuple(sorted(seen)))
+    return tuple(out)
 
 
 @dataclass
@@ -247,6 +287,26 @@ class GrpCollSymmHandle(GrpCollHandle):
     def world_size(self) -> int:
         return len(self._route_snapshot[0])
 
+    def _public_lists_match_snapshot(self, rank: int, world_size: int) -> bool:
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if (
+            rank < 0
+            or rank >= world_size
+            or len(in_snap) != world_size
+            or len(self.input_split_sizes_per_rank) != world_size
+            or len(self.output_split_sizes_per_rank) != world_size
+            or len(self.dst_indices_per_rank) != world_size
+            or len(self.src_index_per_rank) != world_size
+        ):
+            return False
+        return (
+            tuple(self.input_split_sizes_per_rank[rank]) == in_snap[rank]
+            and tuple(self.output_split_sizes_per_rank[rank]) == out_snap[rank]
+            and tuple(tuple(d) for d in self.dst_indices_per_rank[rank])
+            == dst_snap[rank]
+            and tuple(self.src_index_per_rank[rank]) == src_snap[rank]
+        )
+
     def matches_local_cast_route(
         self,
         rank: int,
@@ -258,32 +318,56 @@ class GrpCollSymmHandle(GrpCollHandle):
         src_index: list[int],
     ) -> bool:
         """Check whether the immutable route snapshot and fields match the supplied local cast route."""
-        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
         if (
-            rank < 0
-            or rank >= world_size
-            or len(in_snap) != world_size
-            or self._num_tokens_snapshot != num_tokens
+            self._num_tokens_snapshot != num_tokens
             or self.num_tokens != num_tokens
-            or len(self.input_split_sizes_per_rank) != world_size
-            or len(self.output_split_sizes_per_rank) != world_size
-            or len(self.dst_indices_per_rank) != world_size
-            or len(self.src_index_per_rank) != world_size
+            or not self._public_lists_match_snapshot(rank, world_size)
         ):
             return False
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if in_snap[rank] != tuple(in_splits):
+            return False
+        snap_dst = _canonicalize_peer_sets(dst_snap[rank], world_size)
+        cur_dst = _canonicalize_peer_sets(dst_indices, world_size)
+        if snap_dst is None or cur_dst is None or snap_dst != cur_dst:
+            return False
+        snap_out = _canonicalize_indexed_splits(
+            out_snap[rank], src_snap[rank], world_size
+        )
+        cur_out = _canonicalize_indexed_splits(out_splits, src_index, world_size)
+        if snap_out is None or cur_out is None or snap_out != cur_out:
+            return False
+        return True
+
+    def matches_local_reduce_route(
+        self,
+        rank: int,
+        world_size: int,
+        out_tokens: int,
+        in_splits: list[int],
+        out_splits: list[int],
+        dst_index: list[int],
+        src_indices: list[list[int]],
+    ) -> bool:
+        """Check whether the immutable route snapshot matches the transposed local reduce route."""
         if (
-            in_snap[rank] != tuple(in_splits)
-            or out_snap[rank] != tuple(out_splits)
-            or dst_snap[rank] != tuple(tuple(d) for d in dst_indices)
-            or src_snap[rank] != tuple(src_index)
+            self._num_tokens_snapshot != out_tokens
+            or self.num_tokens != out_tokens
+            or not self._public_lists_match_snapshot(rank, world_size)
         ):
             return False
-        if (
-            self.input_split_sizes_per_rank[rank] != in_splits
-            or self.output_split_sizes_per_rank[rank] != out_splits
-            or self.dst_indices_per_rank[rank] != dst_indices
-            or self.src_index_per_rank[rank] != src_index
-        ):
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if in_snap[rank] != tuple(out_splits):
+            return False
+        snap_srcs = _canonicalize_peer_sets(dst_snap[rank], world_size)
+        cur_srcs = _canonicalize_peer_sets(src_indices, world_size)
+        if snap_srcs is None or cur_srcs is None or snap_srcs != cur_srcs:
+            return False
+        snap_in = _canonicalize_indexed_splits(
+            out_snap[rank], src_snap[rank], world_size
+        )
+        cur_in = _canonicalize_indexed_splits(in_splits, dst_index, world_size)
+        if snap_in is None or cur_in is None or snap_in != cur_in:
             return False
         return True
 
@@ -295,11 +379,28 @@ class GrpCollSymmHandle(GrpCollHandle):
         list[list[list[int]]],
         list[list[int]],
     ]:
-        """Materialize fresh nested routing lists from the immutable construction snapshot."""
+        """Materialize fresh nested group-cast routing lists from the immutable construction snapshot."""
         in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
         return (
             [list(splits) for splits in in_snap],
             [list(splits) for splits in out_snap],
             [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
             [list(srcs) for srcs in src_snap],
+        )
+
+    def snapshot_reduce_routing_tables(
+        self,
+    ) -> tuple[
+        list[list[int]],
+        list[list[int]],
+        list[list[int]],
+        list[list[list[int]]],
+    ]:
+        """Materialize fresh nested group-reduce routing lists transposed from the immutable snapshot."""
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        return (
+            [list(splits) for splits in out_snap],
+            [list(splits) for splits in in_snap],
+            [list(srcs) for srcs in src_snap],
+            [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
         )
