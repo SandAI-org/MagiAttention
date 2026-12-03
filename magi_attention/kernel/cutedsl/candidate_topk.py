@@ -1011,13 +1011,29 @@ def select_topk_from_candidates(
     key_tiles: int | None = None,
     output_rows: torch.Tensor | None = None,
 ) -> None:
-    """cand [R, stride] int64; records [num_n, R]; writes out_i [R, k] int32 or int64, out_v [R, k] fp32, flag, slots.
-    Rows with count <= tier run on tier lanes (one launch), the others on cap lanes (a second launch);
-    a 1024-thread tier is preceded by a 512-thread one at 7/8 of its width.
-    ``packed=(k_start, G, S)``: out_i [R, k] int32 holds the same selected keys as the packed
-    index map (``key + k_start + (row % G) * S``, no -1), out_v is not written; ``order="key"``
-    keeps torch's order (the int64 kernel's lists bitwise), ``order="buffer"`` is the set mode
-    (buffer order, no per-tile order pass)."""
+    """Select Top-K from thresholded score records and queue incomplete rows.
+
+    Each int64 record in ``cand[R, stride]`` packs a key index in the high
+    word and FP32 score bits in the low word. ``count[R]`` holds the actual
+    counts, including records beyond the storage limit ``cap``. The
+    ``tile_cnt`` and ``tile_base`` tensors have shape ``[num_tiles, R]``.
+    Key tiles are ``bn`` columns wide. ``key_tiles`` overrides the tile count
+    when rows share a buffer sized for a wider input.
+
+    ``out_i`` receives the selected indices, and ``out_v``, when provided,
+    receives their FP32 scores. Fixed-width rows write ``k`` entries.
+    ``row_offsets`` supplies variable output widths, and ``output_rows``
+    maps candidate rows to those output rows. A packed output writes
+    int32 indices using ``key + key_start + (row % groups) * key_stride``
+    and omits scores. Packed ``order="key"`` preserves the ordinary
+    output order, while ``order="buffer"`` skips reordering across key tiles.
+
+    Rows with counts below their requested width or above ``cap`` are
+    flagged for full-score selection. The caller initializes ``slot`` to zero.
+    Each queued row gets a slot in ``row_slot``. Slots within
+    ``queue_capacity`` also get a reverse mapping in ``slot_row``.
+    ``tier`` optionally selects a smaller launch for short candidate lists.
+    """
     R, stride = cand.shape
     num_n = tile_cnt.shape[0] if key_tiles is None else key_tiles
     assert num_n <= 4096 and cap % 1024 == 0 and k < 65536
@@ -1097,9 +1113,13 @@ def select_topk_from_candidates(
 def row_kth_largest(
     x: torch.Tensor, m: int, lanes: int, passes: int = 4
 ) -> torch.Tensor:
-    """[R, n] fp32 -> [R] fp32: the m-th largest of every row (n <= lanes).
-    ``passes`` < 4: a lower bound of it (the top ``8 * passes`` bits of its
-    ordered representation, zeros below), one radix round per pass."""
+    """Return the one-based ``m``-th largest value of each FP32 row.
+
+    The last dimension of ``x`` must be contiguous and fit within ``lanes``.
+    ``lanes`` is a multiple of the CTA size (512, or 1024 for widths of 8192
+    and above). Four radix passes recover the exact value. Fewer passes clear
+    the unresolved low bits of its ordered representation to give a lower bound.
+    """
     R, n = x.shape
     threads = _threads_for(lanes)
     assert n <= lanes and lanes % threads == 0 and x.stride(1) == 1
@@ -1192,10 +1212,16 @@ def select_topk_from_queued_scores(
     slot_base: int = 0,
     row_offsets: torch.Tensor | None = None,
 ) -> None:
-    """Write exact top-k for the active queue window in the score scratch.
+    """Write exact Top-K for the queued rows whose full scores are available.
 
-    ``slot_row`` maps queue entries to output rows. ``packed`` specifies the
-    key offset, number of groups, and key stride for packed output indices.
+    ``slot[0]`` is the total number of queued rows. Scratch row ``i`` holds
+    the scores for output row ``slot_row[slot_base + i]``, up to
+    ``queue_capacity`` rows per launch.
+
+    The kernel writes ``k`` indices and optional FP32 scores per row.
+    ``row_offsets`` supplies variable output widths and offsets. Packed
+    output uses ``(key_start, groups, key_stride)`` to offset indices and
+    omits scores. ``grid`` sets the number of worker CTAs.
     """
     S = scratch.shape[1]
     if grid is None:

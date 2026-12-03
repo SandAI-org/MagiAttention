@@ -12,13 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Test radix top-k selection, tie breaking, and workspace reuse."""
+"""Test radix selection and Top-K from thresholded or queued scores."""
 
+import unittest
 from itertools import product
 
 import torch
-from torch.testing._internal.common_utils import TestCase, run_tests
 
+from magi_attention.kernel.cutedsl.candidate_topk import (
+    row_kth_largest,
+    select_topk_from_candidates,
+    select_topk_from_queued_scores,
+)
 from magi_attention.kernel.cutedsl.radix_topk import radix_topk
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close, assert_equal
@@ -75,7 +80,7 @@ def _lowest_index_topk_ref(x: torch.Tensor, k: int) -> torch.Tensor:
     return selected.nonzero()[:, -1].view(*x.shape[:-1], k)
 
 
-class TestRadixTopK(TestCase):
+class TestRadixTopK(unittest.TestCase):
     @parameterize("case", _cases)
     def test_values(self, case: tuple[tuple[int, int, int], torch.dtype]) -> None:
         (batch, n, k), dtype = case
@@ -179,5 +184,80 @@ class TestRadixTopK(TestCase):
             radix_topk(x, 8, sorted=True)
 
 
+class TestCandidateTopK(unittest.TestCase):
+    def test_row_kth_largest(self) -> None:
+        generator = torch.Generator(device="cuda").manual_seed(42)
+        scores = torch.randn(5, 193, device="cuda", generator=generator)
+        expected = scores.topk(9).values[:, -1].contiguous()
+
+        exact = row_kth_largest(scores, m=9, lanes=512)
+        upper_bits = row_kth_largest(scores, m=9, lanes=512, passes=2)
+
+        assert_equal(exact, expected)
+        self.assertTrue(bool((upper_bits <= expected).all()))
+
+    def test_candidates_and_queued_scores(self) -> None:
+        k, cap = 4, 1024
+        scores = torch.tensor(
+            [[7, -1, 5, 13, 0, 3, 1, 6], [2, 9, -8, 8, 3, 0, 4, 2]],
+            dtype=torch.float32,
+            device="cuda",
+        )
+        # Row 0 has all eight candidates. Row 1 has too few and must be queued.
+        candidates = torch.empty((2, cap + 128), dtype=torch.int64, device="cuda")
+        indices = torch.arange(scores.shape[1], device="cuda")
+        candidates[:, : scores.shape[1]] = (indices << 32) | (
+            scores.view(torch.int32).long() & 0xFFFFFFFF
+        )
+        counts = torch.tensor([8, 2], dtype=torch.int32, device="cuda")
+        tile_counts = counts.view(1, -1)
+        tile_bases = torch.zeros_like(tile_counts)
+        out_indices = torch.full((2, k), -1, dtype=torch.int32, device="cuda")
+        out_values = torch.empty((2, k), dtype=torch.float32, device="cuda")
+        flags = torch.empty_like(counts)
+        row_slots = torch.full_like(counts, -1)
+        slot_count = torch.zeros(1, dtype=torch.int32, device="cuda")
+        slot_rows = torch.full_like(slot_count, -1)
+
+        select_topk_from_candidates(
+            cand=candidates,
+            count=counts,
+            tile_cnt=tile_counts,
+            tile_base=tile_bases,
+            k=k,
+            cap=cap,
+            tier=cap,
+            bn=128,
+            out_i=out_indices,
+            out_v=out_values,
+            flag=flags,
+            slot=slot_count,
+            row_slot=row_slots,
+            slot_row=slot_rows,
+            queue_capacity=1,
+        )
+        self.assertEqual(flags.tolist(), [0, 1])
+        self.assertEqual(slot_count.item(), 1)
+        self.assertEqual(row_slots.tolist(), [-1, 0])
+        self.assertEqual(slot_rows.item(), 1)
+        self.assertEqual(out_indices[1].tolist(), [-1] * k)
+
+        select_topk_from_queued_scores(
+            scratch=scores[1:],
+            slot=slot_count,
+            slot_row=slot_rows,
+            out_i=out_indices,
+            out_v=out_values,
+            k=k,
+            queue_capacity=1,
+        )
+
+        expected = scores.topk(k)
+        assert_equal(
+            out_indices.long().sort(dim=-1).values, expected.indices.sort(dim=-1).values
+        )
+        assert_equal(out_values, scores.gather(-1, out_indices.long()))
+
+
 if __name__ == "__main__":
-    run_tests()
+    unittest.main()

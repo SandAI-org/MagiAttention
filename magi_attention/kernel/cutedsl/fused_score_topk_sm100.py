@@ -80,7 +80,7 @@ class TopKCandidateStorage:
     masks: cute.struct.MemRange[Int32, 128 * 4]
 
 
-class GemmTopKCandidatesSm100(GemmSm100):
+class FusedScoreTopKSm100(GemmSm100):
     """GEMM with an epilogue that writes thresholded index and score records."""
 
     EpilogueArguments = TopKCandidateArgs
@@ -274,7 +274,7 @@ class GemmTopKCandidatesSm100(GemmSm100):
 
 
 @lru_cache(None)
-def _compile_gemm_topk_candidates(
+def _compile_fused_score_topk(
     has_window: bool, batched: bool, ragged: bool, fp16: bool
 ) -> JitCompiledFunction:
     """Compile the candidate GEMM for the requested score layout."""
@@ -306,7 +306,7 @@ def _compile_gemm_topk_candidates(
         if ragged
         else None,
     )
-    kernel = GemmTopKCandidatesSm100(
+    kernel = FusedScoreTopKSm100(
         Float32,
         ab_dtype,
         (256, 256, 64 if fp16 else 32),
@@ -328,7 +328,7 @@ def _compile_gemm_topk_candidates(
     )
 
 
-def gemm_topk_candidates_sm100(
+def fused_score_topk_sm100(
     a: torch.Tensor,
     b: torch.Tensor,
     threshold: torch.Tensor,
@@ -347,7 +347,7 @@ def gemm_topk_candidates_sm100(
     flattened ``[B, M]`` order. Panel metadata supplies row and mask
     offsets for ragged batches.
     """
-    fn = _compile_gemm_topk_candidates(
+    fn = _compile_fused_score_topk(
         window is not None, b.ndim == 3, panels is not None, a.dtype == torch.float16
     )
     sched = make_scheduler_args(

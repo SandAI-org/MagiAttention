@@ -41,7 +41,7 @@ from typing import Any, NamedTuple, Optional
 import torch
 
 from magi_attention.kernel.cutedsl.radix_topk import radix_topk
-from magi_attention.kernel.cutedsl.topk_stream import streaming_topk
+from magi_attention.kernel.cutedsl.stream_topk import stream_topk
 
 # ---------------------------------------------------------------------------
 # Backend dispatch helpers (all return indices only)
@@ -55,7 +55,7 @@ def _torch_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
 BACKENDS = {
     "torch": _torch_topk,
     "cutedsl": radix_topk,
-    "cutedsl_stream": streaming_topk,
+    "cutedsl_stream": stream_topk,
 }
 
 

@@ -29,7 +29,6 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils_basic
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr, pipeline
-from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import Arch, BaseDSL, T, dsl_user_op
@@ -47,7 +46,12 @@ from . import cutedsl_utils
 from . import pipeline as ffa_pipeline
 from . import sm100_utils
 from .cache_utils import get_jit_cache
-from .cutedsl_utils import ThreadCooperativeGroup, cp_async_16_zfill, to_cute_tensor
+from .cutedsl_utils import (
+    ThreadCooperativeGroup,
+    cp_async_16_zfill,
+    opaque_u32,
+    to_cute_tensor,
+)
 from .dsl_compat import (
     LayoutEnum,
     SmemAllocator,
@@ -95,34 +99,8 @@ _TUNING_CONFIG = {
 
 
 # ---------------------------------------------------------------------------
-# Low-level bridges: opaque mov, barrier subsets
+# Subset barriers and vector loads
 # ---------------------------------------------------------------------------
-@dsl_user_op
-def opaque_u32(
-    value: cutlass.Uint32,
-    *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
-) -> cutlass.Uint32:
-    """Return ``value`` through a ``mov.b32`` the optimizer cannot see through.
-
-    Used once per kernel on the gather's row pitch so the 64-bit product with the row id is a single
-    ``mul.wide.u32`` (``IMAD.WIDE.U32`` with the base as addend) instead of a 64 x 64 multiply.
-    """
-    res = llvm.inline_asm(
-        T.i32(),
-        [cutlass.Uint32(value).ir_value(loc=loc, ip=ip)],
-        "mov.b32 $0, $1;",
-        "=r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return cutlass.Uint32(res)
-
-
 class _SubsetNamedBarrier(ffa_pipeline.NamedBarrier):
     """CTA named barrier whose participants occupy only selected warp roles (non-aligned flavour).
 

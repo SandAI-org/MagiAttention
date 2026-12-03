@@ -26,7 +26,6 @@ import torch
 from cutlass import Boolean, Float32, Int32, TFloat32, const_expr
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import cute_nvgpu as _cute_nvgpu_ir
-from cutlass._mlir.dialects import llvm
 from cutlass.cute.atom import make_atom
 from cutlass.cute.core import _pack_shape
 from cutlass.cute.nvgpu.warpgroup.mma import (
@@ -35,7 +34,7 @@ from cutlass.cute.nvgpu.warpgroup.mma import (
     OperandMajorMode,
     OperandSource,
 )
-from cutlass.cutlass_dsl import JitCompiledFunction, T, dsl_user_op
+from cutlass.cutlass_dsl import JitCompiledFunction
 from cutlass.utils import LayoutEnum
 from quack import layout_utils
 from quack.compile_utils import make_fake_tensor as fake_tensor
@@ -50,7 +49,13 @@ from quack.gemm_tvm_ffi_utils import make_fake_scheduler_args, make_scheduler_ar
 from quack.tile_scheduler import TileSchedulerOptions
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
-from .cutedsl_utils import count_trailing_zeros, f32_to_bits, or_if_less
+from .cutedsl_utils import (
+    count_trailing_zeros,
+    f32_to_bits,
+    or_if_less,
+    or_if_less_s32,
+    st_global_b64_if_nonzero,
+)
 
 
 class MmaTF32Trait(MmaTraits):
@@ -392,64 +397,6 @@ class TopKCandidateParams(ParamsBase):
     nwr: Int32 = Int32(0)
 
 
-@dsl_user_op
-def _or_lt_s32(
-    w: Int32,
-    a: Int32,
-    t: Int32,
-    imm: int,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> Int32:
-    """w | imm if a < t (signed int32) else w, as setp + a predicated or."""
-
-    return Int32(
-        llvm.inline_asm(
-            T.i32(),
-            [
-                Int32(w).ir_value(loc=loc, ip=ip),
-                Int32(a).ir_value(loc=loc, ip=ip),
-                Int32(t).ir_value(loc=loc, ip=ip),
-            ],
-            "{\n\t.reg .pred p;\n\tmov.b32 $0, $1;\n\tsetp.lt.s32 p, $2, $3;\n\t@p or.b32 $0, $0, %d;\n\t}"
-            % imm,
-            "=r,r,r,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _st_global_if(
-    ptr: cute.Pointer,
-    val: cutlass.Int64,
-    cond: Int32,
-    *,
-    loc: ir.Location | None = None,
-    ip: ir.InsertionPoint | None = None,
-) -> None:
-    """st.global.b64 [ptr], val predicated on cond != 0 (no branch region)."""
-
-    llvm.inline_asm(
-        None,
-        [
-            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
-            cutlass.Int64(val).ir_value(loc=loc, ip=ip),
-            Int32(cond).ir_value(loc=loc, ip=ip),
-        ],
-        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.b64 [$0], $1;\n\t}",
-        "l,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        loc=loc,
-        ip=ip,
-    )
-
-
 @cute.jit
 def _int_threshold(t: Float32, c: Float32) -> Int32:
     """The smallest integer n >= 0 with fl(float32(n) * c) >= t, c > 0 (the u8
@@ -637,7 +584,7 @@ class _TopKCandidateEpilogue:
                         a = acc[((b, h, j), mi, 0)]
                         if const_expr(self.lowprec and _INT_THRESHOLD):
                             # score >= t  <=>  acc >= m0 (exact: the score is monotone in acc)
-                            lt = _or_lt_s32(lt, a, row_m0[r], 1 << (8 * g + b))
+                            lt = or_if_less_s32(lt, a, row_m0[r], 1 << (8 * g + b))
                         elif const_expr(self.lowprec):
                             lt = or_if_less(
                                 lt, a.to(Float32) * row_c[r], t, 1 << (8 * g + b)
@@ -798,7 +745,7 @@ class _TopKCandidateEpilogue:
                     q = cutlass.select_(m != 0, pos, junk)
                     params.mCand[q] = packed
                 elif const_expr(self.epi_mode == "wordasm2"):
-                    _st_global_if(
+                    st_global_b64_if_nonzero(
                         quack_utils.elem_pointer(params.mCand, (pos,)), packed, m
                     )
                 else:
@@ -875,11 +822,11 @@ class _TopKCandidateEpilogue:
         return Int32(out) if const_expr(self.lowprec) else Float32(out)
 
 
-class GemmTopKCandidatesSm90(_TopKCandidateEpilogue, GemmTF32Sm90):
+class FusedScoreTopKSm90(_TopKCandidateEpilogue, GemmTF32Sm90):
     """TF32 score GEMM with thresholded candidate output."""
 
 
-class GemmTopKCandidatesU8Sm90(_TopKCandidateEpilogue, GemmU8Sm90):
+class FusedScoreTopKU8Sm90(_TopKCandidateEpilogue, GemmU8Sm90):
     """Quantized score GEMM with scaled candidate output."""
 
     lowprec = True
@@ -891,7 +838,7 @@ class GemmTopKCandidatesU8Sm90(_TopKCandidateEpilogue, GemmU8Sm90):
 
 
 @lru_cache(maxsize=None)
-def _compile_gemm_topk_candidates(
+def _compile_fused_score_topk(
     tile_m: int,
     tile_n: int,
     tile_k: int,
@@ -952,7 +899,7 @@ def _compile_gemm_topk_candidates(
     )
     sched = make_fake_scheduler_args(dynamic, False, cute.sym_int())
     if lowprec:
-        gemm = GemmTopKCandidatesU8Sm90(
+        gemm = FusedScoreTopKU8Sm90(
             Int32,
             cutlass.Uint8,
             (tile_m, tile_n, tile_k),
@@ -961,7 +908,7 @@ def _compile_gemm_topk_candidates(
             is_persistent=True,
         )
     else:
-        gemm = GemmTopKCandidatesSm90(
+        gemm = FusedScoreTopKSm90(
             Float32,
             Float32,
             (tile_m, tile_n, tile_k),
@@ -1021,7 +968,7 @@ def _semaphore(dev: torch.device) -> torch.Tensor:
     return sem
 
 
-def gemm_topk_candidates_sm90(
+def fused_score_topk_sm90(
     A: torch.Tensor,  # [R, K] fp32, already rounded to TF32, or uint8
     kf: torch.Tensor,  # [S, K] fp32, TF32-representable
     t: torch.Tensor,  # [R] fp32 thresholds
@@ -1051,7 +998,7 @@ def gemm_topk_candidates_sm90(
     # Keep each cluster on distinct candidate rows.
     assert (
         cluster[1] == 1
-    ), f"gemm_topk_candidates_sm90: cluster {cluster!r} along N is not supported by the filter epilogue"
+    ), f"fused_score_topk_sm90: cluster {cluster!r} along N is not supported by the filter epilogue"
     assert A.stride(1) == 1 and kf.stride(1) == 1 and K % 32 == 0
     assert cand.dtype == torch.int64 and S < 2**31
     assert cand.numel() >= R * (cap + tile_n) + (
@@ -1061,13 +1008,13 @@ def gemm_topk_candidates_sm90(
     if win is not None:
         assert (
             epi_mode in ("wordasm", "word") and not lowprec
-        ), "gemm_topk_candidates_sm90: the excluded-key bitmap needs the fp32 word epilogue"
+        ), "fused_score_topk_sm90: the excluded-key bitmap needs the fp32 word epilogue"
         assert (
             win.dtype == torch.int32
             and win.is_contiguous()
             and win.shape == (R, tile_base.shape[0] * tile_n // 32)
-        ), f"gemm_topk_candidates_sm90: win must be a contiguous int32 [{R}, {tile_base.shape[0] * tile_n // 32}]"
-    fn = _compile_gemm_topk_candidates(
+        ), f"fused_score_topk_sm90: win must be a contiguous int32 [{R}, {tile_base.shape[0] * tile_n // 32}]"
+    fn = _compile_fused_score_topk(
         tile_m,
         tile_n,
         tile_k,

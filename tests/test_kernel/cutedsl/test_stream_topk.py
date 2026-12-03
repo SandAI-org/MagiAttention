@@ -12,25 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Correctness tests for ``streaming_topk``, the CuTe DSL streaming top-k kernel
-(bf16 / fp16, k <= 10240, n <= 2**21).
-
-The kernel is verified against ``torch.topk``: values gathered by the returned
-indices are sorted on both sides and compared with ``assert_close``. Index
-identity, including tie-breaking, is checked with ``assert_equal``.
-
-Run:
-    pytest tests/test_kernel/cutedsl/test_topk_stream.py -v
-"""
+"""Check streaming Top-K values, ordering, and bounds against PyTorch."""
 
 import random
+import unittest
 from functools import partial
 from itertools import product
 
 import torch
-from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl.topk_stream import MAX_K, MAX_N, streaming_topk
+from magi_attention.kernel.cutedsl.stream_topk import MAX_K, MAX_N, stream_topk
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close, assert_equal
 
@@ -69,7 +60,7 @@ def _verify_topk_indices(x: torch.Tensor, k: int, indices: torch.Tensor) -> None
         ref_values,
         atol=1e-5,
         rtol=1e-5,
-        test_case="streaming_topk values",
+        test_case="stream_topk values",
     )
 
 
@@ -244,7 +235,7 @@ def _stream_distributions(dtype: torch.dtype, generator: torch.Generator):
 # The sweep crosses row lengths and k values around tile, segment and sampling-stride
 # boundaries with float distributions over many scales, bit-pattern distributions that
 # cover denormals, zeros of both signs and infinities, ties straddling the k-th value, and
-# NaN hotspots. k > n is skipped because streaming_topk rejects it; cases with an odd k
+# NaN hotspots. k > n is skipped because stream_topk rejects it; cases with an odd k
 # pass a random per-row ``end``.
 _SWEEP_NS = [
     1,
@@ -431,15 +422,15 @@ def _assert_matches_torch_topk(
     )
 
 
-class TestCuteDSLTopKStream(TestCase):
+class TestStreamTopK(unittest.TestCase):
     @parameterize("case", _cases)
-    def test_cutedsl_topk(self, case):
+    def test_topk_values(self, case):
         (batch, n, k), dtype = case
 
         generator = torch.Generator(device="cuda").manual_seed(42)
         x = torch.randn(batch, n, dtype=dtype, device="cuda", generator=generator)
 
-        indices = streaming_topk(x, k, sorted=False)
+        indices = stream_topk(x, k, sorted=False)
         _verify_topk_indices(x, k, indices)
         self.assertTrue(
             bool((indices[:, 1:] > indices[:, :-1]).all()),
@@ -447,19 +438,19 @@ class TestCuteDSLTopKStream(TestCase):
         )
         assert_equal(
             indices,
-            streaming_topk(x, k),
-            test_case="streaming_topk default args",
+            stream_topk(x, k),
+            test_case="stream_topk default args",
         )
-        indices_i32 = streaming_topk(x, k, out_dtype=torch.int32)
+        indices_i32 = stream_topk(x, k, out_dtype=torch.int32)
         self.assertEqual(indices_i32.dtype, torch.int32)
         assert_equal(
             indices_i32.long(),
             indices,
-            test_case="streaming_topk int32 indices",
+            test_case="stream_topk int32 indices",
         )
 
     @parameterize("case", _tie_cases)
-    def test_cutedsl_topk_ties(self, case):
+    def test_topk_ties(self, case):
         """Heavy ties at the pivot: the kernel must keep the lowest tied indices."""
         (batch, n, k), dtype = case
 
@@ -468,15 +459,15 @@ class TestCuteDSLTopKStream(TestCase):
             dtype
         )
 
-        indices = streaming_topk(x, k)
+        indices = stream_topk(x, k)
         assert_equal(
             indices,
             _lowest_index_topk_ref(x, k),
-            test_case="streaming_topk lowest-index ties",
+            test_case="stream_topk lowest-index ties",
         )
 
     @parameterize("dtype", _dtypes)
-    def test_cutedsl_topk_misaligned_base(self, dtype):
+    def test_misaligned_base(self, dtype):
         """A contiguous view that starts one element into its storage."""
         batch, n, k = 4, 4096, 256
 
@@ -487,10 +478,10 @@ class TestCuteDSLTopKStream(TestCase):
         x = storage[1:].view(batch, n)
         self.assertTrue(x.data_ptr() % 16)
 
-        _verify_topk_indices(x, k, streaming_topk(x, k))
+        _verify_topk_indices(x, k, stream_topk(x, k))
 
     @parameterize("dtype", _dtypes)
-    def test_cutedsl_topk_concurrent_streams(self, dtype):
+    def test_concurrent_streams(self, dtype):
         """Launches overlapping on two streams each return their own input's top-k."""
         batch, n, k = 4, 300000, 3000
         num_iters = 20
@@ -502,7 +493,7 @@ class TestCuteDSLTopKStream(TestCase):
         ]
         refs = [_lowest_index_topk_ref(x, k) for x in inputs]
         # Compile before queueing concurrent launches so JIT work cannot serialize them.
-        streaming_topk(inputs[0], k)
+        stream_topk(inputs[0], k)
 
         main_stream = torch.cuda.current_stream()
         streams = [torch.cuda.Stream() for _ in range(2)]
@@ -514,7 +505,7 @@ class TestCuteDSLTopKStream(TestCase):
         for _ in range(num_iters):
             for i, s in enumerate(streams):
                 with torch.cuda.stream(s):
-                    outputs[i].append(streaming_topk(inputs[i], k))
+                    outputs[i].append(stream_topk(inputs[i], k))
         for s in streams:
             main_stream.wait_stream(s)
         torch.cuda.synchronize()
@@ -522,25 +513,25 @@ class TestCuteDSLTopKStream(TestCase):
         for i in range(2):
             for out in outputs[i]:
                 assert_equal(
-                    out, refs[i], test_case=f"streaming_topk concurrent stream {i}"
+                    out, refs[i], test_case=f"stream_topk concurrent stream {i}"
                 )
 
     @parameterize("dtype", [torch.bfloat16, torch.float16])
     @parameterize("k", [4096, 10240])
-    def test_cutedsl_topk_stream_corner_cases(self, dtype, k):
+    def test_corner_cases(self, dtype, k):
         """Ties, overflow cuts and the second pass of the streaming kernel."""
         generator = torch.Generator(device="cuda").manual_seed(42)
         for name, x in _stream_cases(dtype, generator):
             assert_equal(
-                streaming_topk(x, k),
+                stream_topk(x, k),
                 _lowest_index_topk_ref(x, k),
-                test_case=f"streaming_topk {name} {dtype}",
+                test_case=f"stream_topk {name} {dtype}",
             )
 
     @parameterize("dtype", [torch.bfloat16, torch.float16])
     @parameterize("n", [65536, 294912 + 3])
     @parameterize("k", [4096, 10000])
-    def test_cutedsl_topk_end(self, dtype, n, k):
+    def test_row_ends(self, dtype, n, k):
         """Per-row ``end``, including rows shorter than k (tail padded with -1)."""
         generator = torch.Generator(device="cuda").manual_seed(42)
         fixed = torch.tensor(
@@ -550,16 +541,16 @@ class TestCuteDSLTopKStream(TestCase):
         end = torch.cat([fixed, random_end]).to(torch.int32)
         x = torch.randn(end.numel(), n, dtype=dtype, device="cuda", generator=generator)
         for out_dtype in (torch.int64, torch.int32):
-            indices = streaming_topk(x, k, end=end, out_dtype=out_dtype)
+            indices = stream_topk(x, k, end=end, out_dtype=out_dtype)
             self.assertEqual(indices.dtype, out_dtype)
             assert_equal(
                 indices.long(),
                 _lowest_index_topk_ref_end(x, k, end),
-                test_case=f"streaming_topk end n={n} {dtype} {out_dtype}",
+                test_case=f"stream_topk end n={n} {dtype} {out_dtype}",
             )
 
     @parameterize("dtype", [torch.bfloat16, torch.float16])
-    def test_cutedsl_topk_stream_nan(self, dtype):
+    def test_nan(self, dtype):
         """NaN is never selected, on rows longer than k and on rows of at most k elements."""
         k, n = 512, 4096
         generator = torch.Generator(device="cuda").manual_seed(42)
@@ -573,35 +564,35 @@ class TestCuteDSLTopKStream(TestCase):
         x[3, ::5] = float("nan")
         x[4, : n - 400] = float("nan")
         for out_dtype in (torch.int64, torch.int32):
-            indices = streaming_topk(x, k, end=end, out_dtype=out_dtype)
+            indices = stream_topk(x, k, end=end, out_dtype=out_dtype)
             assert_equal(
                 indices.long(),
                 _lowest_index_topk_ref_end(x, k, end),
-                test_case=f"streaming_topk NaN {dtype} {out_dtype}",
+                test_case=f"stream_topk NaN {dtype} {out_dtype}",
             )
 
-    def test_cutedsl_topk_rejects_unsupported_inputs(self):
+    def test_rejects_unsupported_inputs(self):
         """fp32 input, rows longer than MAX_N, and k outside [1, min(MAX_K, n)]."""
         x = torch.randn(2, 1024, device="cuda")
         with self.assertRaises(ValueError):
-            streaming_topk(x, 8)
+            stream_topk(x, 8)
         long_rows = torch.randn(2, MAX_N + 8, device="cuda", dtype=torch.bfloat16)
         with self.assertRaises(ValueError):
-            streaming_topk(long_rows, 8)
+            stream_topk(long_rows, 8)
         wide = torch.randn(2, 2 * MAX_K, device="cuda", dtype=torch.bfloat16)
         for k in (0, MAX_K + 1):
             with self.assertRaises(ValueError):
-                streaming_topk(wide, k)
+                stream_topk(wide, k)
         with self.assertRaises(ValueError):
-            streaming_topk(wide[:, :64], 65)
+            stream_topk(wide[:, :64], 65)
 
-    def test_cutedsl_topk_rejects_sorted(self):
+    def test_rejects_sorted(self):
         x = torch.randn(2, 1024, device="cuda")
         with self.assertRaises(ValueError):
-            streaming_topk(x, 8, sorted=True)
+            stream_topk(x, 8, sorted=True)
 
 
-class TestStreamTopKAgainstTorch(TestCase):
+class TestStreamTopKAgainstTorch(unittest.TestCase):
     """The streaming kernel against torch.topk, with exact value and index checks."""
 
     @parameterize("case", _stream_exact_cases)
@@ -612,7 +603,7 @@ class TestStreamTopKAgainstTorch(TestCase):
 
         generator = torch.Generator(device="cuda").manual_seed(42)
         x = torch.randn(batch, n, dtype=dtype, device="cuda", generator=generator)
-        indices = streaming_topk(x, k)
+        indices = stream_topk(x, k)
         label = f"stream exact b={batch} n={n} k={k} {dtype}"
         _assert_topk_values_exact(x, k, indices, label)
         assert_equal(indices, _lowest_index_topk_ref(x, k), test_case=label)
@@ -620,7 +611,7 @@ class TestStreamTopKAgainstTorch(TestCase):
             bool((indices[:, 1:] > indices[:, :-1]).all()),
             f"{label}: rows not strictly ascending",
         )
-        indices_i32 = streaming_topk(x, k, out_dtype=torch.int32)
+        indices_i32 = stream_topk(x, k, out_dtype=torch.int32)
         assert_equal(indices_i32.long(), indices, test_case=f"{label} int32")
 
     @parameterize("case", _stream_unique_cases)
@@ -631,7 +622,7 @@ class TestStreamTopKAgainstTorch(TestCase):
             [torch.randperm(n, generator=generator) for _ in range(batch)]
         )
         x = values.to(device="cuda", dtype=dtype)
-        indices = streaming_topk(x, k)
+        indices = stream_topk(x, k)
         label = f"stream unique {dtype} b={batch} n={n} k={k}"
         _assert_topk_indices_match_torch(x, k, indices, label)
         _assert_topk_values_exact(x, k, indices, label)
@@ -668,7 +659,7 @@ class TestStreamTopKAgainstTorch(TestCase):
         )
         generator = torch.Generator(device="cuda").manual_seed(42)
         x = torch.randn(end.numel(), n, dtype=dtype, device="cuda", generator=generator)
-        indices = streaming_topk(x, k, end=end)
+        indices = stream_topk(x, k, end=end)
         label = f"stream end {dtype} k={k}"
         assert_equal(
             indices,
@@ -699,7 +690,7 @@ class TestStreamTopKAgainstTorch(TestCase):
         generator = torch.Generator(device="cuda").manual_seed(42)
         for name, values in _stream_distributions(dtype, generator):
             x = values.to(dtype)
-            indices = streaming_topk(x, k)
+            indices = stream_topk(x, k)
             label = f"stream dist {name} {dtype}"
             if name == "nan":
                 end = torch.full(
@@ -750,7 +741,7 @@ class TestStreamTopKAgainstTorch(TestCase):
                         device="cuda",
                         generator=generator,
                     )
-                indices = streaming_topk(x, k, end=end, out_dtype=out_dtype)
+                indices = stream_topk(x, k, end=end, out_dtype=out_dtype)
                 label = (
                     f"stream sweep {dist} {dtype} b={rows} n={n} k={k} "
                     f"end={end is not None} {out_dtype}"
@@ -767,7 +758,7 @@ class TestStreamTopKAgainstTorch(TestCase):
 
         generator = torch.Generator(device="cuda").manual_seed(42)
         x = torch.randn(batch, n, dtype=dtype, device="cuda", generator=generator)
-        indices = streaming_topk(x, k)
+        indices = stream_topk(x, k)
         label = f"stream max b={batch} n={n} k={k} {dtype}"
         _assert_topk_values_exact(x, k, indices, label)
         assert_equal(indices, _lowest_index_topk_ref(x, k), test_case=label)
@@ -777,7 +768,7 @@ class TestStreamTopKAgainstTorch(TestCase):
         generator = torch.Generator(device="cuda").manual_seed(42)
         x = torch.randn(2, 3, 8192, dtype=dtype, device="cuda", generator=generator)
         k = 1024
-        indices = streaming_topk(x, k)
+        indices = stream_topk(x, k)
         label = f"stream 3d {dtype}"
         _assert_topk_values_exact(x, k, indices, label)
         assert_equal(
@@ -793,11 +784,11 @@ class TestStreamTopKAgainstTorch(TestCase):
         x = base.T
         self.assertFalse(x.is_contiguous())
         k = 256
-        indices = streaming_topk(x, k)
+        indices = stream_topk(x, k)
         label = f"stream noncontig {dtype}"
         _assert_topk_values_exact(x, k, indices, label)
         assert_equal(indices, _lowest_index_topk_ref(x, k), test_case=label)
 
 
 if __name__ == "__main__":
-    run_tests()
+    unittest.main()

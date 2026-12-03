@@ -12,30 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CuTe DSL streaming top-k for 16-bit rows (bf16 / fp16), one CTA per row.
+"""Streaming Top-K indices for BF16 and FP16 rows.
 
-A sampled threshold normally allows one full streaming pass over each row. It filters
-the row into a shared buffer of candidates — one 32-bit word each, the order-preserving
-key of the value in the high half and the low 16 bits of its index in the low half, so
-candidates stay in index order — and a two-byte radix select finds the k-th key.
-
-When a round of hits would overflow the buffer, the buffer is first cut to its top k
-and the threshold becomes their minimum, compared with ``>`` from then on: an element
-equal to it has a larger index than every kept tie, so it can never be selected. When
-the sampled threshold turns out too high (fewer than k elements reach it), the row is
-streamed again with ``t = -inf``.
-
-Limits: ``k <= MAX_K`` leaves room for one full round of hits after a cut, and rows
-have at most ``MAX_N = 2**21`` elements, the 32 segments that ``seg_start`` covers.
+A CTA streams one row through a shared-memory ring and retains thresholded
+candidates. Radix selection compacts the buffer whenever it fills. If a
+sampled threshold yields too few candidates, the CTA rescans with no cutoff.
 """
 
-from typing import Any, NamedTuple
+from collections.abc import Callable
+from typing import Literal, NamedTuple
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Int32, Int64, const_expr
-from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass._mlir import ir
+from cutlass.cutlass_dsl import JitCompiledFunction, T, dsl_user_op
 from quack.compile_utils import make_fake_tensor
 
 from magi_attention.utils import nvtx
@@ -54,6 +47,7 @@ from .cutedsl_utils import (
     mbar_arrive_expect_tx,
     mbar_init,
     mbar_wait,
+    packed_float16_to_ordered16,
     red_shared_add_u32,
     red_shared_min_u32,
     st_global_b32,
@@ -62,9 +56,9 @@ from .cutedsl_utils import (
 )
 from .dsl_compat import SmemAllocator
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Streaming layout and supported bounds
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 # Each ring stage holds one 8 KiB tile of 16-bit elements.
 TILE_ELEMS = 4096
@@ -88,18 +82,26 @@ INDEX_SEGMENTS = 32
 MAX_K = CAND_CAPACITY - ROUND_ELEMS
 MAX_N = INDEX_SEGMENTS * INDEX_SEGMENT_ELEMS
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # PTX helpers
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 
-def _cmp_nibble(op: str, ty: str):
+def _make_threshold_mask(
+    op: Literal["ge", "gt"], ty: Literal["bf16", "f16"]
+) -> Callable[..., Int32]:
+    """Specialize the packed four-value comparison for a predicate and dtype."""
+
     @dsl_user_op
-    def cmp_nibble(
-        w_lo: Int32, w_hi: Int32, thr_x2: Int32, *, loc=None, ip=None
+    def compare(
+        w_lo: Int32,
+        w_hi: Int32,
+        thr_x2: Int32,
+        *,
+        loc: ir.Location | None = None,
+        ip: ir.InsertionPoint | None = None,
     ) -> Int32:
-        """Bit e (e < 4) is set when the e-th 16-bit float of (w_lo, w_hi) compares ``op``
-        to the threshold replicated in both halves of ``thr_x2``. NaN compares false."""
+        """Pack four comparisons against the threshold into a four-bit mask."""
         return Int32(
             _asm(
                 T.i32(),
@@ -123,39 +125,21 @@ def _cmp_nibble(op: str, ty: str):
             )
         )
 
-    return cmp_nibble
+    return compare
 
 
-# cmp_nibble per (compare, 16-bit float type): "ge" before a cut, "gt" after it.
-_CMP = {(op, ty): _cmp_nibble(op, ty) for op in ("ge", "gt") for ty in ("bf16", "f16")}
+# Filtering includes ties until the buffer has been compacted once.
+_CMP = {
+    ("ge", "bf16"): _make_threshold_mask("ge", "bf16"),
+    ("ge", "f16"): _make_threshold_mask("ge", "f16"),
+    ("gt", "bf16"): _make_threshold_mask("gt", "bf16"),
+    ("gt", "f16"): _make_threshold_mask("gt", "f16"),
+}
 
 
-@dsl_user_op
-def to_key_x2(w: Int32, *, loc=None, ip=None) -> Int32:
-    """``StreamTopK.to_key`` of each of the two 16-bit floats packed in ``w``."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [Int32(w).ir_value(loc=loc, ip=ip)],
-            "{\n\t.reg .b32 s, m;\n\t"
-            "shr.u32 s, $1, 15;\n\t"  # sign bits to bits 0 and 16
-            "and.b32 s, s, 0x00010001;\n\t"  # one 1 per negative half
-            "mul.lo.u32 m, s, 0x7FFF;\n\t"  # 0x7FFF in each negative half
-            "xor.b32 m, m, 0x80008000;\n\t"  # 0xFFFF if negative, else 0x8000
-            "xor.b32 m, $1, m;\n\t"  # b | 0x8000 if positive, else ~b
-            # ~b + 1 cannot carry into the other half: ~b is below 0x8000.
-            "add.u32 $0, m, s;\n\t}",  # negative: ~b + 1 = 0x10000 - b
-            "=r,r",
-            False,
-            loc,
-            ip,
-        )
-    )
-
-
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Kernel
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 # Shared-storage layouts: 256 key-byte bins and an unused sink, padded to 16 B.
 HIST_BINS = 256
@@ -171,7 +155,7 @@ RESCAN_BAR = 2  # the consumers and producer warp, once per row with end > k
 
 
 class SmemAddrs(NamedTuple):
-    """Shared-memory addresses of the ``SharedStorage`` fields of ``StreamTopK.__call__``."""
+    """Shared-memory addresses for the ring, counters, and candidates."""
 
     full_bar: Int32
     empty_bar: Int32
@@ -199,7 +183,10 @@ class StreamTopK:
     ``end <= k`` is written directly by the consumers.
     """
 
-    def __init__(self, dtype_tag: str, out_i64: bool, has_end: bool):
+    def __init__(
+        self, dtype_tag: Literal["bf16", "f16"], out_i64: bool, has_end: bool
+    ) -> None:
+        """Specialize the value dtype, output index type, and row boundaries."""
         self.ty = dtype_tag
         neg_inf_bits = {"bf16": 0xFF80, "f16": 0xFC00}
         self.neg_inf = neg_inf_bits[dtype_tag]
@@ -210,8 +197,15 @@ class StreamTopK:
 
     @cute.jit
     def __call__(
-        self, mX: cute.Tensor, mEnd: cute.Tensor, mOut: cute.Tensor, k: Int32, stream
-    ):
+        self,
+        mX: cute.Tensor,
+        mEnd: cute.Tensor,
+        mOut: cute.Tensor,
+        k: Int32,
+        stream: cuda.CUstream,
+    ) -> None:
+        """Allocate shared storage and launch one CTA per row."""
+
         @cute.struct
         class SharedStorage:
             # full_bar[s]: the bulk copy into ring stage s completed (one producer arrival
@@ -255,7 +249,10 @@ class StreamTopK:
         )
 
     @cute.kernel
-    def kernel(self, mX: cute.Tensor, mEnd: cute.Tensor, mOut: cute.Tensor, k: Int32):
+    def kernel(
+        self, mX: cute.Tensor, mEnd: cute.Tensor, mOut: cute.Tensor, k: Int32
+    ) -> None:
+        """Assign one producer warp and the remaining warps to selection."""
         tidx = cute.arch.thread_idx()[0]
         warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
         lane = cute.arch.lane_idx()
@@ -338,7 +335,7 @@ class StreamTopK:
         end: Int32,
         num_tiles: Int32,
         tile_seq_base: Int32,
-    ):
+    ) -> None:
         """Stream tiles ``0 .. num_tiles - 1`` of the row through the ring; called by lane 0
         of the producer warp.
 
@@ -394,7 +391,7 @@ class StreamTopK:
         tidx: Int32,
         lane: Int32,
         warp: Int32,
-    ):
+    ) -> None:
         """Requires ``end > k``; all consumer threads must participate."""
         thr_bits = self.sample_threshold(row_ptr, end, k, smem, tidx, lane, warp)
         num_cand = self.filter_row(
@@ -665,7 +662,7 @@ class StreamTopK:
         tidx: Int32,
         lane: Int32,
         warp: Int32,
-    ):
+    ) -> None:
         """Store the indices of the top k candidates ascending, and pad the row with -1
         up to k; called by all consumer threads."""
         # The candidate words and histogram counts of the last round must be visible to
@@ -706,7 +703,7 @@ class StreamTopK:
         tidx: Int32,
         lane: Int32,
         warp: Int32,
-    ):
+    ) -> None:
         """Store every non-NaN index of ``[0, end)`` ascending and pad the tail with -1,
         for a row with ``end <= k``; called by all consumer threads."""
         written = Int32(0)
@@ -759,14 +756,15 @@ class StreamTopK:
         return b
 
     @cute.jit
-    def store_out(self, out_row: Int64, i: Int32, v: Int32):
+    def store_out(self, out_row: Int64, i: Int32, v: Int32) -> None:
+        """Store an index using the output tensor dtype."""
         if const_expr(self.out_i64):
             st_global_b64(out_row + Int64(i) * 8, Int64(v))
         else:
             st_global_b32(out_row + Int64(i) * 4, v)
 
     @cute.jit
-    def reset_filter_state(self, hist_hi: Int32, seg_cur: Int32, tidx: Int32):
+    def reset_filter_state(self, hist_hi: Int32, seg_cur: Int32, tidx: Int32) -> None:
         """Empty the high-byte histogram and the segment table of the candidate buffer.
         Called by all consumer threads before a filter pass."""
         st_shared_b32(hist_hi + tidx * 4, Int32(0))
@@ -790,7 +788,12 @@ class StreamTopK:
 
     @cute.jit
     def hit_mask(
-        self, buf: Int32, chunk_offs, chunk_shifts, thr_x2: Int32, strict_gt: Int32
+        self,
+        buf: Int32,
+        chunk_offs: tuple[Int32, ...],
+        chunk_shifts: tuple[Int32, ...],
+        thr_x2: Int32,
+        strict_gt: Int32,
     ) -> Int32:
         """Bit e is set when element e of this thread's 32 in the tile at ``buf`` passes
         the threshold: ``>`` when ``strict_gt``, else ``>=``."""
@@ -814,7 +817,9 @@ class StreamTopK:
         return mask
 
     @cute.jit
-    def block_sum(self, v: Int32, lane: Int32, warp: Int32, buf: Int32, parity: Int32):
+    def block_sum(
+        self, v: Int32, lane: Int32, warp: Int32, buf: Int32, parity: Int32
+    ) -> tuple[Int32, Int32]:
         """Exclusive prefix sum and total of ``v`` over the consumer threads in thread
         order. Called by all consumer threads; one ``CONSUMER_BAR`` barrier.
 
@@ -850,7 +855,7 @@ class StreamTopK:
     @cute.jit
     def block_sum2(
         self, a: Int32, b: Int32, lane: Int32, warp: Int32, buf: Int32, parity: Int32
-    ):
+    ) -> tuple[Int32, Int32, Int32, Int32]:
         """``block_sum`` of two counts at once: prefix of ``a``, prefix of ``b``, total of
         ``a``, total of ``b``."""
         assert const_expr(CONSUMER_WARPS == 8), "warp totals use three shuffle steps"
@@ -899,7 +904,7 @@ class StreamTopK:
         tidx: Int32,
         lane: Int32,
         warp: Int32,
-    ):
+    ) -> tuple[Int32, Int32]:
         """The bin b of a ``HIST_BINS``-bin histogram with ``count(> b) < rank <=
         count(>= b)``, and ``count(> b)``; requires ``1 <= rank <= count(>= 0)``. Called by
         all consumer threads, thread t reading bin t; the result is broadcast through
@@ -940,7 +945,7 @@ class StreamTopK:
         prefix: Int32,
         hist: Int32,
         tidx: Int32,
-    ):
+    ) -> None:
         """Histogram of the high key byte, or (``low_byte``) of the low key byte among the
         keys whose high byte is ``prefix``, over the ``cnt`` values at ``vals``: 16-bit
         floats (``raw16``) or candidate words. Values past ``cnt`` and keys outside
@@ -960,7 +965,7 @@ class StreamTopK:
             for j in cutlass.range_constexpr(4):
                 halves = 2 if const_expr(raw16) else 1
                 if const_expr(raw16):
-                    key2 = to_key_x2(w[j])
+                    key2 = packed_float16_to_ordered16(w[j])
                 else:
                     key2 = w[j]
                 for h in cutlass.range_constexpr(halves):
@@ -993,7 +998,7 @@ class StreamTopK:
         tidx: Int32,
         lane: Int32,
         warp: Int32,
-    ):
+    ) -> tuple[Int32, Int32]:
         """Key of the ``rank``-th largest of the ``cnt`` values at ``vals``, and how many
         values with that key the top ``rank`` takes; requires ``1 <= rank <= cnt``.
         ``have_hi``: ``smem.hist_hi`` already holds the high-byte histogram of the values,
@@ -1167,14 +1172,14 @@ class StreamTopK:
         return total
 
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Host entry
-# ====================================================================
+# ---------------------------------------------------------------------------
 
-_compiled_cache: dict[tuple, Any] = {}
+_COMPILED: dict[tuple[torch.dtype, torch.dtype, bool], JitCompiledFunction] = {}
 
 
-def stream_topk_indices(
+def _launch_stream_topk(
     x: torch.Tensor,
     k: int,
     end: torch.Tensor | None,
@@ -1199,9 +1204,9 @@ def stream_topk_indices(
         assert end.dtype == torch.int32 and end.shape == (rows,) and end.is_contiguous()
         end_t = end
     key = (x.dtype, out_dtype, end is not None)
-    if key not in _compiled_cache:
+    if key not in _COMPILED:
         rows_sym, n_sym = cute.sym_int(), cute.sym_int()
-        _compiled_cache[key] = cute.compile(
+        _COMPILED[key] = cute.compile(
             StreamTopK(
                 "bf16" if x.dtype == torch.bfloat16 else "f16",
                 out_dtype == torch.int64,
@@ -1222,16 +1227,17 @@ def stream_topk_indices(
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi",
         )
-    _compiled_cache[key](x, end_t, out, k)
+    _COMPILED[key](x, end_t, out, k)
+
     return out
 
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Public API
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 
-def streaming_topk(
+def stream_topk(
     x: torch.Tensor,
     k: int,
     *,
@@ -1251,20 +1257,20 @@ def streaming_topk(
     default).  ``out_dtype`` is torch.int64 (default) or torch.int32.
     """
     if sorted:
-        raise ValueError("streaming_topk does not support sorted=True")
+        raise ValueError("stream_topk does not support sorted=True")
 
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).contiguous()
     rows, n = x2d.shape
     if x2d.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError(f"streaming_topk needs a bf16 / fp16 input, got {x2d.dtype}")
+        raise ValueError(f"stream_topk needs a bf16 / fp16 input, got {x2d.dtype!r}")
     if n > MAX_N:
         raise ValueError(f"rows longer than {MAX_N} are not supported, got n={n}")
     if not 1 <= k <= min(MAX_K, n):
         raise ValueError(f"k must be in [1, min({MAX_K}, n={n})], got {k}")
     if end is not None:
         end = end.reshape(-1).to(torch.int32).contiguous()
-    with nvtx.record(f"DSA/cutedsl_topk_stream rows={rows} cols={n} k={k}"):
+    with nvtx.record(f"stream_topk rows={rows} cols={n} k={k}"):
         pad = (-n) % 8
         if pad or x2d.data_ptr() % 16:
             # Rows must start 16 B aligned; the padding is excluded through ``end``.
@@ -1273,6 +1279,6 @@ def streaming_topk(
                 end = torch.full((rows,), n, dtype=torch.int32, device=x2d.device)
             else:
                 end = end.clamp(max=n)
-        indices = stream_topk_indices(x2d, k, end, out_dtype)
+        indices = _launch_stream_topk(x2d, k, end, out_dtype)
 
     return indices.reshape(*orig_shape[:-1], k)
