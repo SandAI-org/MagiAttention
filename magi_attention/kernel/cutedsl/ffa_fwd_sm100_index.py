@@ -40,7 +40,6 @@ from quack import copy_utils, layout_utils
 from quack.cute_dsl_utils import ParamsBase
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
-from magi_attention.kernel.cutedsl.ffa_utils import validate_index_rows
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import normalize_index_sparse_lengths
 
@@ -56,7 +55,7 @@ from .dsl_compat import (
     TmemAllocator,
     make_trivial_tiled_mma,
 )
-from .ffa_utils import aligned_rows, maybe_contiguous
+from .ffa_utils import aligned_rows, maybe_contiguous, validate_index_rows
 from .mask import mask_r2p_lambda
 from .named_barrier import NamedBarrierFwdSm100
 from .pack_gqa import pack_gqa_layout

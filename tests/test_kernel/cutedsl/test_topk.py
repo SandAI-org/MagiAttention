@@ -27,7 +27,7 @@ from itertools import product
 import torch
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl.topk import cutedsl_topk
+from magi_attention.kernel.cutedsl.topk import radix_topk
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close, assert_equal
 
@@ -69,7 +69,7 @@ def _verify_topk_indices(x: torch.Tensor, k: int, indices: torch.Tensor) -> None
         ref_values,
         atol=1e-5,
         rtol=1e-5,
-        test_case="cutedsl_topk values",
+        test_case="radix_topk values",
     )
 
 
@@ -91,19 +91,19 @@ class TestCuteDSLTopK(TestCase):
         generator = torch.Generator(device="cuda").manual_seed(42)
         x = torch.randn(batch, n, dtype=dtype, device="cuda", generator=generator)
 
-        indices = cutedsl_topk(x, k, sorted=False)
+        indices = radix_topk(x, k, sorted=False)
         _verify_topk_indices(x, k, indices)
         self.assertTrue(
             bool((indices[:, 1:] > indices[:, :-1]).all()),
             "rows not strictly ascending",
         )
-        assert_equal(indices, cutedsl_topk(x, k), test_case="cutedsl_topk default args")
-        indices_i32 = cutedsl_topk(x, k, out_dtype=torch.int32)
+        assert_equal(indices, radix_topk(x, k), test_case="radix_topk default args")
+        indices_i32 = radix_topk(x, k, out_dtype=torch.int32)
         self.assertEqual(indices_i32.dtype, torch.int32)
         assert_equal(
             indices_i32.long(),
             indices,
-            test_case="cutedsl_topk int32 indices",
+            test_case="radix_topk int32 indices",
         )
 
     @parameterize("case", _tie_cases)
@@ -116,11 +116,11 @@ class TestCuteDSLTopK(TestCase):
             dtype
         )
 
-        indices = cutedsl_topk(x, k)
+        indices = radix_topk(x, k)
         assert_equal(
             indices,
             _lowest_index_topk_ref(x, k),
-            test_case="cutedsl_topk lowest-index ties",
+            test_case="radix_topk lowest-index ties",
         )
 
     @parameterize("dtype", _dtypes)
@@ -135,7 +135,7 @@ class TestCuteDSLTopK(TestCase):
         x = storage[1:].view(batch, n)
         self.assertTrue(x.data_ptr() % 16)
 
-        _verify_topk_indices(x, k, cutedsl_topk(x, k))
+        _verify_topk_indices(x, k, radix_topk(x, k))
 
     @parameterize("dtype", _dtypes)
     def test_cutedsl_topk_concurrent_streams(self, dtype):
@@ -150,7 +150,7 @@ class TestCuteDSLTopK(TestCase):
         ]
         refs = [_lowest_index_topk_ref(x, k) for x in inputs]
         # JIT-compile before the timed window below.
-        cutedsl_topk(inputs[0], k)
+        radix_topk(inputs[0], k)
 
         main_stream = torch.cuda.current_stream()
         streams = [torch.cuda.Stream() for _ in range(2)]
@@ -162,7 +162,7 @@ class TestCuteDSLTopK(TestCase):
         for _ in range(num_iters):
             for i, s in enumerate(streams):
                 with torch.cuda.stream(s):
-                    outputs[i].append(cutedsl_topk(inputs[i], k))
+                    outputs[i].append(radix_topk(inputs[i], k))
         for s in streams:
             main_stream.wait_stream(s)
         torch.cuda.synchronize()
@@ -170,13 +170,13 @@ class TestCuteDSLTopK(TestCase):
         for i in range(2):
             for out in outputs[i]:
                 assert_equal(
-                    out, refs[i], test_case=f"cutedsl_topk concurrent stream {i}"
+                    out, refs[i], test_case=f"radix_topk concurrent stream {i}"
                 )
 
     def test_cutedsl_topk_rejects_sorted(self):
         x = torch.randn(2, 1024, device="cuda")
         with self.assertRaises(ValueError):
-            cutedsl_topk(x, 8, sorted=True)
+            radix_topk(x, 8, sorted=True)
 
 
 if __name__ == "__main__":

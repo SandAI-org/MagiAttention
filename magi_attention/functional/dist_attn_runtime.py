@@ -27,6 +27,7 @@ from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import GrpCollBufferName, MagiAttentionKernelBackend
+from magi_attention.config import SinkGradReduceOp
 from magi_attention.meta.collection import CalcMeta, CommMeta
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.utils import is_same_process_group, nvtx
@@ -80,7 +81,7 @@ class DistAttnRuntime:
         cp_group_gc: dist.ProcessGroup,
         cp_group_gr: dist.ProcessGroup,
         *,
-        dsink_all_reduce_op: str | None = None,
+        dsink_all_reduce_op: SinkGradReduceOp | None = None,
     ):
         self.comm_meta = comm_meta
         self.calc_meta = calc_meta
@@ -1033,7 +1034,7 @@ class DistAttnRuntime:
 
     @property
     def dsink_reduce_op(self) -> ReduceOp | None:
-        op = self._dsink_all_reduce_op
+        op: str | None = self._dsink_all_reduce_op
         if op is None:
             op = env.comm.dsink_all_reduce_op()
         return {

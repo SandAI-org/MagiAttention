@@ -37,7 +37,6 @@ from quack import copy_utils, layout_utils
 from quack.cute_dsl_utils import ParamsBase
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
-from magi_attention.kernel.cutedsl.ffa_utils import validate_index_rows
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import (
     normalize_index_sparse_lengths,
@@ -59,7 +58,7 @@ from .dsl_compat import (
 )
 from .ffa_bwd_postprocess import bwd_postprocess_rowmajor
 from .ffa_bwd_preprocess import bwd_preprocess
-from .ffa_utils import maybe_contiguous
+from .ffa_utils import maybe_contiguous, validate_index_rows
 from .named_barrier import NamedBarrierBwdSm100Index
 from .seqlen_info import SeqlenInfoQK
 from .tile_scheduler import (

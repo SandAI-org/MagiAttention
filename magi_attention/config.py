@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeAlias, get_args
 
 from magi_attention import env
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
@@ -36,6 +36,7 @@ from magi_attention.meta.solver.overlap_solver import (
 
 __all__ = [
     "DistAttnConfig",
+    "SinkGradReduceOp",
     "DispatchConfig",
     "DispatchAlg",
     "LBDispatchAlg",
@@ -52,6 +53,9 @@ __all__ = [
 ]
 
 
+SinkGradReduceOp: TypeAlias = Literal["none", "sum", "avg"]
+
+
 @dataclass(frozen=True)
 class DistAttnConfig:
     """The overall config dataclass for dist-attn
@@ -65,10 +69,13 @@ class DistAttnConfig:
     # by toggling the env variable ``MAGI_ATTENTION_NATIVE_GRPCOLL`` to ``1``
     grpcoll_config: GrpCollConfig = GrpCollConfig()
     # None delegates to the package-wide default for existing library callers.
-    dsink_all_reduce_op: Literal["none", "sum", "avg"] | None = None
+    dsink_all_reduce_op: SinkGradReduceOp | None = None
 
     def __post_init__(self):
-        if self.dsink_all_reduce_op not in (None, "none", "sum", "avg"):
+        if (
+            self.dsink_all_reduce_op is not None
+            and self.dsink_all_reduce_op not in get_args(SinkGradReduceOp)
+        ):
             raise ValueError(
                 f"Unsupported attention sink gradient reduction: {self.dsink_all_reduce_op!r}"
             )

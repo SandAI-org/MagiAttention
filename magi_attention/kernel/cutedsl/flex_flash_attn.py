@@ -894,9 +894,14 @@ def _flex_flash_attn_bwd(
     out: torch.Tensor,
     lse: torch.Tensor,
     dout: torch.Tensor,
+    *,
+    dlse: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None,
+    sink_layout: AttnSinkLayout = "sh",
     dq: torch.Tensor | None = None,
     dk: torch.Tensor | None = None,
     dv: torch.Tensor | None = None,
+    dsink: torch.Tensor | None = None,
     dq_type: torch.dtype | None = None,
     dk_type: torch.dtype | None = None,
     dv_type: torch.dtype | None = None,
@@ -907,9 +912,8 @@ def _flex_flash_attn_bwd(
     max_seqlen_k: int | None = None,
     softmax_scale: float | None = None,
     softcap: float = 0.0,
-    sink: torch.Tensor | None = None,
-    sink_layout: AttnSinkLayout = "sh",
     bwd_pack_factor: int = 1,
+    cat_gqa: bool = False,
     deterministic: bool = False,
     disable_fwd_atomic_reduction: bool = False,
     disable_bwd_dkv_atomic_reduction: bool = False,
@@ -917,16 +921,13 @@ def _flex_flash_attn_bwd(
     range_merge: bool | RangeMergePlan = False,
     declared_q_full_coverage: bool = False,
     declared_k_full_coverage: bool = False,
-    dsink: torch.Tensor | None = None,
     sm_margin: int = 0,
-    cat_gqa: bool = False,
-    dlse: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Backward pass for FlexFlashAttention.
 
     Args:
-        sink: the forward's ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
         dlse: optional FP32 adjoint of the natural-log LSE, with the same shape.
+        sink: the forward's ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
         dsink: optional fp32 ``[n_sink, num_head]`` buffer, overwritten.
         bwd_pack_factor: number of q heads of one kv head that share the rows
             of one Q tile; with fewer than ``qhead_per_kvhead`` the tile also
@@ -2132,10 +2133,11 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             out=out,
             lse=lse,
             dout=dout,
-            softmax_scale=ctx.softmax_scale,
-            mask_types=ctx.mask_types,
+            dlse=dlse,
             sink=sink,
             sink_layout=ctx.sink_layout,
+            softmax_scale=ctx.softmax_scale,
+            mask_types=ctx.mask_types,
             softcap=ctx.softcap,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
@@ -2153,7 +2155,6 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dq_type=q.dtype,
             dk_type=k.dtype,
             dv_type=v.dtype,
-            dlse=dlse,
         )
 
         if dsink is not None:

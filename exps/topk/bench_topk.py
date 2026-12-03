@@ -40,8 +40,8 @@ from typing import Any, NamedTuple, Optional
 
 import torch
 
-from magi_attention.kernel.cutedsl.topk import cutedsl_topk
-from magi_attention.kernel.cutedsl.topk_stream import cutedsl_topk_stream
+from magi_attention.kernel.cutedsl.topk import radix_topk
+from magi_attention.kernel.cutedsl.topk_stream import streaming_topk
 
 # ---------------------------------------------------------------------------
 # Backend dispatch helpers (all return indices only)
@@ -52,18 +52,10 @@ def _torch_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
     return torch.topk(x, k, dim=-1, sorted=sorted).indices
 
 
-def _radix_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
-    return cutedsl_topk(x, k, sorted=sorted)
-
-
-def _streaming_topk(x: torch.Tensor, k: int, *, sorted: bool) -> torch.Tensor:
-    return cutedsl_topk_stream(x, k, sorted=sorted)
-
-
 BACKENDS = {
     "torch": _torch_topk,
-    "cutedsl": _radix_topk,
-    "cutedsl_stream": _streaming_topk,
+    "cutedsl": radix_topk,
+    "cutedsl_stream": streaming_topk,
 }
 
 

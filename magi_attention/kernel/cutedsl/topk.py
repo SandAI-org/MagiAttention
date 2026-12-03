@@ -38,7 +38,7 @@ Supports: float32, float16, bfloat16 inputs on CUDA.
 
 Public API
 ----------
-- ``cutedsl_topk(x, k, sorted=False, out_dtype=torch.int64)`` -> ``indices``
+- ``radix_topk(x, k, sorted=False, out_dtype=torch.int64)`` -> ``indices``
 """
 
 from __future__ import annotations
@@ -1043,7 +1043,7 @@ def _cute_topk_indices(
 # ====================================================================
 
 
-def cutedsl_topk(
+def radix_topk(
     x: torch.Tensor,
     k: int,
     *,
@@ -1058,7 +1058,7 @@ def cutedsl_topk(
     torch.int64 (default) or torch.int32.
     """
     if sorted:
-        raise ValueError("cutedsl_topk does not support sorted=True")
+        raise ValueError("radix_topk does not support sorted=True")
 
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).contiguous()

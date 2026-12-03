@@ -1231,7 +1231,7 @@ def stream_topk_indices(
 # ====================================================================
 
 
-def cutedsl_topk_stream(
+def streaming_topk(
     x: torch.Tensor,
     k: int,
     *,
@@ -1251,15 +1251,13 @@ def cutedsl_topk_stream(
     default).  ``out_dtype`` is torch.int64 (default) or torch.int32.
     """
     if sorted:
-        raise ValueError("cutedsl_topk_stream does not support sorted=True")
+        raise ValueError("streaming_topk does not support sorted=True")
 
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).contiguous()
     rows, n = x2d.shape
     if x2d.dtype not in (torch.bfloat16, torch.float16):
-        raise ValueError(
-            f"cutedsl_topk_stream needs a bf16 / fp16 input, got {x2d.dtype}"
-        )
+        raise ValueError(f"streaming_topk needs a bf16 / fp16 input, got {x2d.dtype}")
     if n > MAX_N:
         raise ValueError(f"rows longer than {MAX_N} are not supported, got n={n}")
     if not 1 <= k <= min(MAX_K, n):
