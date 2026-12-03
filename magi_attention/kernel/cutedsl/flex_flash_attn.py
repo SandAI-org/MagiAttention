@@ -926,36 +926,73 @@ def _flex_flash_attn_bwd(
     """Backward pass for FlexFlashAttention.
 
     Args:
-        dlse: optional FP32 adjoint of the natural-log LSE, with the same shape.
-        sink: the forward's ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
-        dsink: optional fp32 ``[n_sink, num_head]`` buffer, overwritten.
-        bwd_pack_factor: number of q heads of one kv head that share the rows
-            of one Q tile; with fewer than ``qhead_per_kvhead`` the tile also
-            walks the remaining packed groups of its kv head.
-            ``select_bwd_gqa_fold`` holds the rules and raises on a value it
-            cannot serve.
-        cat_gqa: with ``bwd_pack_factor=1``, one CTA per (K tile, kv head)
-            walks the q heads of its group back to back, so dK/dV of the group
-            accumulate in one CTA and are stored once: dense GQA skips the fp32
-            dK/dV reduction. Ignored for MHA. SM100/SM110 only; no block
-            sparsity.
-        dq_type, dk_type, dv_type: dtype of each gradient, one of fp32/fp16/bf16.
-            ``None`` takes the dtype of the caller-provided buffer, else on
-            SM100/SM110 fp32 for dQ and for reduced dK/dV and the input dtype
-            for single-writer dK/dV. SM80/SM90/SM120 default to and accept only
-            the input dtype. ``dk_type`` must equal ``dv_type``.
-        dq, dk, dv: optional caller buffers. On reducing paths (dQ always;
-            dK/dV on dense GQA without ``cat_gqa`` and on ranges with atomic
-            dK/dV) the postprocess adds the gradient onto the buffer;
-            single-writer dK/dV paths (dense MHA, dense ``cat_gqa``, ranges
-            with ``disable_bwd_dkv_atomic_reduction``) overwrite it.
-        declared_q_full_coverage: q_ranges cover every Q token, so the dQ
-            hole-zeroing sweep is skipped. Overlap is allowed. False is always
-            safe.
-        declared_k_full_coverage: k_ranges are a sorted partition of K. Skips
-            the dK/dV hole-zeroing sweep and bounds the scheduler by
-            ``total_k`` (``sum(len) <= total_k``). Overlapping k ranges must
-            not set this.
+        q: Forward queries of shape ``[B, Sq, Hq, D]``, or ``[Tq, Hq, D]``
+            with ranges.
+        k: Forward keys of shape ``[B, Sk, Hkv, D]``, or ``[Tk, Hkv, D]``
+            with ranges.
+        v: Forward values of shape ``[B, Sk, Hkv, Dv]``, or
+            ``[Tk, Hkv, Dv]`` with ranges.
+        out: Forward output with the query token and head layout and value
+            head dimension ``Dv``. Uses the input dtype.
+        lse: Forward FP32 natural-log softmax normalizer of shape
+            ``[B, Hq, Sq]``, or ``[Tq, Hq]`` with ranges.
+        dout: Gradient of ``out`` with the same shape and dtype.
+        dlse: Optional FP32 gradient of ``lse`` with the same shape.
+        sink: Optional forward sink logits of shape ``[n_sink, Hq]``.
+        sink_layout: Layout of the sink logits. Backward supports ``"sh"``.
+        dq: Optional dQ buffer. The postprocess adds the gradient to it.
+        dk: Optional dK buffer. Reducing paths accumulate into it and
+            single-writer paths overwrite it.
+        dv: Optional dV buffer with the same write semantics as ``dk``.
+        dsink: Optional FP32 sink gradient buffer of shape
+            ``[n_sink, Hq]``, overwritten when ``sink`` is supplied.
+        dq_type: dQ dtype. Defaults to the supplied buffer dtype, otherwise
+            FP32 on SM100/SM110 and the input dtype on other architectures.
+        dk_type: dK dtype. Defaults to the supplied buffer dtype, otherwise
+            FP32 on SM100/SM110 reducing paths and the input dtype elsewhere.
+        dv_type: dV dtype, with the same resolution rules as ``dk_type``.
+            The resolved dK and dV dtypes must match.
+        q_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with
+            half-open query ranges. Omit both ranges for dense inputs.
+        k_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with the
+            half-open key range paired with each query range.
+        mask_types: Shared ``MT_MAP.full`` or ``MT_MAP.causal`` mask key,
+            or one CUDA int32 mask key per range pair on SM100/SM110.
+        max_seqlen_q: Upper bound on query range length. Defaults to ``Tq``
+            for ranges. Dense inputs use their tensor shape.
+        max_seqlen_k: Upper bound on key range length. Defaults to ``Tk``
+            for ranges. Dense inputs use their tensor shape.
+        softmax_scale: Forward score scale. Defaults to ``1 / sqrt(D)``.
+        softcap: Forward logit soft cap. Zero disables it. A positive cap
+            requires SM100/SM110 and excludes custom score modifiers.
+        bwd_pack_factor: Number of query heads sharing the rows of one Q
+            tile. Must divide the number of query heads per KV head. Values
+            above one require SM100/SM110 range kernels. With partial packing,
+            the tile also loops over the remaining groups of its KV head.
+        cat_gqa: With ``bwd_pack_factor=1``, use one CTA per K tile and KV
+            head to accumulate dK/dV across all query heads in the group.
+            Ignored for MHA. Requires SM100/SM110 without block sparsity.
+        deterministic: Request deterministic gradient accumulation for
+            dense backward on SM90/SM100/SM110.
+        disable_fwd_atomic_reduction: Match a direct-store forward. On
+            SM100/SM110 ranges this enables direct initialization of
+            the dQ accumulator. Without range merging, the query ranges
+            must be sorted and disjoint.
+        disable_bwd_dkv_atomic_reduction: Store dK/dV directly on
+            SM100/SM110 ranges with a unique writer per KV tile and head.
+        flex_attn_args: Optional score and mask modifiers, auxiliary
+            tensors, and backward block-sparse metadata. See
+            :class:`TorchFlexAttnArgs`.
+        range_merge: Merge backward ranges along the key axis on
+            SM100/SM110. Pass ``True`` to build the merge or supply a
+            prebuilt ``RangeMergePlan``. Requires direct dK/dV stores.
+        declared_q_full_coverage: Query ranges cover every Q token, so the
+            dQ hole-zeroing sweep can be skipped. Overlap is allowed.
+        declared_k_full_coverage: Key ranges form a sorted partition of K,
+            so the dK/dV hole-zeroing sweep can be skipped and the
+            scheduler can use ``total_k`` as its bound.
+        sm_margin: Number of SMs to reserve for concurrent work.
+            A positive margin requires SM100/SM110 range kernels.
 
     Returns:
         A tuple of (dQ, dK, dV, dsink): the gradients with the shapes of q, k, v
