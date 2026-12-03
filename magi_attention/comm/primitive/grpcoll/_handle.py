@@ -16,7 +16,12 @@ from dataclasses import dataclass
 
 import torch
 
-__all__ = ["GrpCollHandle", "GrpCollIntraHandle", "GrpCollInterHandle"]
+__all__ = [
+    "GrpCollHandle",
+    "GrpCollIntraHandle",
+    "GrpCollInterHandle",
+    "GrpCollSymmHandle",
+]
 
 
 @dataclass
@@ -150,3 +155,61 @@ class GrpCollInterHandle(GrpCollHandle):
     @property
     def num_rdma_recv_tokens(self) -> int:
         return self.send_nvl_head.size(0)
+
+
+@dataclass
+class GrpCollSymmHandle(GrpCollHandle):
+    """Host routing metadata handle for symmetric-memory group collective
+    that is passed from symmetric group-cast to symmetric group-reduce
+    or to cached group-cast so all-gathered per-rank split and peer routing
+    tables are reused without repeating host metadata collection.
+
+    num_tokens:
+        input token count on this rank for group-cast (or output token count
+        on this rank for the symmetric group-reduce).
+    num_recv_tokens:
+        output buffer token count on this rank for group-cast (or input buffer
+        token count on this rank for the symmetric group-reduce).
+    input_split_sizes_per_rank:
+        per-rank group-cast input split sizes (symmetric group-reduce output
+        split sizes).
+    output_split_sizes_per_rank:
+        per-rank group-cast output split sizes (symmetric group-reduce input
+        split sizes).
+    dst_indices_per_rank:
+        per-rank group-cast destination rank lists per input split
+        (symmetric group-reduce source rank lists per output split).
+    src_index_per_rank:
+        per-rank group-cast source rank per output split
+        (symmetric group-reduce destination rank per input split).
+    """
+
+    num_tokens: int
+    num_recv_tokens: int
+    input_split_sizes_per_rank: list[list[int]]
+    output_split_sizes_per_rank: list[list[int]]
+    dst_indices_per_rank: list[list[list[int]]]
+    src_index_per_rank: list[list[int]]
+
+    def __post_init__(self) -> None:
+        if self.num_tokens < 0:
+            raise ValueError(f"num_tokens must be >= 0, got {self.num_tokens}")
+        if self.num_recv_tokens < 0:
+            raise ValueError(
+                f"num_recv_tokens must be >= 0, got {self.num_recv_tokens}"
+            )
+        ws = len(self.input_split_sizes_per_rank)
+        if ws < 1 or ws > 8:
+            raise ValueError(f"world_size must be in [1, 8], got {ws}")
+        if (
+            len(self.output_split_sizes_per_rank) != ws
+            or len(self.dst_indices_per_rank) != ws
+            or len(self.src_index_per_rank) != ws
+        ):
+            raise ValueError(
+                "All per-rank routing tables in GrpCollSymmHandle must have length world_size"
+            )
+
+    @property
+    def world_size(self) -> int:
+        return len(self.input_split_sizes_per_rank)

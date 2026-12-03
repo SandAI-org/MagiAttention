@@ -1,0 +1,111 @@
+/**********************************************************************************
+ * Copyright (c) 2025-2026 SandAI. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *********************************************************************************/
+
+#pragma once
+
+// Host/Device POD descriptors for symmetric-memory group collectives.
+// Pure header layer: must not include ATen, pybind11, or NCCL headers.
+
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+
+#include <grpcoll_symm/common/config.cuh>
+#include <grpcoll_symm/common/exception.cuh>
+#include <grpcoll_symm/common/math.cuh>
+
+namespace magi_attn_comm::grpcoll_symm {
+
+// Maximum addressable byte span for uint32_t unit offsets:
+// 2^32 * 16 B = 64 GiB for data groups (0..2), 2^32 * 4 B = 16 GiB for LSE (group 3).
+constexpr uint64_t kMaxDataOffsetBytes = (uint64_t{1} << 32) * kDataUnitBytes;
+constexpr uint64_t kMaxLseOffsetBytes = (uint64_t{1} << 32) * kLseUnitBytes;
+
+// Supported attention head count upper bound when LSE transfer/reduction is enabled.
+constexpr size_t kMaxLseHeads = 128;
+
+SYMM_STATIC_ASSERT(kMaxDataOffsetBytes == (uint64_t{64} << 30), "Data offset span must equal 64 GiB");
+SYMM_STATIC_ASSERT(kMaxLseOffsetBytes == (uint64_t{16} << 30), "LSE offset span must equal 16 GiB");
+
+// 16-byte SM send task descriptor (<= 64 KiB destination payload per task).
+// Data groups 0..2 address source tensor and destination slot offsets in 16-byte units;
+// LSE group 3 addresses source tensor and destination slot offsets in 4-byte units.
+struct alignas(16) ChunkTask {
+  uint32_t src_off_units;
+  uint32_t dst_off_units;
+  uint32_t nbytes;
+  uint16_t dst_lsa_rank;
+  uint8_t group_idx;
+  uint8_t flags;
+
+  __host__ __device__ __forceinline__ constexpr size_t src_byte_offset() const {
+    return static_cast<size_t>(src_off_units) * unit_bytes(group_idx);
+  }
+
+  __host__ __device__ __forceinline__ constexpr size_t dst_byte_offset() const {
+    return static_cast<size_t>(dst_off_units) * unit_bytes(group_idx);
+  }
+};
+
+SYMM_STATIC_ASSERT(sizeof(ChunkTask) == 16 && alignof(ChunkTask) == 16, "ChunkTask must be 16 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(std::is_standard_layout_v<ChunkTask>&& std::is_trivially_copyable_v<ChunkTask>, "ChunkTask must be standard-layout and trivially copyable");
+
+// 16-byte owner reduction descriptor for one contiguous local output split.
+struct alignas(16) ReduceSplitDesc {
+  uint32_t out_token_off;
+  uint32_t num_tokens;
+  uint32_t src_entry_off;
+  uint32_t num_srcs;
+};
+
+SYMM_STATIC_ASSERT(sizeof(ReduceSplitDesc) == 16 && alignof(ReduceSplitDesc) == 16, "ReduceSplitDesc must be 16 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<ReduceSplitDesc>&& std::is_trivially_copyable_v<ReduceSplitDesc>,
+    "ReduceSplitDesc must be standard-layout and trivially copyable");
+
+// 16-byte staged contribution entry within an owner reduction split.
+// Entries for each split are ordered in strictly ascending src_rank order for deterministic reduction.
+// staging_off16 and group_stride_units are in 16-byte units from the owner slot base;
+// lse_staging_off4 is in 4-byte units from the owner slot base (where LSE starts at offset 0).
+struct alignas(16) ReduceSrcEntry {
+  uint32_t staging_off16;
+  uint32_t lse_staging_off4;
+  uint32_t group_stride_units;
+  uint32_t src_rank;
+
+  __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(int group_idx) const {
+    return (static_cast<size_t>(staging_off16) + static_cast<size_t>(group_idx) * static_cast<size_t>(group_stride_units)) * kDataUnitBytes;
+  }
+
+  __host__ __device__ __forceinline__ constexpr size_t lse_byte_offset() const {
+    return static_cast<size_t>(lse_staging_off4) * kLseUnitBytes;
+  }
+};
+
+SYMM_STATIC_ASSERT(sizeof(ReduceSrcEntry) == 16 && alignof(ReduceSrcEntry) == 16, "ReduceSrcEntry must be 16 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<ReduceSrcEntry>&& std::is_trivially_copyable_v<ReduceSrcEntry>,
+    "ReduceSrcEntry must be standard-layout and trivially copyable");
+
+// Pre-resolved intra-node LSA peer base addresses passed by value to device kernels.
+struct alignas(16) LsaPeerAddrs {
+  uint64_t addr[kMaxLsaRanks];
+};
+
+SYMM_STATIC_ASSERT(sizeof(LsaPeerAddrs) == 64 && alignof(LsaPeerAddrs) == 16, "LsaPeerAddrs must be 64 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(std::is_standard_layout_v<LsaPeerAddrs>&& std::is_trivially_copyable_v<LsaPeerAddrs>, "LsaPeerAddrs must be standard-layout and trivially copyable");
+
+} // namespace magi_attn_comm::grpcoll_symm
