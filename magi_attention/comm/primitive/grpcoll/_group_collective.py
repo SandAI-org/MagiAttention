@@ -140,11 +140,11 @@ def group_cast(
 
         input_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the input tensor,
             only required and used when ``cast_lse`` is ``True``,
-        output_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the output tensor
-            when ``cast_lse`` is ``True``: may be ``None`` when ``output`` is ``None`` (or in
-            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` copy mode ``zero_copy=False``, where it is allocated
-            automatically), must be ``None`` in ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` ``zero_copy=True`` mode,
-            and is required when ``output`` is provided in non-zero-copy modes
+        output_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the output tensor,
+            only used when ``cast_lse`` is ``True``: required by the ``all2all_v`` backend,
+            must be ``None`` in ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` ``zero_copy=True`` mode,
+            and is otherwise optional on ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` and ``symm`` copy mode
+            (``zero_copy=False``), where it is allocated automatically when ``None``
 
             NOTE:
                 1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
@@ -351,9 +351,11 @@ def group_reduce(
 
             NOTE:
                 if reduce_op is "lse", the user is required to pass ``input_lse`` (and ``output_lse`` when
-                ``acc_reduce=True``; when ``acc_reduce=False`` under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``,
-                ``output_lse`` is optional and allocated automatically when omitted), with input/output shaped
-                ``[seqlen, num_heads, head_dim]`` and input_lse/output_lse shaped ``[seqlen, num_heads]``
+                ``acc_reduce=True``, which ``all2all_v`` always requires; when ``acc_reduce=False``,
+                ``output_lse`` is optional on ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` and
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and allocated automatically if omitted), with
+                input/output shaped ``[seqlen, num_heads, head_dim]`` and input_lse/output_lse shaped
+                ``[seqlen, num_heads]``
 
         acc_reduce (bool): whether to accumulate the reduction to the given output buffer. Defaults to ``True``.
 
@@ -366,10 +368,11 @@ def group_reduce(
 
         input_lse (torch.Tensor | None): the log-sum-exp tensor for the input tensor,
             only required and used if reduce_op is "lse"
-        output_lse (torch.Tensor | None): the log-sum-exp tensor for the output tensor
-            when ``reduce_op`` is ``"lse"``: required when ``acc_reduce=True`` (and on non-``symm``
-            backends), and optional when ``acc_reduce=False`` under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``
-            (allocated automatically if omitted)
+        output_lse (torch.Tensor | None): the log-sum-exp tensor for the output tensor,
+            only used when ``reduce_op`` is ``"lse"``: required when ``acc_reduce=True`` (which
+            ``all2all_v`` always requires), and optional when ``acc_reduce=False`` on
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` and ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` (allocated
+            automatically if omitted)
 
             NOTE:
                 1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
