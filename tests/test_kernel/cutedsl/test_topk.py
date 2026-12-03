@@ -12,15 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Correctness tests for the CuTe DSL radix-select top-k kernel.
-
-The kernel is verified against ``torch.topk``: values gathered by the returned
-indices are sorted on both sides and compared with ``assert_close``. Index
-identity, including tie-breaking, is checked with ``assert_equal``.
-
-Run:
-    pytest tests/test_kernel/cutedsl/test_topk.py -v
-"""
+"""Test radix top-k selection, tie breaking, and workspace reuse."""
 
 from itertools import product
 
@@ -51,7 +43,7 @@ _shapes = [
     (2, 300001, 3000),
 ]
 
-_dtypes = [torch.float32, torch.bfloat16]
+_dtypes = [torch.float32, torch.float16, torch.bfloat16]
 
 _cases = list(product(_shapes, _dtypes))
 
@@ -83,9 +75,9 @@ def _lowest_index_topk_ref(x: torch.Tensor, k: int) -> torch.Tensor:
     return selected.nonzero()[:, -1].view(*x.shape[:-1], k)
 
 
-class TestCuteDSLTopK(TestCase):
+class TestRadixTopK(TestCase):
     @parameterize("case", _cases)
-    def test_cutedsl_topk(self, case):
+    def test_values(self, case: tuple[tuple[int, int, int], torch.dtype]) -> None:
         (batch, n, k), dtype = case
 
         generator = torch.Generator(device="cuda").manual_seed(42)
@@ -107,7 +99,7 @@ class TestCuteDSLTopK(TestCase):
         )
 
     @parameterize("case", _tie_cases)
-    def test_cutedsl_topk_ties(self, case):
+    def test_ties(self, case: tuple[tuple[int, int, int], torch.dtype]) -> None:
         """Heavy ties at the pivot: the kernel must keep the lowest tied indices."""
         (batch, n, k), dtype = case
 
@@ -124,7 +116,7 @@ class TestCuteDSLTopK(TestCase):
         )
 
     @parameterize("dtype", _dtypes)
-    def test_cutedsl_topk_misaligned_base(self, dtype):
+    def test_misaligned_base(self, dtype: torch.dtype) -> None:
         """A contiguous view that starts one element into its storage."""
         batch, n, k = 4, 4096, 256
 
@@ -138,7 +130,7 @@ class TestCuteDSLTopK(TestCase):
         _verify_topk_indices(x, k, radix_topk(x, k))
 
     @parameterize("dtype", _dtypes)
-    def test_cutedsl_topk_concurrent_streams(self, dtype):
+    def test_concurrent_streams(self, dtype: torch.dtype) -> None:
         """Multi-CTA launches overlapping on two streams must not share gstate."""
         batch, n, k = 4, 300000, 3000
         num_iters = 20
@@ -173,7 +165,15 @@ class TestCuteDSLTopK(TestCase):
                     out, refs[i], test_case=f"radix_topk concurrent stream {i}"
                 )
 
-    def test_cutedsl_topk_rejects_sorted(self):
+    def test_restores_batch_dimensions(self) -> None:
+        generator = torch.Generator(device="cuda").manual_seed(42)
+        x = torch.randn(3, 2, 64, device="cuda", generator=generator).transpose(0, 1)
+        indices = radix_topk(x, 8)
+
+        self.assertEqual(indices.shape, (2, 3, 8))
+        _verify_topk_indices(x, 8, indices)
+
+    def test_rejects_sorted(self) -> None:
         x = torch.randn(2, 1024, device="cuda")
         with self.assertRaises(ValueError):
             radix_topk(x, 8, sorted=True)
