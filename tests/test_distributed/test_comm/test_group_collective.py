@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import importlib.util
 from functools import partial
 from typing import Any
@@ -104,21 +105,29 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
             importlib.util.find_spec("magi_attention.magi_attn_comm") is not None
         )
         self.native_grpcoll_registered = True
+        self.native_grpcoll_init_err: Exception | None = None
+        init_env_ctx = (
+            switch_env(self.native_grpcoll_envvar, "0")
+            if not self.v1_grpcoll_available
+            else contextlib.nullcontext()
+        )
         try:
-            grpcoll_buffer_mgr.initialize(
-                group=self.process_group,
-                config=GrpCollConfig(
-                    num_sms=self.num_sms_for_native_grpcoll,
-                    nvl_chunk_size=8,
-                    nvl_buffer_size=256,
-                    rdma_chunk_size=8,
-                    rdma_buffer_size=256,
-                    num_nvl_bytes=int(1e9),
-                    num_rdma_bytes=0,
-                ),
-            )
+            with init_env_ctx:
+                grpcoll_buffer_mgr.initialize(
+                    group=self.process_group,
+                    config=GrpCollConfig(
+                        num_sms=self.num_sms_for_native_grpcoll,
+                        nvl_chunk_size=8,
+                        nvl_buffer_size=256,
+                        rdma_chunk_size=8,
+                        rdma_buffer_size=256,
+                        num_nvl_bytes=int(1e9),
+                        num_rdma_bytes=0,
+                    ),
+                )
         except Exception as e:
             self.native_grpcoll_registered = False
+            self.native_grpcoll_init_err = e
             print(
                 f"The NCCL group {self.process_group} cannot be registered due to error: \n{e}\n"
             )
@@ -562,7 +571,9 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
         ):
             return
         if native_grpcoll_mode == "symm" and not self.native_grpcoll_registered:
-            return
+            raise RuntimeError(
+                "grpcoll_buffer_mgr.initialize failed during init_pg for native_grpcoll_mode='symm'"
+            ) from self.native_grpcoll_init_err
         use_native_grpcoll = native_grpcoll_mode != "0"
         cast_lse = test_case.get("cast_lse", False)
         max_output_seqlen = test_case.get("max_output_seqlen", None)
@@ -1245,7 +1256,9 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
         ):
             return
         if native_grpcoll_mode == "symm" and not self.native_grpcoll_registered:
-            return
+            raise RuntimeError(
+                "grpcoll_buffer_mgr.initialize failed during init_pg for native_grpcoll_mode='symm'"
+            ) from self.native_grpcoll_init_err
         use_native_grpcoll = native_grpcoll_mode != "0"
         reduce_op = test_case["reduce_op"]
         acc_reduce = test_case["acc_reduce"]
@@ -3506,8 +3519,8 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     iw = torch.where(torch.isnan(iw), torch.zeros_like(iw), iw)
                     ow_acc = ow.unsqueeze(-1).to(acc_dtype)
                     iw_acc = iw.unsqueeze(-1).to(acc_dtype)
-                    zero_ow = (ow == 0).unsqueeze(-1)
-                    zero_iw = (iw == 0).unsqueeze(-1)
+                    zero_ow = ow_acc == 0
+                    zero_iw = iw_acc == 0
                     for g in range(num_groups):
                         inp_x = incoming_groups[src_rank][g][idx].to(acc_dtype)
                         safe_o = torch.where(
@@ -4182,6 +4195,67 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                             bitwise=True,
                         )
 
+        # Mixed-precision fp32 data + fp64 LSE weight-underflow regression:
+        # exp(-200.0) in float64 (~1.38e-87 != 0.0) underflows to 0.0f in float32 AccT and must not
+        # multiply +/-inf masked payloads into NaN via fmaf(0.0f, inf, ...).
+        uf_hdict: dict[str, GrpCollHandle | None] = {}
+        uf_ones = torch.ones((4, 2, 16), dtype=torch.float32, device=self.device)
+        uf_twos = torch.full((4, 2, 16), 2.0, dtype=torch.float32, device=self.device)
+        uf_inf = torch.full(
+            (4, 2, 16), float("inf"), dtype=torch.float32, device=self.device
+        )
+        uf_inf[:, 1, :] = float("-inf")
+        uf_zero_lse = torch.zeros((4, 2), dtype=torch.float64, device=self.device)
+        uf_small_lse = torch.full(
+            (4, 2), -200.0, dtype=torch.float64, device=self.device
+        )
+
+        expected_uf_lse = torch.log1p(torch.exp(uf_small_lse))
+
+        # Case A: init_out_lse = -200.0 (init_out = +/-inf), inp_lse = 0.0 (inp = 1.0) -> out == 1.0.
+        out_a = uf_inf.clone()
+        lse_a = uf_small_lse.clone()
+        got_a, got_lse_a = group_reduce(
+            input=uf_ones,
+            output=out_a,
+            input_split_sizes=[4],
+            output_split_sizes=[4],
+            dst_index=[rank],
+            src_indices=[[rank]],
+            group=self.process_group,
+            async_op=False,
+            reduce_op="lse",
+            acc_reduce=True,
+            input_lse=uf_zero_lse,
+            output_lse=lse_a,
+            native_grpcoll_handle_dict=uf_hdict,
+        ).wait_post_process()
+        self.assertFalse(torch.isnan(got_a).any().item())
+        self.assertTrue(torch.equal(got_a, uf_ones))
+        self.assertTrue(torch.equal(got_lse_a, expected_uf_lse))
+
+        # Case B: init_out_lse = 0.0 (init_out = 2.0), inp_lse = -200.0 (inp = +/-inf) -> out == 2.0.
+        out_b = uf_twos.clone()
+        lse_b = uf_zero_lse.clone()
+        got_b, got_lse_b = group_reduce(
+            input=uf_inf,
+            output=out_b,
+            input_split_sizes=[4],
+            output_split_sizes=[4],
+            dst_index=[rank],
+            src_indices=[[rank]],
+            group=self.process_group,
+            async_op=False,
+            reduce_op="lse",
+            acc_reduce=True,
+            input_lse=uf_small_lse,
+            output_lse=lse_b,
+            native_grpcoll_handle_dict=uf_hdict,
+        ).wait_post_process()
+        self.assertFalse(torch.isnan(got_b).any().item())
+        self.assertTrue(torch.equal(got_b, uf_twos))
+        self.assertTrue(torch.equal(got_lse_b, expected_uf_lse))
+
     def _run_paired_cast_reduce_and_shared_buffer_interleaving(
         self, cast_case: SymmCastRouteCase
     ) -> None:
@@ -4571,6 +4645,132 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 bitwise=True,
             )
 
+        # 4. Non-blocking CPU enqueue across 4 warmed async_op=True calls on GroupReduceDefault (num_slots = 2)
+        # behind a sleeping caller_stream, verifying zero host-blocking event syncs on descriptor reuse.
+        nb_outs = [init_out.clone() for _ in range(4)]
+        nb_lses = [init_lse.clone() for _ in range(4)]
+        # Warm both CE and SM pre-staged descriptor entries in hdict before sleeping caller_stream.
+        for warm_sm in (False, True):
+            group_reduce(
+                input=x,
+                output=init_out.clone(),
+                input_split_sizes=in_splits,
+                output_split_sizes=out_splits,
+                dst_index=dst_idx,
+                src_indices=src_idxs,
+                group=self.process_group,
+                async_op=False,
+                reduce_op="lse",
+                acc_reduce=True,
+                input_lse=lse,
+                output_lse=init_lse.clone(),
+                force_sm_send=warm_sm,
+                native_grpcoll_handle_dict=hdict,
+            ).wait_post_process()
+        dist.barrier(self.process_group, device_ids=[torch.cuda.current_device()])
+        torch.cuda.synchronize()
+
+        caller_stream = torch.cuda.current_stream(self.device)
+        sleep_done_ev = torch.cuda.Event()
+        torch.cuda._sleep(80_000_000)
+        sleep_done_ev.record(caller_stream)
+
+        nb_works = []
+        for step in range(4):
+            nb_works.append(
+                group_reduce(
+                    input=x,
+                    output=nb_outs[step],
+                    input_split_sizes=in_splits,
+                    output_split_sizes=out_splits,
+                    dst_index=dst_idx,
+                    src_indices=src_idxs,
+                    group=self.process_group,
+                    async_op=True,
+                    reduce_op="lse",
+                    acc_reduce=True,
+                    input_lse=lse,
+                    output_lse=nb_lses[step],
+                    force_sm_send=(step % 2 == 1),
+                    native_grpcoll_handle_dict=hdict,
+                )
+            )
+        self.assertFalse(
+            sleep_done_ev.query(),
+            msg="CPU thread blocked on caller_stream while enqueueing 4 async group_reduce calls",
+        )
+        for w_nb in nb_works:
+            w_nb.wait_post_process()
+        torch.cuda.synchronize()
+        for step in range(4):
+            self._assert_reduce_match(
+                nb_outs[step],
+                nb_lses[step],
+                ref_ce_outs,
+                ref_ce_lse,
+                out_tok,
+                f"nonblocking_enqueue/step={step}",
+                bitwise=True,
+            )
+
+        # Also verify uncached C++ pinned_staging_pool_ fallback (pre_staged_descriptors=None) is non-blocking.
+        if ws == 1:
+            gr_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                self.process_group, GrpCollBufferName.GroupReduceDefault
+            )
+            raw_plan = symm.compile_group_reduce_plan(
+                rank=0,
+                world_size=1,
+                input_split_sizes_per_rank=[in_splits],
+                output_split_sizes_per_rank=[out_splits],
+                dst_index_per_rank=[dst_idx],
+                src_indices_per_rank=[src_idxs],
+                input_tb=[in_tok and int(x[0].numel() * x.element_size()) or 512],
+                comm_tb=[in_tok and int(x[0].numel() * x.element_size()) or 512],
+                output_tb=[in_tok and int(x[0].numel() * x.element_size()) or 512],
+                num_heads=4,
+                lse_elem_bytes=4,
+                requires_dtype_cast=False,
+            )
+            pool_outs = [init_out.clone() for _ in range(4)]
+            pool_lses = [init_lse.clone() for _ in range(4)]
+            pool_sleep_ev = torch.cuda.Event()
+            torch.cuda._sleep(80_000_000)
+            pool_sleep_ev.record(caller_stream)
+            pool_evs = []
+            for step in range(4):
+                _, _, d_ev = gr_def_buf.native_buffer.group_reduce(
+                    inputs=[x],
+                    plan=raw_plan,
+                    outputs=[pool_outs[step]],
+                    reduce_op="lse",
+                    acc_reduce=True,
+                    comm_dtype=torch.float32,
+                    input_lse=lse,
+                    output_lse=pool_lses[step],
+                    async_op=True,
+                    force_sm_send=True,
+                )
+                pool_evs.append(d_ev)
+            self.assertFalse(
+                pool_sleep_ev.query(),
+                msg="Uncached pinned_staging_pool_ blocked host thread on in-flight H2D",
+            )
+            for d_ev in pool_evs:
+                d_ev.wait(int(caller_stream.cuda_stream))
+                d_ev.release()
+            torch.cuda.synchronize()
+            for step in range(4):
+                self._assert_reduce_match(
+                    pool_outs[step],
+                    pool_lses[step],
+                    ref_ce_outs,
+                    ref_ce_lse,
+                    out_tok,
+                    f"uncached_pool_nonblocking/step={step}",
+                    bitwise=True,
+                )
+
     def _run_ws1_pure_self_1000_iter_bitwise(self) -> None:
         if self.world_size != 1:
             return
@@ -4733,9 +4933,29 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             gr_qo_buf.context.reduce_stream_ptr(), device=self.device
         )
 
-        # Test both mixed_case (16 epochs >= 12 across N_B=2 slots) and asym_case (8 epochs where
-        # rank ws-1 has reduce_splits.empty() == True while peers wait on its released_from!).
-        for rc, num_epochs in ((mixed_case, 16), (asym_case, 8)):
+        # Run asym_case (8 epochs where rank ws-1 owns 0 output tokens and has reduce_splits.empty())
+        # immediately BEFORE mixed_case (16 epochs across N_B=2 slots) in one continuous async burst:
+        # delaying rank ws-1's reduce_stream on the final 2 asym_case epochs forces peers sending to
+        # rank ws-1 in the opening 2 mixed_case epochs to wait in Phase D on rank ws-1's 0-owner
+        # released_from credit under the 5000ms hardware debug_wait watchdog.
+        case_specs: list[tuple[SymmReduceRouteCase, int]] = [
+            (asym_case, 8),
+            (mixed_case, 16),
+        ]
+        prepared_cases: list[
+            tuple[
+                SymmReduceRouteCase,
+                int,
+                dict[str, GrpCollHandle | None],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[tuple[list[torch.Tensor], torch.Tensor | None]],
+            ]
+        ] = []
+
+        for case_idx, (rc, num_epochs) in enumerate(case_specs):
             in_splits = rc.input_split_sizes_per_rank[rank]
             out_splits = rc.output_split_sizes_per_rank[rank]
             dst_idx = rc.dst_index_per_rank[rank]
@@ -4744,25 +4964,33 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             out_tok = sum(out_splits)
             hdict: dict[str, GrpCollHandle | None] = {}
 
-            # Pre-generate per-epoch inputs and exact references before launching the pipelined burst.
             ep_inputs: list[torch.Tensor] = []
             ep_lses: list[torch.Tensor] = []
             ep_init_outs: list[torch.Tensor] = []
             ep_init_lses: list[torch.Tensor] = []
             ep_refs: list[tuple[list[torch.Tensor], torch.Tensor | None]] = []
+            seed_off = case_idx * 10000
             for ep in range(num_epochs):
                 c_dtype = torch.bfloat16 if ep % 3 == 1 else torch.float32
                 x_ep = self._make_seeded_tensor(
-                    (in_tok, 4, 32), torch.float32, seed=700000 + ep * 53 + rank
+                    (in_tok, 4, 32),
+                    torch.float32,
+                    seed=700000 + seed_off + ep * 53 + rank,
                 )
                 l_ep = self._make_seeded_tensor(
-                    (in_tok, 4), torch.float32, seed=710000 + ep * 53 + rank
+                    (in_tok, 4),
+                    torch.float32,
+                    seed=710000 + seed_off + ep * 53 + rank,
                 )
                 o_ep = self._make_seeded_tensor(
-                    (out_tok, 4, 32), torch.float32, seed=720000 + ep * 53 + rank
+                    (out_tok, 4, 32),
+                    torch.float32,
+                    seed=720000 + seed_off + ep * 53 + rank,
                 )
                 ol_ep = self._make_seeded_tensor(
-                    (out_tok, 4), torch.float32, seed=730000 + ep * 53 + rank
+                    (out_tok, 4),
+                    torch.float32,
+                    seed=730000 + seed_off + ep * 53 + rank,
                 )
                 ref_x, ref_l = self._run_exact_reduce_reference(
                     inputs=[x_ep],
@@ -4780,70 +5008,122 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 ep_init_lses.append(ol_ep)
                 ep_refs.append((ref_x, ref_l))
 
-            # Warm up handle & window capacity once before the staggered async burst.
-            warm_o = ep_init_outs[0].clone()
-            warm_ol = ep_init_lses[0].clone()
-            group_reduce(
-                input=ep_inputs[0],
-                output=warm_o,
-                input_split_sizes=in_splits,
-                output_split_sizes=out_splits,
-                dst_index=dst_idx,
-                src_indices=src_idxs,
-                group=self.process_group,
-                async_op=False,
-                reduce_op="lse",
-                acc_reduce=True,
-                input_lse=ep_lses[0],
-                output_lse=warm_ol,
-                buffer_name=GrpCollBufferName.GroupReduceQO,
-                native_grpcoll_handle_dict=hdict,
-            ).wait_post_process()
-            dist.barrier(self.process_group, device_ids=[torch.cuda.current_device()])
-
-            pending: list[tuple[Any, torch.Tensor, torch.Tensor]] = []
-            for ep in range(num_epochs):
-                # Delay slow owner's reduce_stream so release_slot lags behind fast senders,
-                # forcing senders on comm_stream to wait in Phase D at e + num_slots!
-                if rank == (ep % ws) and ep % 2 == 0:
-                    with torch.cuda.stream(ext_reduce_stream):
-                        torch.cuda._sleep(5_000_000)
-
-                c_dtype = torch.bfloat16 if ep % 3 == 1 else torch.float32
-                out_ep = ep_init_outs[ep].clone()
-                out_lse_ep = ep_init_lses[ep].clone()
-                w_ep = group_reduce(
-                    input=ep_inputs[ep],
-                    output=out_ep,
+            # Warm up handle, pre-staged descriptors (fp32 & bf16 comm_dtype), and window capacity up front.
+            for warm_cd in (torch.float32, torch.bfloat16):
+                group_reduce(
+                    input=ep_inputs[0],
+                    output=ep_init_outs[0].clone(),
                     input_split_sizes=in_splits,
                     output_split_sizes=out_splits,
                     dst_index=dst_idx,
                     src_indices=src_idxs,
                     group=self.process_group,
-                    async_op=True,
+                    async_op=False,
                     reduce_op="lse",
                     acc_reduce=True,
-                    comm_dtype=c_dtype,
-                    input_lse=ep_lses[ep],
-                    output_lse=out_lse_ep,
-                    force_sm_send=(ep % 3 == 2),
+                    comm_dtype=warm_cd,
+                    input_lse=ep_lses[0],
+                    output_lse=ep_init_lses[0].clone(),
                     buffer_name=GrpCollBufferName.GroupReduceQO,
                     native_grpcoll_handle_dict=hdict,
-                )
-                pending.append((w_ep, out_ep, out_lse_ep))
+                ).wait_post_process()
 
-            for ep, (w_ep, out_ep, out_lse_ep) in enumerate(pending):
-                w_ep.wait_post_process()
-                ref_x, ref_l = ep_refs[ep]
-                self._assert_reduce_match(
-                    out_ep,
-                    out_lse_ep,
-                    ref_x,
-                    ref_l,
-                    out_tok,
-                    f"delayed_peer/{rc.name}/ep={ep}",
-                    bitwise=True,
+            prepared_cases.append(
+                (
+                    rc,
+                    num_epochs,
+                    hdict,
+                    ep_inputs,
+                    ep_lses,
+                    ep_init_outs,
+                    ep_init_lses,
+                    ep_refs,
                 )
+            )
+
+        dist.barrier(self.process_group, device_ids=[torch.cuda.current_device()])
+
+        pending: list[
+            tuple[
+                Any,
+                torch.Tensor,
+                torch.Tensor,
+                list[torch.Tensor],
+                torch.Tensor | None,
+                int,
+                str,
+            ]
+        ] = []
+        with switch_env("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "5000"):
+            for (
+                rc,
+                num_epochs,
+                hdict,
+                ep_inputs,
+                ep_lses,
+                ep_init_outs,
+                ep_init_lses,
+                ep_refs,
+            ) in prepared_cases:
+                in_splits = rc.input_split_sizes_per_rank[rank]
+                out_splits = rc.output_split_sizes_per_rank[rank]
+                dst_idx = rc.dst_index_per_rank[rank]
+                src_idxs = rc.src_indices_per_rank[rank]
+                out_tok = sum(out_splits)
+
+                for ep in range(num_epochs):
+                    if rc is asym_case and ep >= num_epochs - 2 and rank == ws - 1:
+                        with torch.cuda.stream(ext_reduce_stream):
+                            torch.cuda._sleep(15_000_000)
+                    elif rank == (ep % ws) and ep % 2 == 0:
+                        with torch.cuda.stream(ext_reduce_stream):
+                            torch.cuda._sleep(5_000_000)
+
+                    c_dtype = torch.bfloat16 if ep % 3 == 1 else torch.float32
+                    out_ep = ep_init_outs[ep].clone()
+                    out_lse_ep = ep_init_lses[ep].clone()
+                    w_ep = group_reduce(
+                        input=ep_inputs[ep],
+                        output=out_ep,
+                        input_split_sizes=in_splits,
+                        output_split_sizes=out_splits,
+                        dst_index=dst_idx,
+                        src_indices=src_idxs,
+                        group=self.process_group,
+                        async_op=True,
+                        reduce_op="lse",
+                        acc_reduce=True,
+                        comm_dtype=c_dtype,
+                        input_lse=ep_lses[ep],
+                        output_lse=out_lse_ep,
+                        force_sm_send=(ep % 3 == 2),
+                        buffer_name=GrpCollBufferName.GroupReduceQO,
+                        native_grpcoll_handle_dict=hdict,
+                    )
+                    ref_x, ref_l = ep_refs[ep]
+                    pending.append(
+                        (
+                            w_ep,
+                            out_ep,
+                            out_lse_ep,
+                            ref_x,
+                            ref_l,
+                            out_tok,
+                            f"delayed_peer/{rc.name}/ep={ep}",
+                        )
+                    )
+
+        for w_ep, out_ep, out_lse_ep, ref_x, ref_l, out_tok, label in pending:
+            w_ep.wait_post_process()
+            self._assert_reduce_match(
+                out_ep,
+                out_lse_ep,
+                ref_x,
+                ref_l,
+                out_tok,
+                label,
+                bitwise=True,
+            )
 
     def _run_negative_contracts_and_epoch_invariants(
         self, mixed_case: SymmReduceRouteCase

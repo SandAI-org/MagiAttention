@@ -308,7 +308,9 @@ def group_reduce(
 
         output_split_sizes (list[int] | torch.Tensor):
             the 1D size list / tensor to split the output tensor,
-            where sum(output_split_sizes) == output_seqlen
+            where sum(output_split_sizes) == output_seqlen (or ``sum(output_split_sizes) <= output_seqlen``
+            under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, where right-padded trailing rows in ``output`` or
+            ``output_seqlen`` are left untouched to avoid GPU-CPU sync)
 
         dst_index (list[int] | torch.Tensor):
             the 1D destination rank index list / tensor for each input split to send to,
@@ -362,9 +364,11 @@ def group_reduce(
 
             NOTE:
                 1. the input/output lse tensors can have different dtypes from the ones of input/output tensors,
-                and for now we only support ``float32`` dtype for lse tensors.
-                2. the shapes of input/output lse tensors must be 3D shape as ``[seqlen, num_heads, head_dim]``,
-                which are also supposed to be aligned with the ones of input/output tensors semantically
+                supporting ``float32`` dtype (or ``float32`` / ``float64`` under
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
+                2. the shapes of input/output lse tensors must be 2D ``[seqlen, num_heads]`` aligned with the token
+                and head dimensions of input/output tensors (with right-padded ``seqlen`` allowed when matching
+                right-padded ``input`` / ``output`` buffers under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
 
         kwargs: additional keyword arguments, varying from different implementations
 

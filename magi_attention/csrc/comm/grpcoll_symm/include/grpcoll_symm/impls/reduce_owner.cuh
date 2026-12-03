@@ -348,8 +348,8 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_lse_kernel(
         const LseMathT inp_w = warp_bcast_lane0(inp_w_lane0);
         const AccT out_w_acc = static_cast<AccT>(out_w);
         const AccT inp_w_acc = static_cast<AccT>(inp_w);
-        const bool zero_out_w = (out_w == LseMathT(0));
-        const bool zero_inp_w = (inp_w == LseMathT(0));
+        const bool zero_out_w = (out_w_acc == AccT(0));
+        const bool zero_inp_w = (inp_w_acc == AccT(0));
 
         for (int g = 0; g < num_groups; ++g) {
           const auto* staged_g_ptr = reinterpret_cast<const CommT*>(local_slot_base + entry.group_byte_offset(g)) + staged_head_elem_base;
