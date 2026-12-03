@@ -156,70 +156,83 @@ def _flex_flash_attn_fwd(
     """Forward pass for FlexFlashAttention.
 
     Args:
-        ...
-        q_ranges/k_ranges: ``[R, 2]`` int32 cuda tensors of [start, end) q/k
-            ranges (relation IR). Validated by :func:`validate_true_ranges`.
-        mask_types: ``MT_MAP.full`` / ``MT_MAP.causal`` shared by every range,
-            compiling the statically specialized kernel; or a CUDA ``int32[R]``
-            tensor with one ``MT_MAP`` entry per q/k range row, selecting the
-            runtime per-range kernel (SM100/SM110 only).
-        flex_attn_args: optional torch FlexAttention-style / block-sparse args
-            (``score_mod`` / ``mask_mod`` / ``aux_tensors`` /
-            ``block_sparse_tensors``). See :class:`TorchFlexAttnArgs`.
-        out: optional output buffer, allocated when None.
-            Direct store (``disable_fwd_atomic_reduction=True``, forced for
-            dense inputs and outside SM100/SM110) leaves uncovered Q rows
-            untouched, unless ``fill_uncovered_rows`` sets them to zero; empty
-            K zeroes all rows.
-            Atomic merge accumulates into ``out``/``lse``. Rows with
-            ``lse == -inf`` need no O initialization; rows still empty after
-            merging are zeroed. Pass ``sink`` in at most one call per
-            accumulation.
-        lse: optional fp32 log-sum-exp buffer, filled with ``-inf`` when None
-            except on the direct-store path without a sink and without
-            ``fill_uncovered_rows``. A caller-provided ``lse`` is not filled:
-            it must hold ``-inf`` or a previous result on the atomic-merge
-            path, and ``-inf`` outside every q range on the direct-store path
-            with ``sink`` or ``fill_uncovered_rows``.
-        sink: optional ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
-        pack_gqa: fold the q heads of one kv head into the M dimension, so one
-            CTA serves ``(token, q_head)`` rows of a kv head. ``None`` enables
-            it for GQA except on the range atomic-merge path, where it is
-            opt-in and requires ``tile_m % (num_head // num_head_kv) == 0``.
-            SM80 and ``range_merge`` always run unpacked, including with
-            ``pack_gqa=True``.
-        out_dtype: GMEM O dtype, one of fp32/fp16/bf16. ``None`` takes the dtype
-            of a caller-provided ``out``, else fp32 on the atomic-merge path
-            and the input dtype on the direct-store path. SM80/SM90/SM120
-            accept only the input dtype.
-        sm_margin: number of SMs to reserve for concurrent kernels such as communication.
-            Currently supported for q/k ranges on SM100/SM110; the forward
-            with head_dim 192 ignores it.
-        max_logits: optional fp32 ``[num_head]`` buffer that the per-q-head
-            maximum softmax logit (``softmax_scale * q.k``, after softcap,
-            sinks excluded) over every attended (q, k) pair is merged into with
-            an atomic max; the caller initializes it to ``-inf`` or a previous
-            result. SM100/SM110 only.
-        fill_uncovered_rows: on the SM100/SM110 direct store over q/k ranges,
-            write O = 0 and the sink-only LSE (``-inf`` without a sink) to
-            every Q row outside every q range, which the store otherwise
-            leaves untouched. Elsewhere the flag does nothing; the atomic merge
-            already writes this state to the rows whose LSE is still ``-inf``
-            after merging. The fill costs one postprocess launch, plus an LSE
-            ``-inf`` fill when ``lse`` is allocated here without a sink.
-            ``out`` needs no initialization.
-        return_lse: whether to return LSE. The direct-store kernel can skip
-            materializing LSE when no output buffer or uncovered-row fill
-            needs it. Atomic reduction still uses LSE internally.
+        q: Queries of shape ``[B, Sq, Hq, D]``, or ``[Tq, Hq, D]`` with
+            ranges. Q, K and V share an FP16 or BF16 dtype.
+        k: Keys of shape ``[B, Sk, Hkv, D]``, or ``[Tk, Hkv, D]`` with ranges.
+        v: Values of shape ``[B, Sk, Hkv, Dv]``, or ``[Tk, Hkv, Dv]`` with
+            ranges.
+        out: Optional attention output buffer. Direct stores leave
+            uncovered query rows untouched unless ``fill_uncovered_rows``
+            is enabled and zero all rows when K is empty. The atomic path
+            merges into ``out`` and ``lse``. Rows whose initial LSE is
+            ``-inf`` need no output initialization.
+        lse: Optional FP32 log-sum-exp buffer with unit stride in its last
+            dimension. For the atomic path, initialize each row to
+            ``-inf`` or the LSE of the existing partial output. For direct
+            stores with sinks or uncovered-row filling, initialize
+            uncovered rows to ``-inf``. The kernel allocates the buffer
+            when needed and none is supplied.
+        q_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with
+            half-open query ranges. Omit both ranges for dense inputs.
+        k_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with the
+            half-open key range paired with each query range.
+        mask_types: Shared ``MT_MAP.full`` or ``MT_MAP.causal`` mask key,
+            or one CUDA int32 mask key per range pair on SM100/SM110.
+        max_seqlen_q: Upper bound on query range length, used for launch
+            bounds and tile configuration. Defaults to ``Tq`` with ranges
+            or ``Sq`` for dense inputs.
+        max_seqlen_k: Reserved key length hint. Current forward kernels derive
+            key bounds from K and the supplied ranges.
+        softmax_scale: Score scale. Defaults to ``1 / sqrt(D)``.
+        softcap: Optional logit soft cap. ``None`` or zero disables it.
+            A positive cap requires SM100/SM110 and excludes ``score_mod``.
+        sink: Optional sink logits of shape ``[n_sink, Hq]``. Supply them
+            in at most one call when accumulating into shared output buffers.
+        sink_layout: Layout of the sink logits. Forward supports ``"sh"``.
+        pack_gqa: Pack query heads that share a KV head into each Q tile.
+            ``None`` enables packing for GQA with direct stores. The atomic
+            range path requires an explicit opt-in and a tile height
+            divisible by the number of query heads per KV head. SM80 and
+            range merging use unpacked tiles.
+        flex_attn_args: Optional score and mask modifiers, auxiliary
+            tensors, and forward block-sparse metadata. See
+            :class:`TorchFlexAttnArgs`.
+        disable_fwd_atomic_reduction: Use direct stores for disjoint query
+            ranges or range-merged output groups. Dense inputs and
+            architectures outside SM100/SM110 always use direct stores.
+        range_merge: Merge ranges along the query axis on SM100/SM110.
+            Pass ``True`` to build the merge or supply a prebuilt
+            ``RangeMergePlan``. Requires direct stores.
+        clc_scheduler: Request the Cluster Launch Control scheduler for
+            compatible SM100/SM110 kernels. Per-range masks, range MHA,
+            dense noncausal attention and persistent range launches use
+            other schedulers.
+        out_dtype: Output dtype, one of FP32, FP16 or BF16. Defaults to the
+            supplied buffer dtype, otherwise FP32 for atomic merging and
+            the input dtype for direct stores. SM80/SM90/SM120 require
+            the input dtype.
+        sm_margin: Number of SMs to reserve for concurrent work. A
+            positive margin requires SM100/SM110 range kernels. The
+            head dimension 192 forward kernel ignores it.
+        max_logits: Optional FP32 buffer of shape ``[Hq]`` for the maximum
+            attended logit per query head, excluding sinks. Initialize it
+            to ``-inf`` or a previous maximum before the atomic update.
+            Requires SM100/SM110.
+        fill_uncovered_rows: With SM100/SM110 range direct stores, fill
+            uncovered output rows with zeros and their LSE with the
+            sink-only normalizer or ``-inf`` without sinks. This adds a
+            postprocess launch. The atomic path already fills empty rows.
+        return_lse: Return the LSE buffer. With ``False``, the second
+            result is ``None``. Direct stores can skip materializing LSE
+            when no buffer or uncovered-row fill needs it. Atomic merging
+            still uses LSE internally.
 
     Returns:
-        A tuple of (output, lse) where:
-        - output is the result of the attention operation, with shape (batch_size, seqlen_q, num_head, head_dim_v) or
-          (total_q, num_head, head_dim_v) if q_ranges is provided, in the
-          resolved ``out_dtype``.
-        - lse is the log-sum-exp of the attention scores, with shape (batch_size, num_head, seqlen_q) or
-          (total_q, num_head) if q_ranges is provided: token-major with the heads
-          of one token contiguous, the same row order as ``output``.
+        ``(out, lse)``. The output has shape ``[B, Sq, Hq, Dv]`` or
+        ``[Tq, Hq, Dv]`` with ranges, in the resolved ``out_dtype``.
+        The FP32 natural-log softmax normalizer has shape ``[B, Hq, Sq]``
+        or ``[Tq, Hq]`` with ranges. It is ``None`` when
+        ``return_lse=False``.
     """
     arch, major_arch = get_device_arch()
     validate_arch(arch, major_arch)
