@@ -18,7 +18,7 @@ import unittest
 
 import torch
 
-from magi_attention.functional.indexed_dot_product import (
+from magi_attention.functional.indexer_kl import (
     IndexedDotProductPanels,
     indexed_dot_product_backward,
     indexed_dot_product_query_grad,

@@ -18,7 +18,7 @@ import unittest
 
 import torch
 
-from magi_attention.functional.headwise_projection import (
+from magi_attention.functional.indexer_kl import (
     project_headwise,
     project_headwise_mean,
     project_headwise_mean_weight_grad,
