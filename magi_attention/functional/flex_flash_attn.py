@@ -589,6 +589,58 @@ def _flex_flash_attn_backward(
 
 
 @torch.no_grad
+def flex_flash_attn_native_range_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    q_ranges: torch.Tensor,
+    k_ranges: torch.Tensor,
+    sink: torch.Tensor | None = None,
+    sink_layout: AttnSinkLayout = "sh",
+    softmax_scale: float | None = None,
+    softcap: float = 0.0,
+    max_seqlen_q: int | None = None,
+    range_merge: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Launch native FFA over full ranges and return FP32 output and LSE."""
+    ranges = prepare_ffa_ranges(
+        q_ranges,
+        k_ranges,
+        None,
+        merge=range_merge,
+        outer_q=True,
+        profile_label="fwd_range_merge",
+    )
+    out, meta = _flex_flash_attn_forward(
+        q=q,
+        k=k,
+        v=v,
+        sink=None if sink is None else sink.float(),
+        sink_layout=sink_layout,
+        out=None,
+        lse=None,
+        q_ranges=ranges.q,
+        k_ranges=ranges.k,
+        attn_type_map=ranges.mask,
+        softmax_scale=q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale,
+        softcap=softcap,
+        out_type=torch.float32,
+        disable_fwd_atomic_reduction=False,
+        deterministic=False,
+        sm_margin=0,
+        max_outer_range_width=max_seqlen_q,
+        range_merge=range_merge,
+        merge_q_ranges=ranges.outer,
+        fwd_qk_map=ranges.mapping,
+        fwd_unique_count=ranges.unique_count,
+    )
+    assert meta.lse is not None
+
+    return out, meta.lse
+
+
+@torch.no_grad
 def flex_flash_attn_range_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
