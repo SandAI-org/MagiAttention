@@ -51,9 +51,7 @@ class TestRuntimeForwardChecks(TestCase):
                     DistAttnRuntime,
                     "kernel_backend",
                     new_callable=mock.PropertyMock,
-                    return_value=options.get(
-                        "backend", MagiAttentionKernelBackend.CUTEDSL
-                    ),
+                    return_value=options.get("backend", MagiAttentionKernelBackend.FFA),
                 ),
                 mock.patch.object(
                     DistAttnRuntime,
@@ -95,7 +93,7 @@ class TestRuntimeForwardChecks(TestCase):
                 DistAttnRuntime,
                 "kernel_backend",
                 new_callable=mock.PropertyMock,
-                return_value=MagiAttentionKernelBackend.CUTEDSL,
+                return_value=MagiAttentionKernelBackend.FFA,
             ),
             mock.patch.object(
                 DistAttnRuntime,
@@ -270,24 +268,26 @@ class TestCheckFlagComb(unittest.TestCase):
         "MAGI_ATTENTION_BWD_PACK_FACTOR": "1",
     }
 
-    @parameterize("backend", ["ffa", "sdpa", "sdpa_ol", "fa4", "cutedsl"])
+    @parameterize("backend", ["sdpa", "sdpa_ol", "fa4"])
     def test_bwd_pack_factor_requires_cutedsl(self, backend: str):
         flags = {**self._BASE_FLAGS, "MAGI_ATTENTION_KERNEL_BACKEND": backend}
         with switch_env({**flags, "MAGI_ATTENTION_BWD_PACK_FACTOR": "1"}):
             check_flag_comb()
         with switch_env({**flags, "MAGI_ATTENTION_BWD_PACK_FACTOR": "4"}):
-            if backend == "cutedsl":
+            with self.assertRaisesRegex(
+                AssertionError, "MAGI_ATTENTION_BWD_PACK_FACTOR > 1 requires"
+            ):
                 check_flag_comb()
-            else:
-                with self.assertRaisesRegex(
-                    AssertionError, "MAGI_ATTENTION_BWD_PACK_FACTOR > 1 requires"
-                ):
-                    check_flag_comb()
 
     def test_bwd_pack_factor_rejects_cat_gqa(self):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[
+            0
+        ] not in (10, 11):
+            self.skipTest("Distributed range CuTeDSL requires SM100/SM110")
         flags = {
             **self._BASE_FLAGS,
-            "MAGI_ATTENTION_KERNEL_BACKEND": "cutedsl",
+            "MAGI_ATTENTION_KERNEL_BACKEND": "ffa",
+            "MAGI_ATTENTION_FFA_BACKEND": "cutedsl",
             "MAGI_ATTENTION_CATGQA": "1",
         }
         with switch_env({**flags, "MAGI_ATTENTION_BWD_PACK_FACTOR": "1"}):

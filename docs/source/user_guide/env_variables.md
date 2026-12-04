@@ -86,7 +86,7 @@ Valid values (case-insensitive) are `DEBUG`, `INFO`, `WARN`, `WARNING`, `ERROR`,
 
 Set this env variable to choose the attn kernel backend. Valid values are:
 
-- `ffa`: flex-flash-attention (default, high-performance persistent kernel).
+- `ffa`: native Flex Flash Attention, with the implementation selected for the device.
 - `sdpa`: offline SDPA implementation (for testing / high precision like `fp32`/`fp64`).
 - `sdpa_ol`: online (block-wise) SDPA implementation (for testing, lower memory than `sdpa`).
 - `fa4`: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs).
@@ -95,6 +95,16 @@ Set this env variable to choose the attn kernel backend. Valid values are:
 This supersedes the legacy `MAGI_ATTENTION_SDPA_BACKEND=1` and `MAGI_ATTENTION_FA4_BACKEND=1`
 toggles, which are still supported but must NOT be set together with `MAGI_ATTENTION_KERNEL_BACKEND`.
 ```
+
+**MAGI_ATTENTION_FFA_BACKEND**
+
+- **Defaults to:** `auto`
+- **Used by:** native FFA, including its local and distributed entry points.
+
+`auto` selects CUTLASS on SM90 and CuTeDSL on SM100, SM103 and SM110. Use
+`cutlass` or `cutedsl` to select a specific implementation. `triton` supports
+packed indexed attention only. An explicit implementation must support the device
+and the requested layout.
 
 **MAGI_ATTENTION_PRECISION**
 
@@ -274,7 +284,7 @@ thus please do NOT enable it unless you know exactly what you are doing.
 
 Set this env variable to an integer above `1` to make the `cutedsl` flex-flash-attention backward process that many Q heads sharing one KV head together, so that K/V are read once for all Q heads of a KV head. A value above `1` also lets the backward store dK/dV directly when the K ranges of a stage are sorted and non-overlapping; with `MAGI_ATTENTION_RANGE_MERGE=1` dK/dV are reduced atomically.
 
-The value must be a positive integer that divides `num_heads_q // num_heads_kv` and also divides `128` for head dims below `128` and `64` for head dims `128` and `192`. A value above `1` requires `MAGI_ATTENTION_KERNEL_BACKEND=cutedsl` on SM100/SM110 and cannot be combined with `MAGI_ATTENTION_CATGQA=1`.
+The value must be a positive integer that divides `num_heads_q // num_heads_kv` and also divides `128` for head dims below `128` and `64` for head dims `128` and `192`. A value above `1` requires CuTeDSL FFA on SM100/SM103/SM110 and cannot be combined with `MAGI_ATTENTION_CATGQA=1`.
 
 ```{note}
 This feature is experimental and under active development for now,

@@ -14,12 +14,14 @@
 
 import math
 import unittest
+from functools import partial
 
 import torch
 from einops import rearrange
 from torch.testing._internal.common_utils import run_tests
 
-from magi_attention.kernel.cutedsl import flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
@@ -34,6 +36,8 @@ from magi_attention.testing.cutedsl_utils import (
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
 from magi_attention.testing.utils import switch_env
 from magi_attention.utils.arch import is_blackwell
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 
 def _maybe_disable_2cta(disable: bool) -> switch_env:
@@ -97,7 +101,12 @@ class TestFFACatGqa(DistTestBase):
         def run(cat_gqa: bool) -> AttnTensors:
             nonlocal do
             out, _ = flex_flash_attn_func(
-                q, k, v, mask_types=MT_MAP.causal, deterministic=True, cat_gqa=cat_gqa
+                q,
+                k,
+                v,
+                attn_type_map=MT_MAP.causal,
+                deterministic=True,
+                cat_gqa=cat_gqa,
             )
             if do is None:
                 do = torch.randn_like(out)
@@ -160,11 +169,12 @@ class TestFFACatGqa(DistTestBase):
         kwargs = dict(
             q_ranges=ranges_t,
             k_ranges=ranges_t,
-            mask_types=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
             max_seqlen_q=seqlen,
             max_seqlen_k=seqlen,
         )
-        out, meta = flex_flash_attn_func(q, k, v, **kwargs)
+        mask = torch.tensor(attn_type_map, device=device, dtype=torch.int32)
+        out, meta = flex_flash_attn_func(q, k, v, attn_type_map=mask, **kwargs)
+        kwargs["mask_types"] = mask
         do = torch.randn_like(out)
         return q, k, v, out.to(dtype), meta.lse, do, ranges, attn_type_map, kwargs
 
@@ -275,7 +285,7 @@ class TestFFACatGqa(DistTestBase):
                 v,
                 q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
                 k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-                mask_types=torch.tensor(
+                attn_type_map=torch.tensor(
                     attn_type_map, device=device, dtype=torch.int32
                 ),
                 max_seqlen_q=257,

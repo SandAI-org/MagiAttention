@@ -21,7 +21,7 @@ from unittest import TestCase, mock
 import torch
 
 from magi_attention.common import AttnRanges
-from magi_attention.common.enum import MagiAttentionKernelBackend
+from magi_attention.common.enum import FFABackend
 from magi_attention.functional import dist_attn_runtime
 from magi_attention.functional.dist_attn_runtime import DistAttnRuntime
 from magi_attention.functional.flex_flash_attn import (
@@ -198,7 +198,12 @@ def _fold_env(
     cutedsl backward GQA fold; the legacy backend toggles stay off so that
     MAGI_ATTENTION_KERNEL_BACKEND alone selects the backend."""
     return {
-        "MAGI_ATTENTION_KERNEL_BACKEND": backend,
+        "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"
+        if backend in ("cutedsl", "cutlass")
+        else backend,
+        "MAGI_ATTENTION_FFA_BACKEND": backend
+        if backend in ("cutedsl", "cutlass")
+        else "auto",
         "MAGI_ATTENTION_SDPA_BACKEND": "0",
         "MAGI_ATTENTION_FA4_BACKEND": "0",
         "MAGI_ATTENTION_CATGQA": "1" if cat_gqa else "0",
@@ -299,7 +304,7 @@ class TestCutedslBwdUnderRangeMerge(_DistRuntimeTestCase):
 
         kw = bwd.call_args.kwargs
         self.assertEqual(kw["q_ranges"].tolist(), case.kernel_q_ranges, name)
-        self.assertFalse(kw["range_merge"], name)
+        self.assertFalse(kw.get("range_merge", False), name)
         self.assertEqual(
             kw["disable_fwd_atomic_reduction"], case.expect_direct_dq, name
         )
@@ -459,7 +464,7 @@ class TestCutedslSoftcapInput(TestCase):
             q_ranges=ranges,
             k_ranges=ranges,
             softcap=softcap,
-            backend=MagiAttentionKernelBackend.CUTEDSL,
+            ffa_backend=FFABackend.CUTEDSL,
         )
         with self.assertRaisesRegex(ValueError, "softcap must be"):
             _flex_flash_attn_forward(**args)

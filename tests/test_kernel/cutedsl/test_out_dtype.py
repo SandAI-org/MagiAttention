@@ -14,11 +14,14 @@
 
 import unittest
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch.testing._internal.common_utils import run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
     _flex_flash_attn_fwd,
@@ -40,6 +43,8 @@ from magi_attention.testing.cutedsl_utils import (
     to_ranges_tensor,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 DTYPE = torch.bfloat16
 
@@ -154,7 +159,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(path.q_ranges, self.device),
             k_ranges=to_ranges_tensor(path.k_ranges, self.device),
-            mask_types=MT_MAP.full,
+            attn_type_map=MT_MAP.full,
             max_seqlen_q=_max_len(path.q_ranges),
             max_seqlen_k=_max_len(path.k_ranges),
             disable_fwd_atomic_reduction=path.disable_fwd_atomic_reduction,

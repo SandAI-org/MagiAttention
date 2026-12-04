@@ -15,11 +15,14 @@
 import math
 import unittest
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
     _flex_flash_attn_fwd,
@@ -45,6 +48,8 @@ from magi_attention.testing.cutedsl_utils import (
     torch_reference_out_lse,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 DTYPE = torch.bfloat16
 
@@ -136,7 +141,7 @@ class TestRanges(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            mask_types=mask_types_arg(attn_type_map, self.device),
+            attn_type_map=mask_types_arg(attn_type_map, self.device),
             max_seqlen_q=max(end - start for start, end in q_ranges),
             max_seqlen_k=max(end - start for start, end in k_ranges),
             disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
@@ -483,7 +488,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            mask_types=mask_types,
+            attn_type_map=mask_types,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             disable_fwd_atomic_reduction=direct,

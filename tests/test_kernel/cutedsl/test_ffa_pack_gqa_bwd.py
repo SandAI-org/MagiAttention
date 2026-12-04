@@ -14,13 +14,15 @@
 
 import math
 import unittest
+from functools import partial
 from typing import Any
 from unittest import TestCase
 
 import torch
 from torch.testing._internal.common_utils import run_tests
 
-from magi_attention.kernel.cutedsl import flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.kernel.cutedsl.ffa_bwd_sm100 import FFABwdSm100
 from magi_attention.kernel.cutedsl.ffa_utils import (
     MT_MAP,
@@ -36,6 +38,8 @@ from magi_attention.testing.cutedsl_utils import (
 )
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
 from magi_attention.utils.arch import is_blackwell
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 # Relation lengths with range starts that are neither tile- nor
 # group-aligned, Q tails of 1..tile_m-1 packed rows, and inv/bi-causal
@@ -106,17 +110,17 @@ class TestFFAPackGqaBwd(DistTestBase):
         kwargs = dict(
             q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-            mask_types=(
-                mask_types
-                if isinstance(mask_types, int)
-                else torch.tensor(mask_types, device=device, dtype=torch.int32)
-            ),
             max_seqlen_q=max(max(end - start for start, end in q_ranges), 1),
             max_seqlen_k=max(max(end - start for start, end in k_ranges), 1),
         )
-        out, meta = flex_flash_attn_func(q, k, v, **kwargs)
+        mask = (
+            mask_types
+            if isinstance(mask_types, int)
+            else torch.tensor(mask_types, device=device, dtype=torch.int32)
+        )
+        out, meta = flex_flash_attn_func(q, k, v, attn_type_map=mask, **kwargs)
         do = torch.randn_like(out)
-        return q, k, v, out.to(dtype), meta.lse, do, kwargs
+        return q, k, v, out.to(dtype), meta.lse, do, {**kwargs, "mask_types": mask}
 
     def _assert_kernel(
         self,
@@ -376,7 +380,7 @@ class TestFFAPackGqaBwd(DistTestBase):
                 v,
                 q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
                 k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-                mask_types=torch.tensor(
+                attn_type_map=torch.tensor(
                     attn_type_map, device=device, dtype=torch.int32
                 ),
                 max_seqlen_q=257,
@@ -731,7 +735,7 @@ class TestFFAPackGqaBwd(DistTestBase):
                 v,
                 q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
                 k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-                mask_types=torch.tensor(
+                attn_type_map=torch.tensor(
                     attn_type_map, device=device, dtype=torch.int32
                 ),
                 max_seqlen_q=max(end - start for start, end in q_ranges),

@@ -16,13 +16,15 @@ import math
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 
 import pytest
 import torch
 from einops import rearrange
 from torch.testing._internal.common_utils import run_tests
 
-from magi_attention.kernel.cutedsl import flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.kernel.cutedsl.ffa_utils import (
     MT_MAP,
     TorchFlexAttnArgs,
@@ -44,6 +46,8 @@ from magi_attention.testing.cutedsl_utils import (
 )
 from magi_attention.testing.dist_common import with_run_in_mp
 from magi_attention.testing.precision import assert_close, assert_equal
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 _SOFTCAP = 30.0
 _LSE_ATOL = _LSE_RTOL = 1e-3
@@ -184,9 +188,9 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         self._log_ran(test_case)
 
         out, _, do, grads, built = self._fwd_bwd(
-            q, k, v, _SOFTCAP, mask_types=mask_type
+            q, k, v, _SOFTCAP, attn_type_map=mask_type
         )
-        _, _, _, _, built_plain = self._fwd_bwd(q, k, v, 0.0, mask_types=mask_type)
+        _, _, _, _, built_plain = self._fwd_bwd(q, k, v, 0.0, attn_type_map=mask_type)
         self._assert_native(built, test_case)
         for direction in ("fwd", "bwd"):
             self.assertEqual(
@@ -233,7 +237,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         kwargs = dict(
             q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-            mask_types=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
+            attn_type_map=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
             max_seqlen_q=seqlen_q,
             max_seqlen_k=seqlen_k,
         )
@@ -374,7 +378,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         kwargs = dict(
             q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-            mask_types=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
+            attn_type_map=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
             max_seqlen_q=256,
             max_seqlen_k=300,
         )
@@ -482,7 +486,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         kwargs = dict(
             q_ranges=torch.tensor(ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(ranges, device=device, dtype=torch.int32),
-            mask_types=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
+            attn_type_map=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
             max_seqlen_q=seqlen,
             max_seqlen_k=seqlen,
             softmax_scale=softmax_scale,

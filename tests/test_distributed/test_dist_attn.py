@@ -26,7 +26,7 @@ from torch.testing._internal.common_utils import run_tests
 from magi_attention import env
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
 from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
-from magi_attention.common.enum import MagiAttentionKernelBackend
+from magi_attention.common.enum import FFABackend, MagiAttentionKernelBackend
 from magi_attention.common.ranges import AttnRanges
 from magi_attention.functional.dist_attn import dist_attn_func
 from magi_attention.functional.dist_attn_runtime import DistAttnRuntime
@@ -41,9 +41,9 @@ from magi_attention.testing.dist_common import (
 from magi_attention.testing.flag_generator import FlagCombGenerator
 from magi_attention.testing.precision import EPSILON, assert_close
 from magi_attention.testing.utils import (
+    switch_env,
     switch_envvar_context,
     switch_envvars,
-    switch_kernel_backend_context,
 )
 
 FULL_ATTN_CASES = [
@@ -52,9 +52,9 @@ FULL_ATTN_CASES = [
         [(8, 8), (8, 4)],
         [128, 64],
         [
-            MagiAttentionKernelBackend.FFA,
+            FFABackend.CUTLASS,
             MagiAttentionKernelBackend.SDPA,
-            MagiAttentionKernelBackend.CUTEDSL,
+            FFABackend.CUTEDSL,
         ],
         [False, True],
         [False, True],
@@ -64,7 +64,17 @@ FULL_ATTN_CASES = [
     (
         (8, 4),
         128,
-        MagiAttentionKernelBackend.CUTEDSL,
+        MagiAttentionKernelBackend.FFA,
+        False,
+        False,
+        torch.bfloat16,
+        0.0,
+        4,
+    ),
+    (
+        (8, 4),
+        128,
+        FFABackend.CUTEDSL,
         False,
         False,
         torch.bfloat16,
@@ -74,7 +84,7 @@ FULL_ATTN_CASES = [
     (
         (8, 4),
         128,
-        MagiAttentionKernelBackend.CUTEDSL,
+        FFABackend.CUTEDSL,
         False,
         False,
         torch.bfloat16,
@@ -230,6 +240,7 @@ class TestDistAttn(DistTestBase):
             calc_meta=calc_meta,
             cp_group_gc=self.nccl_groups[0],
             cp_group_gr=self.nccl_groups[1],
+            dsink_all_reduce_op="sum",
         )
         return dist_attn_runtime
 
@@ -247,13 +258,13 @@ class TestDistAttn(DistTestBase):
             softcap,
             seqlen_sink,
         ) = case
-        # FFA is SM90 only; the CUTEDSL range kernels with per-range mask types
+        # CUTLASS is SM90 only; the CuTeDSL kernels with per-range mask types
         # are SM100/SM110 only. Return rather than skipTest: a SkipTest inside
         # one combination aborts every remaining combination of this method.
         major, minor = torch.cuda.get_device_capability()
-        if backend == MagiAttentionKernelBackend.FFA and (major, minor) != (9, 0):
+        if backend == FFABackend.CUTLASS and (major, minor) != (9, 0):
             return
-        if backend == MagiAttentionKernelBackend.CUTEDSL and major not in (10, 11):
+        if backend == FFABackend.CUTEDSL and major not in (10, 11):
             return
 
         if seqlen_sink is None:
@@ -276,6 +287,7 @@ class TestDistAttn(DistTestBase):
         switch_back = switch_envvars(
             envvar_name_list=[
                 self.kernel_backend_envvar,
+                "MAGI_ATTENTION_FFA_BACKEND",
                 self.hier_comm_envvar,
                 self.native_grpcoll_envvar,
             ],
@@ -284,7 +296,14 @@ class TestDistAttn(DistTestBase):
                 self.hier_comm_envvar: use_hier_comm,
                 self.native_grpcoll_envvar: use_native_grpcoll,
             },
-            enable_value_dict={self.kernel_backend_envvar: backend.value},
+            enable_value_dict={
+                self.kernel_backend_envvar: "ffa"
+                if isinstance(backend, FFABackend)
+                else backend.value,
+                "MAGI_ATTENTION_FFA_BACKEND": backend.value
+                if isinstance(backend, FFABackend)
+                else "auto",
+            },
         )
 
         # prepare meta and runtime
@@ -445,13 +464,13 @@ class TestDistAttn(DistTestBase):
     @with_comms
     @parameterize(
         "backend",
-        [MagiAttentionKernelBackend.SDPA, MagiAttentionKernelBackend.CUTEDSL],
+        [MagiAttentionKernelBackend.SDPA, FFABackend.CUTEDSL],
     )
     @parameterize("no_overlap", [True, False])
     @parameterize("seqlen_sink", [0, 4])
     def test_skipped_host_stage_asymmetric_kv(
         self,
-        backend: MagiAttentionKernelBackend,
+        backend: MagiAttentionKernelBackend | FFABackend,
         no_overlap: bool,
         seqlen_sink: int,
     ):
@@ -463,18 +482,29 @@ class TestDistAttn(DistTestBase):
         """
         if not should_run_test_case(backend=backend):
             return
-        if (
-            os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND") is not None
-            and env.general.kernel_backend() != backend
+        if os.environ.get(
+            "MAGI_ATTENTION_KERNEL_BACKEND"
+        ) is not None and env.general.kernel_backend() != (
+            MagiAttentionKernelBackend.FFA
+            if isinstance(backend, FFABackend)
+            else backend
         ):
             return
-        if (
-            backend == MagiAttentionKernelBackend.CUTEDSL
-            and torch.cuda.get_device_capability()[0] not in (10, 11)
-        ):
+        if backend == FFABackend.CUTEDSL and torch.cuda.get_device_capability()[
+            0
+        ] not in (10, 11):
             return
 
-        with switch_kernel_backend_context(enable_value=backend.value):
+        with switch_env(
+            {
+                "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"
+                if isinstance(backend, FFABackend)
+                else backend.value,
+                "MAGI_ATTENTION_FFA_BACKEND": backend.value
+                if isinstance(backend, FFABackend)
+                else "auto",
+            }
+        ):
             nhq, nhk, head_dim, head_dim_v, dtype = 8, 4, 192, 128, torch.bfloat16
             use_sdpa = env.general.kernel_backend() == MagiAttentionKernelBackend.SDPA
             mismatch_threshold = 0.1 if use_sdpa else 0.08
@@ -667,7 +697,7 @@ class TestDistAttnSkippedHostStage(DistTestBase):
     @parameterize(
         "backend",
         [
-            MagiAttentionKernelBackend.FFA,
+            FFABackend.CUTLASS,
             MagiAttentionKernelBackend.SDPA,
             MagiAttentionKernelBackend.SDPA_OL,
         ],
@@ -677,10 +707,10 @@ class TestDistAttnSkippedHostStage(DistTestBase):
     )
     def test_skipped_host_stage_max_logits_dtype_matches_computed_host_stage(
         self,
-        backend: MagiAttentionKernelBackend,
+        backend: MagiAttentionKernelBackend | FFABackend,
         dtype: torch.dtype,
     ):
-        if backend == MagiAttentionKernelBackend.FFA and (
+        if backend == FFABackend.CUTLASS and (
             torch.cuda.get_device_capability() != (9, 0)
             or dtype not in (torch.float16, torch.bfloat16)
         ):
@@ -709,7 +739,16 @@ class TestDistAttnSkippedHostStage(DistTestBase):
             ),
         }
         max_logits_dtypes: dict[str, torch.dtype] = {}
-        with switch_kernel_backend_context(enable_value=backend.value):
+        with switch_env(
+            {
+                "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"
+                if isinstance(backend, FFABackend)
+                else backend.value,
+                "MAGI_ATTENTION_FFA_BACKEND": backend.value
+                if isinstance(backend, FFABackend)
+                else "auto",
+            }
+        ):
             for name, host_attn_arg in host_attn_args.items():
                 dist_attn_runtime = DistAttnRuntime(
                     comm_meta=CommMeta(

@@ -194,7 +194,8 @@ MAGI_ATTENTION_TEST_ATTN_CONFIG=full_attn_14k \
 | Environment Variable | Flag Name | Value Type |
 |---------------------|-----------|-----------|
 | `CUDA_DEVICE_MAX_CONNECTIONS` | `device_max_connections` | Integer (e.g. `1` or `8`) |
-| `MAGI_ATTENTION_KERNEL_BACKEND` | kernel backend | `ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl` |
+| `MAGI_ATTENTION_KERNEL_BACKEND` | kernel backend | `ffa` / `sdpa` / `sdpa_ol` / `fa4` |
+| `MAGI_ATTENTION_FFA_BACKEND` | native FFA implementation | `auto` / `cutlass` / `cutedsl` / `triton` |
 | `MAGI_ATTENTION_DETERMINISTIC_MODE` | `deterministic_mode` | `0` / `1` |
 | `MAGI_ATTENTION_HIERARCHICAL_COMM` | `enable_hier_comm` | `0` / `1` |
 | `MAGI_ATTENTION_QO_COMM` | `enable_qo_comm` | `0` / `1` |

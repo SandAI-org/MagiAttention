@@ -13,20 +13,23 @@
 # limitations under the License.
 
 import math
+from functools import partial
 from unittest import TestCase
 
 import torch
 from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.common import AttnRanges
-from magi_attention.common.enum import MagiAttentionKernelBackend
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.functional.flex_flash_attn import _flex_flash_attn_forward
-from magi_attention.kernel.cutedsl import flex_flash_attn_func
 from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
 from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_fwd
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.cutedsl_utils import record_fwd_kernels
 from magi_attention.utils import make_attn_mask_from_ffa_args
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 _TILE_M = 128
 _HEAD_DIM = 128
@@ -476,9 +479,11 @@ class TestFFAPackGqaFwd(TestCase):
         grads = {}
         for pack in (False, True):
             qkv = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+            ranges = _range_args(relations)
+            ranges["attn_type_map"] = ranges.pop("mask_types")
             out, _ = flex_flash_attn_func(
                 *qkv,
-                **_range_args(relations),
+                **ranges,
                 pack_gqa=pack,
                 disable_fwd_atomic_reduction=False,
             )
@@ -537,7 +542,7 @@ class TestFFAPackGqaFwd(TestCase):
                     max_outer_range_width=ranges["max_seqlen_q"],
                     max_seqlen_k=ranges["max_seqlen_k"],
                     out_type=torch.float32,
-                    backend=MagiAttentionKernelBackend.CUTEDSL,
+                    ffa_backend=FFABackend.CUTEDSL,
                     pack_gqa=pack,
                 )
                 results[pack] = (out, meta.lse)

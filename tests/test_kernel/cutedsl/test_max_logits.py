@@ -14,11 +14,14 @@
 
 import math
 import unittest
+from functools import partial
 
 import torch
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.testing import parameterize
 from magi_attention.testing.cutedsl_utils import (
     MHA_HD64,
@@ -32,6 +35,8 @@ from magi_attention.testing.cutedsl_utils import (
     to_ranges_tensor,
 )
 from magi_attention.testing.precision import assert_close
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 DTYPE = torch.bfloat16
 
@@ -98,7 +103,7 @@ class TestMaxLogits(TestCase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            mask_types=MT_MAP.full,
+            attn_type_map=MT_MAP.full,
             max_seqlen_q=max(Q_GROUP_LENGTHS),
             max_seqlen_k=max(K_GROUP_LENGTHS),
             softmax_scale=SCALE,

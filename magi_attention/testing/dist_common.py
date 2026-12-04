@@ -28,6 +28,7 @@ from torch.testing._internal.common_distributed import (
     MultiProcessTestCase,
 )
 
+from magi_attention.common.enum import FFABackend
 from magi_attention.utils import set_random_seed
 
 from .utils import switch_envvar_decorator
@@ -76,6 +77,8 @@ def _filter_match_strings(value: object) -> tuple[str, ...]:
         return (str(value[NAME]),)
     if isinstance(value, tuple):
         return ("_".join(str(v) for v in value),)
+    if isinstance(value, FFABackend):
+        return ("ffa", value.value, value.name, str(value))
     if isinstance(value, Enum):
         enum_value = value.value
         value_str = enum_value if isinstance(enum_value, str) else str(enum_value)

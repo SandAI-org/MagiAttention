@@ -15,12 +15,15 @@
 import math
 import unittest
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from einops import rearrange
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.kernel.cutedsl.ffa_bwd_dsink import DSINK_TILE_M, bwd_dsink
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
@@ -48,6 +51,8 @@ from magi_attention.testing.cutedsl_utils import (
 )
 from magi_attention.testing.dist_common import with_run_in_mp
 from magi_attention.testing.precision import assert_close, assert_equal
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 DTYPE = torch.bfloat16
 NUM_SINKS = 9
@@ -126,7 +131,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
         q, k, v = make_qkv(tokens, tokens, heads, DTYPE, self.device)
         sink = make_sink(num_sinks, heads.num_heads_q, self.device)
 
-        out, meta = flex_flash_attn_func(q, k, v, mask_types=mask_type, sink=sink)
+        out, meta = flex_flash_attn_func(q, k, v, attn_type_map=mask_type, sink=sink)
         do = torch.randn_like(out)
         dq, dk, dv, dsink = torch.autograd.grad(out, (q, k, v, sink), do)
         self.assertEqual(dsink.dtype, sink.dtype)
@@ -183,7 +188,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(geometry.q_ranges, self.device),
             k_ranges=to_ranges_tensor(geometry.k_ranges, self.device),
-            mask_types=MT_MAP.full,
+            attn_type_map=MT_MAP.full,
             max_seqlen_q=max(end - start for start, end in geometry.q_ranges),
             max_seqlen_k=max(end - start for start, end in geometry.k_ranges),
             disable_fwd_atomic_reduction=geometry.disable_fwd_atomic_reduction,

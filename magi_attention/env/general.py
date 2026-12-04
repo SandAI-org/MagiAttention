@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from magi_attention.common.enum import (
+        FFABackend,
         MagiAttentionKernelBackend,
         MagiAttentionPrecision,
     )
@@ -29,6 +30,7 @@ __all__ = [
     "is_sanity_check_enable",
     "is_flatten_head_groups_enable",
     "kernel_backend",
+    "ffa_backend",
     "precision",
     "is_cuda_device_max_connections_one",
     "is_deterministic_mode_enable",
@@ -106,13 +108,12 @@ def kernel_backend() -> "MagiAttentionKernelBackend":
     """
     Set env variable ``MAGI_ATTENTION_KERNEL_BACKEND`` to choose the attn kernel backend.
 
-    Valid values: ``"ffa"`` (default), ``"sdpa"``, ``"sdpa_ol"``, ``"fa4"``, ``"cutedsl"``
+    Valid values: ``"ffa"`` (default), ``"sdpa"``, ``"sdpa_ol"``, ``"fa4"``
 
     - ``ffa``: flex-flash-attention (default, high-performance persistent kernel)
     - ``sdpa``: offline SDPA implementation (for testing / high precision like fp32/fp64)
     - ``sdpa_ol``: online (block-wise) SDPA implementation (for testing, lower memory than sdpa)
     - ``fa4``: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs)
-    - ``cutedsl``: CuteDSL FFA kernel(WIP)
 
     Backward compatibility: the legacy env vars ``MAGI_ATTENTION_SDPA_BACKEND=1``
     and ``MAGI_ATTENTION_FA4_BACKEND=1`` are still supported, but must NOT be set
@@ -141,6 +142,14 @@ def kernel_backend() -> "MagiAttentionKernelBackend":
 
     raw = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND", "ffa").lower()
     return MagiAttentionKernelBackend(raw)
+
+
+def ffa_backend() -> "FFABackend | None":
+    """Select a native FFA implementation, or use the device default."""
+    from magi_attention.common.enum import FFABackend
+
+    selected = os.environ.get("MAGI_ATTENTION_FFA_BACKEND", "auto").lower()
+    return None if selected == "auto" else FFABackend(selected)
 
 
 def precision() -> "MagiAttentionPrecision | None":
@@ -234,7 +243,7 @@ def bwd_pack_factor() -> int:
     """
     Set the value of this env variable to the number of Q heads sharing one
     KV head that the cutedsl flex-flash-attention backward processes together.
-    A value above ``1`` requires ``MAGI_ATTENTION_KERNEL_BACKEND=cutedsl`` on
+    A value above ``1`` requires CuTeDSL FFA on
     SM100/SM110, must divide ``num_heads_q // num_heads_kv`` and also ``128``
     for head_dim below ``128`` or ``64`` for head_dim ``128`` and ``192``, does
     not support softcap, and cannot be combined with ``MAGI_ATTENTION_CATGQA=1``.

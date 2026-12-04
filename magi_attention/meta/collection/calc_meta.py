@@ -22,6 +22,7 @@ from magi_attention.common import AttnRanges
 from magi_attention.common.enum import MagiAttentionKernelBackend
 from magi_attention.common.range import AttnRange
 from magi_attention.common.range_merge import merge_ranges
+from magi_attention.kernel.ffa import resolve_ffa_backend
 from magi_attention.utils import (
     format_dict_field,
     format_list_field,
@@ -304,8 +305,10 @@ class AttnArg:
                 env.general.is_cat_gqa_enable()
                 or (
                     env.general.bwd_pack_factor() > 1
-                    and env.general.kernel_backend()
-                    == MagiAttentionKernelBackend.CUTEDSL
+                    and env.general.kernel_backend() == MagiAttentionKernelBackend.FFA
+                    and resolve_ffa_backend(
+                        None, layout="distributed"
+                    ).supports_bwd_pack_factor
                 )
             )
             # TODO: support auto range merge:

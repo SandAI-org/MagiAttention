@@ -135,7 +135,12 @@ def _fold_env(
     cutedsl backward GQA fold; the legacy backend toggles stay off so that
     MAGI_ATTENTION_KERNEL_BACKEND alone selects the backend."""
     return {
-        "MAGI_ATTENTION_KERNEL_BACKEND": backend,
+        "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"
+        if backend in ("cutedsl", "cutlass")
+        else backend,
+        "MAGI_ATTENTION_FFA_BACKEND": backend
+        if backend in ("cutedsl", "cutlass")
+        else "auto",
         "MAGI_ATTENTION_SDPA_BACKEND": "0",
         "MAGI_ATTENTION_FA4_BACKEND": "0",
         "MAGI_ATTENTION_CATGQA": "1" if cat_gqa else "0",
@@ -214,8 +219,13 @@ class TestAttnArgDirectDkvGrant(TestCase):
             )
         return attn_arg.disable_bwd_dkv_atomic_reduction
 
-    @parameterize("backend", ["cutedsl", "ffa", "sdpa", "sdpa_ol", "fa4"])
+    @parameterize("backend", ["cutedsl", "sdpa", "sdpa_ol", "fa4"])
     def test_grant_by_backend(self, backend: str):
+        if backend == "cutedsl" and (
+            not torch.cuda.is_available()
+            or torch.cuda.get_device_capability()[0] not in (10, 11)
+        ):
+            self.skipTest("Distributed range CuTeDSL requires SM100/SM110")
         rows = [[0, 128], [128, 256]]
         self.assertFalse(self._grant(rows, rows, backend=backend), backend)
         self.assertTrue(self._grant(rows, rows, backend=backend, cat_gqa=True), backend)
@@ -226,6 +236,13 @@ class TestAttnArgDirectDkvGrant(TestCase):
         )
 
     def test_pack_factor_keeps_the_k_range_conditions(self):
+        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[
+            0
+        ] not in (
+            10,
+            11,
+        ):
+            self.skipTest("Distributed range CuTeDSL requires SM100/SM110")
         q_rows = [[0, 128], [128, 256]]
         for k_rows in ([[0, 128], [64, 192]], [[128, 256], [0, 128]]):
             self.assertFalse(

@@ -36,6 +36,7 @@ Run:
 import inspect
 import os
 import random
+from functools import partial
 
 import torch
 
@@ -47,10 +48,10 @@ from magi_attention.benchmarking import (
     gen_save_path,
     perf_report,
 )
-from magi_attention.common.enum import AttnMaskType
+from magi_attention.common.enum import AttnMaskType, FFABackend
 from magi_attention.common.ranges import AttnRanges
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.kernel.cutedsl import MT_MAP
-from magi_attention.kernel.cutedsl import flex_flash_attn_func as ffa_func
 from magi_attention.utils import set_random_seed
 from magi_attention.utils.arch import (
     get_dev_cap_str,
@@ -66,6 +67,8 @@ from exps.attn.baselines.utils import (
     seqlens2curanges,
 )
 from exps.dist_attn.benchmark.utils import generate_seqlens
+
+ffa_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config
@@ -294,7 +297,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
                     v,
                     q_ranges=q_ranges_t,
                     k_ranges=k_ranges_t,
-                    mask_types=ffa_mask_types,
+                    attn_type_map=ffa_mask_types,
                     max_seqlen_q=max_seqlen_q,
                     max_seqlen_k=max_seqlen_k,
                     **opt_kwargs,
@@ -303,7 +306,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
         else:
 
             def fn():
-                return ffa_func(q, k, v, mask_types=ffa_mask_types, **opt_kwargs)
+                return ffa_func(q, k, v, attn_type_map=ffa_mask_types, **opt_kwargs)
 
         if wd == "bwd":
             try:

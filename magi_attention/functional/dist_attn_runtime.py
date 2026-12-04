@@ -14,6 +14,7 @@
 
 # mypy: disable-error-code="union-attr,list-item"
 import warnings
+from functools import cached_property
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -27,10 +28,12 @@ from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import (
+    FFABackend,
     GrpCollBufferName,
     MagiAttentionKernelBackend,
     SinkGradReduceOp,
 )
+from magi_attention.kernel.ffa import resolve_ffa_backend
 from magi_attention.meta.collection import CalcMeta, CommMeta
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.utils import is_same_process_group, nvtx
@@ -117,6 +120,7 @@ class DistAttnRuntime:
         self.fwd_out_lse_use_acc = (
             not self.enable_qo_comm
             and self.kernel_backend == MagiAttentionKernelBackend.FFA
+            and self.ffa_backend.supports_out_lse_accumulation
         )
 
         # NOTE: When enabling qo comm without native group collectives
@@ -153,11 +157,11 @@ class DistAttnRuntime:
             and (not self.use_native_grpcoll)
         )
 
-        # NOTE: only the FFA and CUTEDSL backends support accumulative buffer for dq
+        # NOTE: native FFA supports accumulating into the preceding stage's dQ
         # to avoid an additional explicit `add_`
-        self.bwd_dq_use_acc = not self.enable_qo_comm and self.kernel_backend in (
-            MagiAttentionKernelBackend.FFA,
-            MagiAttentionKernelBackend.CUTEDSL,
+        self.bwd_dq_use_acc = (
+            not self.enable_qo_comm
+            and self.kernel_backend == MagiAttentionKernelBackend.FFA
         )
 
         # NOTE: when neither using native grpcoll nor enabling bwd high precision reduce
@@ -973,9 +977,13 @@ class DistAttnRuntime:
             or env.comm.is_native_grpcoll_enable()
         )
 
-    @property
+    @cached_property
     def kernel_backend(self) -> MagiAttentionKernelBackend:
         return env.general.kernel_backend()
+
+    @cached_property
+    def ffa_backend(self) -> FFABackend:
+        return resolve_ffa_backend(None, layout="distributed")
 
     @property
     def use_native_grpcoll(self) -> bool:
@@ -1225,22 +1233,27 @@ class DistAttnRuntime:
                     sink_layout="sh",
                 )
                 meta = AttnForwardMeta(lse=partial_lse, max_logits=None)
-            case MagiAttentionKernelBackend.FFA | MagiAttentionKernelBackend.CUTEDSL:
+            case MagiAttentionKernelBackend.FFA:
                 ffa_args = attn_arg.to_ffa_args(is_bwd=False)
                 if not ffa_args:
                     raise RuntimeError("Cannot launch a skipped FFA forward stage")
-                cutedsl = backend == MagiAttentionKernelBackend.CUTEDSL
-                direct_store = attn_arg.disable_fwd_atomic_reduction and (
-                    attn_arg.fwd_args_q_sorted if cutedsl else out_acc is None
-                )
+                ffa_backend = self.ffa_backend
+                direct_store = attn_arg.disable_fwd_atomic_reduction and out_acc is None
+                if ffa_backend.requires_sorted_q_for_direct_store:
+                    direct_store = (
+                        attn_arg.disable_fwd_atomic_reduction
+                        and attn_arg.fwd_args_q_sorted
+                    )
+                use_out_acc = ffa_backend.supports_out_lse_accumulation
+                use_range_bounds = ffa_backend.uses_range_width_bounds
                 partial_out, meta = _flex_flash_attn_forward(
                     q=q,
                     k=k,
                     v=v,
                     sink=sink if is_host_stage else None,
                     # CUTLASS can accumulate into the preceding stage's output and LSE.
-                    out=None if cutedsl else out_acc,
-                    lse=None if cutedsl else lse_acc,
+                    out=out_acc if use_out_acc else None,
+                    lse=lse_acc if use_out_acc else None,
                     **ffa_args,
                     softmax_scale=softmax_scale,
                     softcap=softcap,
@@ -1249,17 +1262,19 @@ class DistAttnRuntime:
                     deterministic=self.deterministic,
                     sm_margin=self.fwd_sm_margin,
                     max_outer_range_width=(
-                        attn_arg.q_ranges.max_seqlen if cutedsl else None
+                        attn_arg.q_ranges.max_seqlen if use_range_bounds else None
                     ),
-                    max_seqlen_k=attn_arg.k_ranges.max_seqlen if cutedsl else None,
-                    range_merge=not cutedsl and env.general.is_range_merge_enable(),
+                    max_seqlen_k=attn_arg.k_ranges.max_seqlen
+                    if use_range_bounds
+                    else None,
+                    native_range_merge=env.general.is_range_merge_enable(),
                     fill_uncovered_rows=(
-                        cutedsl and attn_arg.fwd_args_q_coverage_end != q.shape[0]
+                        attn_arg.fwd_args_q_coverage_end != q.shape[0]
                     ),
-                    pack_gqa=None if cutedsl else False,
+                    pack_gqa=None,
                     return_max_logits=return_max_logits,
                     max_logits=max_logits_acc if return_max_logits else None,
-                    backend=backend,
+                    ffa_backend=ffa_backend,
                 )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
@@ -1339,14 +1354,16 @@ class DistAttnRuntime:
                 partial_dkv = self._maybe_concat(
                     partial_dk, partial_dv, need_concat=self.concat_dkv
                 )
-            case MagiAttentionKernelBackend.FFA | MagiAttentionKernelBackend.CUTEDSL:
+            case MagiAttentionKernelBackend.FFA:
                 ffa_args = attn_arg.to_ffa_args(is_bwd=True)
                 if not ffa_args:
                     raise RuntimeError("Cannot launch a skipped FFA backward stage")
-                cutedsl = backend == MagiAttentionKernelBackend.CUTEDSL
+                ffa_backend = self.ffa_backend
+                use_fused_dkv = ffa_backend.prefers_fused_dkv_buffer
+                use_range_bounds = ffa_backend.uses_range_width_bounds
                 grad_dtype = self.hp_dtype
                 partial_dk = partial_dv = None
-                if not cutedsl:
+                if use_fused_dkv:
                     assert k.shape == v.shape, (
                         "The fused dKV buffer requires symmetric K/V shapes, "
                         f"but got {k.shape=} and {v.shape=}."
@@ -1381,32 +1398,38 @@ class DistAttnRuntime:
                     softmax_scale=softmax_scale,
                     softcap=softcap,
                     deterministic=self.deterministic,
-                    max_seqlen_q=attn_arg.q_ranges.max_seqlen if cutedsl else None,
-                    max_seqlen_k=attn_arg.k_ranges.max_seqlen if cutedsl else None,
+                    max_seqlen_q=attn_arg.q_ranges.max_seqlen
+                    if use_range_bounds
+                    else None,
+                    max_seqlen_k=attn_arg.k_ranges.max_seqlen
+                    if use_range_bounds
+                    else None,
                     declared_q_full_coverage=(
-                        cutedsl and attn_arg.bwd_args_q_coverage_end == q.shape[0]
+                        attn_arg.bwd_args_q_coverage_end == q.shape[0]
                     ),
                     declared_k_full_coverage=(
-                        cutedsl and attn_arg.bwd_args_k_partition_end == k.shape[0]
+                        attn_arg.bwd_args_k_partition_end == k.shape[0]
                     ),
                     disable_fwd_atomic_reduction=(
-                        cutedsl
+                        ffa_backend.requires_sorted_q_for_direct_store
                         and attn_arg.disable_fwd_atomic_reduction
                         and attn_arg.bwd_args_q_sorted
                     ),
                     disable_bwd_dkv_atomic_reduction=(
                         attn_arg.disable_bwd_dkv_atomic_reduction
                     ),
-                    range_merge=not cutedsl and env.general.is_range_merge_enable(),
+                    native_range_merge=env.general.is_range_merge_enable(),
                     dq_type=grad_dtype,
                     dk_type=grad_dtype,
                     dv_type=grad_dtype,
                     sm_margin=self.bwd_sm_margin,
                     cat_gqa=env.general.is_cat_gqa_enable(),
-                    bwd_pack_factor=env.general.bwd_pack_factor() if cutedsl else 1,
-                    backend=backend,
+                    bwd_pack_factor=env.general.bwd_pack_factor()
+                    if ffa_backend.supports_bwd_pack_factor
+                    else 1,
+                    ffa_backend=ffa_backend,
                 )
-                if cutedsl:
+                if not use_fused_dkv:
                     partial_dkv = self._maybe_concat(
                         partial_dk, partial_dv, need_concat=self.concat_dkv
                     )

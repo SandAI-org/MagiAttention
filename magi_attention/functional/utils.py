@@ -33,7 +33,6 @@ from magi_attention.kernel.triton.attn_correction import (
     correct_packed_out_lse_,
     correct_partitioned_out_lse_,
 )
-from magi_attention.meta.collection.calc_meta import check_fa4_installation
 from magi_attention.utils import nvtx
 from magi_attention.utils.dtype import max_fp_dtype, to_higher_fp_dtype, to_triton_dtype
 from magi_attention.utils.sparse_utils import invert_index_sparse_indices
@@ -893,16 +892,6 @@ def validate_bwd_schedule(
     if inner_loop_k and (deterministic or disable_dkv_atomic):
         raise ValueError(
             "InnerLoopK is incompatible with deterministic backward and direct dK/dV stores"
-        )
-
-
-def validate_fa4_options(**unsupported: bool | None) -> None:
-    """Check the native-only options before using the FA4 backend."""
-    check_fa4_installation()
-    active = [name for name, enabled in unsupported.items() if enabled]
-    if active:
-        raise ValueError(
-            f"FA4 does not support {active!r}. Unset MAGI_ATTENTION_FA4_BACKEND to use native FFA."
         )
 
 
