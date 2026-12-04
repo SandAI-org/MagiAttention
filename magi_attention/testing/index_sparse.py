@@ -397,6 +397,28 @@ def ffa_fwd_sm120_index_sm90_layout(
 # ═══════════════════════════════════════════════════════════
 
 
+def _gather_index_sparse_kv(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    indices: torch.Tensor,
+    start: int,
+    end: int,
+    q_block_size: int,
+    sparse_k_block_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather one query chunk's KV rows and mark valid index slots."""
+    query_blocks = torch.arange(start, end, device=k.device) // q_block_size
+    ids = indices[query_blocks].long()
+    if sparse_k_block_size > 1:
+        offsets = torch.arange(sparse_k_block_size, device=k.device)
+        ids = (ids[..., None] * sparse_k_block_size + offsets).flatten(-2)
+    valid = (ids >= 0) & (ids < k.shape[0])
+    rows = ids.clamp(0, k.shape[0] - 1)
+    heads = torch.arange(k.shape[1], device=k.device)[None, :, None]
+
+    return k[rows, heads].float(), v[rows, heads].float(), rows, valid[:, :, None, :]
+
+
 def index_sparse_ref_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -408,42 +430,125 @@ def index_sparse_ref_fwd(
     softmax_scale: float | None = None,
     chunk_tokens: int = 256,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """fp32 gather forward for the sm90 IndexSparse contract; returns (out, lse).
+    """Compute FP32 attention over the selected KV rows for each query block.
 
-    Token ``t`` uses index row ``t // q_block_size``. Gather semantics: a K id
-    listed twice is attended twice. Rows without a valid id get out = 0 and
-    lse = -inf.
+    Args:
+        q: Queries with shape [query_tokens, query_heads, head_dim].
+        k: Keys with shape [key_tokens, kv_heads, head_dim].
+        v: Values with shape [key_tokens, kv_heads, value_dim].
+        index_sparse_indices: Key indices for each query block and KV head.
+            Out-of-bounds entries are masked. Repeated indices are attended twice.
+        q_block_size: Number of query tokens that share an index row.
+        sparse_k_block_size: Number of key tokens represented by one index.
+        softmax_scale: Logit scale. Defaults to the inverse square root of head_dim.
+        chunk_tokens: Maximum number of query tokens gathered at once.
+
+    Returns:
+        Output in Q's dtype and FP32 log-sum-exp. A query with no valid keys
+        returns a zero output and negative-infinity log-sum-exp.
     """
     total_q, num_heads_q, head_dim = q.shape
     num_heads_kv = k.shape[1]
     group = num_heads_q // num_heads_kv
+    value_dim = v.shape[-1]
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
-    out = torch.empty_like(q)
+    out = q.new_empty((total_q, num_heads_q, value_dim))
     lse = torch.empty(total_q, num_heads_q, dtype=torch.float32, device=q.device)
-    head_kv = torch.arange(num_heads_kv, device=q.device)[None, :, None]
-    block_offsets = torch.arange(sparse_k_block_size, device=q.device)
+    if not k.shape[0]:
+        return out.zero_(), lse.fill_(float("-inf"))
+
     for t0 in range(0, total_q, chunk_tokens):
         t1 = min(t0 + chunk_tokens, total_q)
-        token_blocks = torch.arange(t0, t1, device=q.device) // q_block_size
-        ids = index_sparse_indices[token_blocks].long()
-        valid = ids >= 0
-        if sparse_k_block_size > 1:
-            ids = (ids[..., None] * sparse_k_block_size + block_offsets).flatten(-2)
-            valid = valid.repeat_interleave(sparse_k_block_size, dim=-1)
-        rows = ids.clamp(min=0)
-        # k_sel / v_sel: (c, nhk, topk, d)
-        k_sel = k[rows, head_kv].float()
-        v_sel = v[rows, head_kv].float()
-        q_c = q[t0:t1].float().view(t1 - t0, num_heads_kv, group, head_dim)
+        k_sel, v_sel, _, valid = _gather_index_sparse_kv(
+            k,
+            v,
+            index_sparse_indices,
+            start=t0,
+            end=t1,
+            q_block_size=q_block_size,
+            sparse_k_block_size=sparse_k_block_size,
+        )
+        q_c = q[t0:t1].float().reshape(t1 - t0, num_heads_kv, group, head_dim)
         s = torch.einsum("chgd,chtd->chgt", q_c, k_sel) * softmax_scale
-        s = s.masked_fill(~valid[:, :, None, :], float("-inf"))
+        s = s.masked_fill(~valid, float("-inf"))
         lse_c = torch.logsumexp(s, dim=-1)
         p = torch.exp(s - lse_c.masked_fill(lse_c.isneginf(), 0.0)[..., None])
         o = torch.einsum("chgt,chtd->chgd", p, v_sel)
-        out[t0:t1] = o.reshape(t1 - t0, num_heads_q, head_dim).to(q.dtype)
+        out[t0:t1] = o.reshape(t1 - t0, num_heads_q, value_dim).to(q.dtype)
         lse[t0:t1] = lse_c.reshape(t1 - t0, num_heads_q)
+
     return out, lse
+
+
+@torch.no_grad
+def index_sparse_ref_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor,
+    index_sparse_indices: torch.Tensor,
+    *,
+    q_block_size: int = 1,
+    sparse_k_block_size: int = 1,
+    softmax_scale: float | None = None,
+    chunk_tokens: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Differentiate the selected KV rows using final attention statistics.
+
+    Q, K, V and the index layout follow :func:`index_sparse_ref_fwd`. The
+    supplied out and lse may include other attention partitions. The returned
+    FP32 dQ, dK and dV contain the contribution from the indexed rows only.
+    """
+    total_q, num_heads_q, head_dim = q.shape
+    num_heads_kv = k.shape[1]
+    group = num_heads_q // num_heads_kv
+    value_dim = v.shape[-1]
+    if softmax_scale is None:
+        softmax_scale = 1.0 / math.sqrt(head_dim)
+    dq = torch.empty_like(q, dtype=torch.float32)
+    dk = torch.zeros_like(k, dtype=torch.float32, memory_format=torch.contiguous_format)
+    dv = torch.zeros_like(v, dtype=torch.float32, memory_format=torch.contiguous_format)
+    if not k.shape[0]:
+        return dq.zero_(), dk, dv
+
+    dk_flat = dk.flatten(0, 1)
+    dv_flat = dv.flatten(0, 1)
+    heads = torch.arange(num_heads_kv, device=q.device)[None, :, None]
+    for t0 in range(0, total_q, chunk_tokens):
+        t1 = min(t0 + chunk_tokens, total_q)
+        k_sel, v_sel, rows, valid = _gather_index_sparse_kv(
+            k,
+            v,
+            index_sparse_indices,
+            start=t0,
+            end=t1,
+            q_block_size=q_block_size,
+            sparse_k_block_size=sparse_k_block_size,
+        )
+        query_shape = (t1 - t0, num_heads_kv, group)
+        q_c = q[t0:t1].float().reshape(*query_shape, head_dim)
+        dout_c = dout[t0:t1].float().reshape(*query_shape, value_dim)
+        out_c = out[t0:t1].float().reshape_as(dout_c)
+        lse_c = lse[t0:t1].reshape(*query_shape, 1)
+        lse_c = lse_c.masked_fill(lse_c.isneginf(), float("inf"))
+        scores = torch.einsum("chgd,chtd->chgt", q_c, k_sel) * softmax_scale
+        p = torch.exp(scores.masked_fill(~valid, float("-inf")) - lse_c)
+        delta = (out_c * dout_c).sum(dim=-1, keepdim=True)
+        dp = torch.einsum("chgd,chtd->chgt", dout_c, v_sel)
+        ds = p * (dp - delta) * softmax_scale
+        dq[t0:t1] = torch.einsum("chgt,chtd->chgd", ds, k_sel).reshape(
+            t1 - t0, num_heads_q, head_dim
+        )
+        dk_rows = torch.einsum("chgt,chgd->chtd", ds, q_c)
+        dv_rows = torch.einsum("chgt,chgd->chtd", p, dout_c)
+        flat_rows = (rows * num_heads_kv + heads).flatten()
+        dk_flat.index_add_(0, flat_rows, dk_rows.flatten(0, 2))
+        dv_flat.index_add_(0, flat_rows, dv_rows.flatten(0, 2))
+
+    return dq, dk, dv
 
 
 # ---------------------------------------------------------------------------

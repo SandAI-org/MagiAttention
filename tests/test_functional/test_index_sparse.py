@@ -44,6 +44,7 @@ Known limitations:
   - Q/K/V are packed in (b, s, h) order to match index_sparse_indices view layout
 """
 
+import math
 import unittest
 from typing import Any
 
@@ -55,6 +56,10 @@ from torch.testing._internal.common_utils import run_tests
 from magi_attention.functional import flex_flash_attn_func
 from magi_attention.testing import parameterize
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
+from magi_attention.testing.index_sparse import (
+    index_sparse_ref_bwd,
+    index_sparse_ref_fwd,
+)
 from magi_attention.testing.precompile import add_ffa_spec
 from magi_attention.testing.sparse import (
     DEFAULT_BWD_DQ_ATOL,
@@ -852,6 +857,60 @@ class TestIndexSparseComprehensiveSweep(DistTestBase):
             inner_store_mode,
             swap_bwd_qk_loop=True,
         )
+
+
+class TestIndexSparseReference(unittest.TestCase):
+    def test_partial_blocks_and_invalid_indices(self) -> None:
+        q = torch.zeros(5, 4, 4)
+        k = torch.zeros(7, 2, 4)
+        v = torch.arange(42, dtype=torch.float32).reshape(7, 2, 3)
+        indices = torch.tensor(
+            [[[0, 0], [-1, 8]], [[3, 8], [1, -1]], [[-1, 7], [-1, 7]]]
+        )
+        out, lse = index_sparse_ref_fwd(
+            q, k, v, indices, q_block_size=2, sparse_k_block_size=2, chunk_tokens=3
+        )
+
+        expected = torch.zeros(5, 4, 3)
+        expected[:2, :2] = v[:2, 0].mean(0)
+        expected[2:4, :2] = v[6, 0]
+        expected[2:4, 2:] = v[2:4, 1].mean(0)
+        expected_lse = torch.full((5, 4), float("-inf"))
+        expected_lse[:2, :2] = math.log(4)
+        expected_lse[2:4, :2] = 0
+        expected_lse[2:4, 2:] = math.log(2)
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(lse, expected_lse)
+
+    def test_backward_uses_final_attention_statistics(self) -> None:
+        generator = torch.Generator().manual_seed(3)
+        q = torch.randn(5, 4, 4, generator=generator, requires_grad=True)
+        k = torch.randn(7, 2, 4, generator=generator, requires_grad=True)
+        v = torch.randn(7, 2, 3, generator=generator, requires_grad=True)
+        first = torch.tensor([[[0, 0], [1, -1]], [[1, 3], [0, -1]], [[2, -1], [0, 0]]])
+        second = torch.tensor([[[2], [0]], [[0], [2]], [[1], [-1]]])
+        layout = dict(q_block_size=2, sparse_k_block_size=2, chunk_tokens=3)
+        out, lse = index_sparse_ref_fwd(
+            q, k, v, torch.cat((first, second), dim=-1), **layout
+        )
+        dout = torch.randn(out.shape, generator=generator)
+        expected = torch.autograd.grad(out, (q, k, v), dout)
+
+        partials = [
+            index_sparse_ref_bwd(
+                q=q,
+                k=k,
+                v=v,
+                out=out,
+                lse=lse,
+                dout=dout,
+                index_sparse_indices=indices,
+                **layout,
+            )
+            for indices in (first, second)
+        ]
+        for left, right, grad in zip(*partials, expected, strict=True):
+            torch.testing.assert_close(left + right, grad)
 
 
 if __name__ == "__main__":
