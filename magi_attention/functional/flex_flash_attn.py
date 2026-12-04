@@ -600,7 +600,9 @@ def flex_flash_attn_range_bwd(
     q_ranges: torch.Tensor,
     k_ranges: torch.Tensor,
     sink: torch.Tensor | None = None,
+    sink_layout: AttnSinkLayout = "sh",
     softmax_scale: float | None = None,
+    native_range_merge: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Return FP32 gradients for full-attention ranges using the supplied output and LSE.
 
@@ -613,8 +615,10 @@ def flex_flash_attn_range_bwd(
         dout (torch.Tensor): Gradient of the final attention output.
         q_ranges (torch.Tensor): Query intervals of shape ``[N, 2]``.
         k_ranges (torch.Tensor): Key intervals paired row by row with ``q_ranges``.
-        sink (torch.Tensor, optional): Sink logits of shape ``[num_sinks, Hq]``.
+        sink (torch.Tensor, optional): Sink logits in ``sink_layout``.
+        sink_layout (AttnSinkLayout, optional): Layout of the sink logits.
         softmax_scale (float, optional): Score scale. Defaults to ``1 / sqrt(D)``.
+        native_range_merge (bool, optional): Merge K ranges in native FFA backward.
 
     Returns:
         tuple: Gradients for Q, K, V and the optional sink.
@@ -635,6 +639,7 @@ def flex_flash_attn_range_bwd(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
             sink=sink,
+            sink_layout=sink_layout,
             softmax_scale=softmax_scale,
             dq_type=torch.float32,
             dk_type=torch.float32,
@@ -652,7 +657,7 @@ def flex_flash_attn_range_bwd(
         k_ranges=k_ranges,
         attn_type_map=None,
         sink=None if sink is None else sink.float(),
-        sink_layout="sh",
+        sink_layout=sink_layout,
         dq=None,
         dk=None,
         dv=None,
@@ -665,7 +670,7 @@ def flex_flash_attn_range_bwd(
         disable_bwd_dkv_atomic_reduction=False,
         disable_bwd_dq_atomic_reduction=False,
         deterministic=False,
-        range_merge=True,
+        range_merge=native_range_merge,
     )
 
 
