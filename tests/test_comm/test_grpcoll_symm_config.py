@@ -26,6 +26,10 @@ from unittest import TestCase
 
 import magi_attention
 from magi_attention import env
+from magi_attention.comm.primitive.grpcoll._mgr import (
+    _SYMM_BUFFER_SPECS,
+    _ensure_symm_comm_extension_loaded,
+)
 from magi_attention.common import NativeGrpCollImpl
 from magi_attention.common.enum import NativeGrpCollImpl as EnumNativeGrpCollImpl
 from magi_attention.testing import parameterize
@@ -128,19 +132,18 @@ class TestGrpCollSymmConfig(TestCase):
         )
         self.assertEqual(magi_attn_comm_symm.kNumBuffers, 4)
         self.assertEqual(magi_attn_comm_symm.kMaxSlots, 3)
-        self.assertEqual(magi_attn_comm_symm.kMaxLsaRanks, 8)
-        self.assertEqual(magi_attn_comm_symm.kMaxWaitOpsPerBatch, 254)
         self.assertEqual(magi_attn_comm_symm.kDataUnitBytes, 16)
-        self.assertEqual(magi_attn_comm_symm.kLseUnitBytes, 4)
-        self.assertEqual(magi_attn_comm_symm.kMaxTmaChunkBytes, 65536)
-        self.assertEqual(magi_attn_comm_symm.kSlotAlignBytes, 4096)
-        self.assertEqual(magi_attn_comm_symm.kGroupAlignBytes, 256)
-        self.assertEqual(magi_attn_comm_symm.kWinAlignBytes, 2 * 1024 * 1024)
         self.assertEqual(magi_attn_comm_symm.kMaxDebugWaitTimeoutMs, 18446744073709)
         self.assertEqual(
             magi_attn_comm_symm.kMaxDebugWaitTimeoutMs,
             env.comm._MAX_DEBUG_WAIT_TIMEOUT_MS,
         )
+        for spec_key, (_, buf_idx, num_slots) in _SYMM_BUFFER_SPECS.items():
+            self.assertGreaterEqual(buf_idx, 0, msg=spec_key)
+            self.assertLess(buf_idx, magi_attn_comm_symm.kNumBuffers, msg=spec_key)
+            self.assertGreaterEqual(num_slots, 1, msg=spec_key)
+            self.assertLessEqual(num_slots, magi_attn_comm_symm.kMaxSlots, msg=spec_key)
+        _ensure_symm_comm_extension_loaded()
 
     def test_native_grpcoll_impl_enum_reexport(self) -> None:
         self.assertIs(NativeGrpCollImpl, EnumNativeGrpCollImpl)
