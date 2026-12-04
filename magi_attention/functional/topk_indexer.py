@@ -14,8 +14,6 @@
 
 """Select key indices from score tensors or projected query and key features."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -178,7 +176,7 @@ def _threshold_sample_indices(S: int, sub: int, device: torch.device) -> torch.T
 
 
 def _mask_bitmap_samples(
-    scores: torch.Tensor, exclude: ExcludedKeys, sample_keys: torch.Tensor
+    scores: torch.Tensor, exclude: "ExcludedKeys", sample_keys: torch.Tensor
 ) -> None:
     rows, columns = exclude.words.shape[0], sample_keys.numel()
     score_kernels.mask_sample_bitmap_kernel[(rows, triton.cdiv(columns, 256))](
@@ -231,7 +229,7 @@ def fused_score_topk(
     order: Literal["key", "buffer"] = "key",
     a_is_tf32: bool = False,
     thresh_passes: int | None = None,
-    exclude: ExcludedKeys | None = None,
+    exclude: "ExcludedKeys | None" = None,
     scales: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Select keys from projected dot products without writing a full score matrix.
@@ -585,7 +583,7 @@ def _select_wide_pools(
     query: torch.Tensor,
     key: torch.Tensor,
     bitmap: torch.Tensor,
-    plan: VarlenTopKLayout,
+    plan: "VarlenTopKLayout",
     ids: torch.Tensor,
     scores: torch.Tensor | None,
 ) -> None:
@@ -639,7 +637,7 @@ def varlen_fused_score_topk(
     query: torch.Tensor,
     key: torch.Tensor,
     bitmap: torch.Tensor,
-    plan: VarlenTopKLayout,
+    plan: "VarlenTopKLayout",
     *,
     return_scores: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -871,18 +869,6 @@ def varlen_fused_score_topk(
 # ---------------------------------------------------------------------------
 
 
-def upload_int32_table(
-    values: torch.Tensor | Sequence[int | Sequence[int]],
-    device: torch.device,
-) -> torch.Tensor:
-    """Copy an integer metadata table to the target device from pinned memory."""
-    return (
-        torch.as_tensor(values, dtype=torch.int32)
-        .pin_memory()
-        .to(device, non_blocking=True)
-    )
-
-
 def _candidate_capacity(topk: int) -> int:
     return max(4096, 2 * triton.next_power_of_2(topk))
 
@@ -922,7 +908,7 @@ class VarlenTopKLayout:
         keys: Sequence[int],
         widths: Sequence[int],
         device: torch.device,
-    ) -> VarlenTopKLayout:
+    ) -> "VarlenTopKLayout":
         """Plan a padded key panel layout and packed selection offsets.
 
         Args:
@@ -1017,7 +1003,11 @@ class VarlenTopKLayout:
             bit_offset += r * words
 
         def put(v: torch.Tensor | Sequence[int | Sequence[int]]) -> torch.Tensor:
-            return upload_int32_table(v, device)
+            return (
+                torch.as_tensor(v, dtype=torch.int32)
+                .pin_memory()
+                .to(device, non_blocking=True)
+            )
 
         # Reuse candidate scratch across contiguous row bands. The cap is on
         # live candidates, independent of pool boundaries and sample count.
