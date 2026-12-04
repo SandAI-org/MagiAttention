@@ -90,6 +90,9 @@ from magi_attention.utils.general import find_factors_in_range, get_factors
 # (omitted or empty means all backends)
 BACKENDS = "backends"
 
+# dense SDPA backward materializes [1, h, sq, sk] fp64 matrices
+_SDPA_OFFLINE_MAX_SEQLEN = 2048
+
 
 def _is_native_grpcoll_hidden_size_aligned(
     comm_hidden_size: int,
@@ -563,6 +566,14 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
             MagiAttentionKernelBackend.SDPA_OL,
         ):
             if native_grpcoll == NativeGrpCollImpl.V1:
+                return False
+            # sdpa_online_bwd delegates to dense _sdpa_bwd ([1, h, sq, sk] fp64);
+            # flatten_head_groups expands sq and sk by num_heads_kv, exceeding HBM on large seqlens.
+            if (
+                backend == MagiAttentionKernelBackend.SDPA_OL
+                and flatten_hg
+                and test_config.get("total_seqlen_q", 0) > _SDPA_OFFLINE_MAX_SEQLEN
+            ):
                 return False
 
         return True
@@ -1230,7 +1241,6 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
             return
 
         # sdpa (offline) materializes [sq, sk] mask so skip large-seqlen configs
-        _SDPA_OFFLINE_MAX_SEQLEN = 2048
         if (
             backend == MagiAttentionKernelBackend.SDPA
             and attn_config["total_seqlen_q"] > _SDPA_OFFLINE_MAX_SEQLEN
