@@ -23,6 +23,7 @@ from magi_attention.meta.collection.calc_meta import (
     check_fa4_installation,
     is_fa4_installed,
 )
+from magi_attention.utils.arch import get_dev_cap_num
 
 _has_cutlass_backend = False
 _cutlass_import_error: BaseException | None = None
@@ -51,8 +52,7 @@ def _use_cutlass_on_current_device() -> bool:
     """
     if not _has_cutlass_backend or not torch.cuda.is_available():
         return False
-    cc_major, _ = torch.cuda.get_device_capability(torch.cuda.current_device())
-    return cc_major in (8, 9)
+    return 80 <= get_dev_cap_num(None) < 100
 
 
 if is_fa4_installed and not _use_cutlass_on_current_device():
@@ -63,8 +63,7 @@ if is_fa4_installed and not _use_cutlass_on_current_device():
 
 def _should_use_cutlass_backend(device: torch.device) -> bool:
     """Use ffa_fa3 on sm80/sm90 when available."""
-    cc_major, _ = torch.cuda.get_device_capability(device)
-    if cc_major in (8, 9):
+    if 80 <= get_dev_cap_num(device) < 100:
         if not _has_cutlass_backend:
             raise RuntimeError(
                 "Detected sm80/sm90 GPU, but cutlass backend (flash_attn_cute.ffa_fa3) "
@@ -329,7 +328,7 @@ class FA4AttnFunc(torch.autograd.Function):
         v: torch.Tensor,
         q_ranges: torch.Tensor,
         k_ranges: torch.Tensor,
-        attn_type_map: torch.Tensor | None,
+        mask_types: torch.Tensor | None,
         softmax_scale: float | None,
         softcap: float,
         deterministic: bool = False,
@@ -350,16 +349,16 @@ class FA4AttnFunc(torch.autograd.Function):
             q_ranges_list = q_ranges.cpu().tolist()
             k_ranges_list = k_ranges.cpu().tolist()
 
-            # Build attn_type_map list
-            if attn_type_map is None:
-                attn_type_map_list = [0] * len(q_ranges_list)
+            # Build mask_types list
+            if mask_types is None:
+                mask_types_list = [0] * len(q_ranges_list)
             else:
-                attn_type_map_list = attn_type_map.cpu().tolist()
+                mask_types_list = mask_types.cpu().tolist()
 
             fa4_attn_arg = FA4AttnArg(
                 q_ranges=AttnRanges.from_ranges(q_ranges_list),
                 k_ranges=AttnRanges.from_ranges(k_ranges_list),
-                attn_type_map=attn_type_map_list,
+                mask_types=mask_types_list,
                 seqlen_q=seqlen_q,
                 seqlen_k=seqlen_k,
                 headdim=q.shape[-1],
@@ -379,7 +378,7 @@ class FA4AttnFunc(torch.autograd.Function):
         )
 
         # Save for backward
-        ctx.save_for_backward(q, k, v, out, lse, q_ranges, k_ranges, attn_type_map)
+        ctx.save_for_backward(q, k, v, out, lse, q_ranges, k_ranges, mask_types)
         ctx.softmax_scale = softmax_scale
         ctx.softcap = softcap
         ctx.deterministic = deterministic
@@ -389,7 +388,7 @@ class FA4AttnFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout: torch.Tensor, *args):
-        q, k, v, out, lse, q_ranges, k_ranges, attn_type_map = ctx.saved_tensors
+        q, k, v, out, lse, q_ranges, k_ranges, mask_types = ctx.saved_tensors
 
         # Call fa4_bwd
         dq, dk, dv, _ = fa4_bwd(
@@ -416,7 +415,7 @@ def ffa_fa4_func(
     v: torch.Tensor,
     q_ranges: torch.Tensor,
     k_ranges: torch.Tensor,
-    attn_type_map: torch.Tensor | None = None,
+    mask_types: torch.Tensor | None = None,
     *,
     softmax_scale: float | None = None,
     softcap: float = 0.0,
@@ -435,7 +434,7 @@ def ffa_fa4_func(
         v (torch.Tensor): Value tensor with shape (seqlen_k, num_heads_k, head_dim).
         q_ranges (torch.Tensor): Query ranges tensor with shape (num_ranges, 2).
         k_ranges (torch.Tensor): Key ranges tensor with shape (num_ranges, 2).
-        attn_type_map (torch.Tensor, optional): Attention type map tensor.
+        mask_types (torch.Tensor, optional): Attention type map tensor.
         softmax_scale (float, optional): Softmax scale.
         softcap (float): Softcap value.
         deterministic (bool): If True, use deterministic backward pass.
@@ -452,7 +451,7 @@ def ffa_fa4_func(
         v,
         q_ranges,
         k_ranges,
-        attn_type_map,
+        mask_types,
         softmax_scale,
         softcap,
         deterministic,

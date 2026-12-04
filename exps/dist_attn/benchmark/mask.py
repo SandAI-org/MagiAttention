@@ -332,7 +332,7 @@ class MaskIterator:
             k_range=AttnRange(start=0, end=self.total_seqlen),
             window_size=self.window_size,  # type: ignore
         )
-        attn_type_map = [
+        mask_types = [
             {
                 AttnMaskType.FULL: 0,
                 AttnMaskType.CAUSAL: 1,
@@ -345,7 +345,7 @@ class MaskIterator:
         return (
             q_ranges.to_naive_ranges(),  # type: ignore
             k_ranges.to_naive_ranges(),
-            attn_type_map,
+            mask_types,
             mask_factors,
         )
 
@@ -369,15 +369,15 @@ class MaskIterator:
 
         q_ranges: list[list[int]] = []
         k_ranges: list[list[int]] = []
-        attn_type_map: list[int] = []
+        mask_types: list[int] = []
 
         q_ranges.append([0, self.total_seqlen])
         k_ranges.append([0, window_size_single])
-        attn_type_map.append(1)
+        mask_types.append(1)
 
         q_ranges.append([0, window_size_single])
         k_ranges.append([window_size_single, self.total_seqlen])
-        attn_type_map.append(1)
+        mask_types.append(1)
 
         (
             sw_q_ranges,
@@ -389,7 +389,7 @@ class MaskIterator:
             window_size=[window_size_single, window_size_single],
         )
 
-        sw_attn_type_map = [
+        sw_mask_types = [
             {
                 AttnMaskType.FULL: 0,
                 AttnMaskType.CAUSAL: 1,
@@ -401,11 +401,11 @@ class MaskIterator:
 
         q_ranges.extend(sw_q_ranges.to_naive_ranges())  # type: ignore
         k_ranges.extend(sw_k_ranges.to_naive_ranges())  # type: ignore
-        attn_type_map.extend(sw_attn_type_map)
+        mask_types.extend(sw_mask_types)
 
         mask_factors = MaskFactors(window_size=window_size_single)
 
-        return (q_ranges, k_ranges, attn_type_map, mask_factors)
+        return (q_ranges, k_ranges, mask_types, mask_factors)
 
     def generate_block_causal_document_mask(
         self,
@@ -422,7 +422,7 @@ class MaskIterator:
 
         q_ranges: list[list[int]] = []
         k_ranges: list[list[int]] = []
-        attn_type_map: list[int] = []
+        mask_types: list[int] = []
         for seqlen, start_offset in zip(seqlens, cu_seqlens[:-1]):
             num_blocks = (seqlen + self.block_size - 1) // self.block_size
             for i in range(num_blocks):
@@ -430,7 +430,7 @@ class MaskIterator:
                 end = min((i + 1) * self.block_size, seqlen)
                 q_ranges.append([start + start_offset, end + start_offset])
                 k_ranges.append([start_offset, end + start_offset])
-                attn_type_map.append(0)
+                mask_types.append(0)
 
         mask_factors = MaskFactors(
             cu_seqlens=cu_seqlens,
@@ -438,4 +438,4 @@ class MaskIterator:
             block_size=self.block_size,
         )
 
-        return q_ranges, k_ranges, attn_type_map, mask_factors
+        return q_ranges, k_ranges, mask_types, mask_factors

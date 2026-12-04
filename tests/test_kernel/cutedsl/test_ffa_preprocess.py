@@ -18,11 +18,8 @@ import torch
 from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.common import AttnRanges
-from magi_attention.kernel.cutedsl import (
-    RangeMergePlan,
-    flex_flash_attn_func,
-    plan_range_merge,
-)
+from magi_attention.functional import flex_flash_attn_func
+from magi_attention.kernel.cutedsl import RangeMergePlan, plan_range_merge
 from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
@@ -70,7 +67,7 @@ class TestFFAPreprocess(DistTestBase):
         do: torch.Tensor,
         q_ranges: list[list[int]],
         k_ranges: list[list[int]],
-        attn_type_map: list[int],
+        mask_types: list[int],
         high_precision: bool,
     ) -> tuple[torch.Tensor, ...]:
         """(out, dQ, dK, dV) of the torch reference on packed thd inputs; fp64
@@ -78,7 +75,7 @@ class TestFFAPreprocess(DistTestBase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=AttnRanges.from_ranges(q_ranges),
             k_ranges=AttnRanges.from_ranges(k_ranges),
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=q.shape[0],
             total_seqlen_k=k.shape[0],
             device=q.device,
@@ -135,10 +132,10 @@ class TestFFAPreprocess(DistTestBase):
             q_ranges, k_ranges = [p_rows, p_rows, p_rows, u_rows], k_segs
         else:
             q_ranges, k_ranges = [p_rows, u_rows], [[0, 384], [384, 512]]
-        attn_type_map = [MT_MAP.full] * len(q_ranges)
+        mask_types = [MT_MAP.full] * len(q_ranges)
         q_ranges_t = torch.tensor(q_ranges, device=device, dtype=torch.int32)
         k_ranges_t = torch.tensor(k_ranges, device=device, dtype=torch.int32)
-        mask_types_t = torch.tensor(attn_type_map, device=device, dtype=torch.int32)
+        mask_types_t = torch.tensor(mask_types, device=device, dtype=torch.int32)
         range_merge: bool | RangeMergePlan = merge == "merge"
         if merge == "plan":
             range_merge = plan_range_merge(q_ranges_t, k_ranges_t, mask_types_t)
@@ -174,7 +171,7 @@ class TestFFAPreprocess(DistTestBase):
             do=do,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
         )
         refs_hi = self.ref_out_and_grads(**ref_args, high_precision=True)
         refs_lo = self.ref_out_and_grads(**ref_args, high_precision=False)

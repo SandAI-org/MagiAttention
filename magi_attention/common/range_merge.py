@@ -27,7 +27,7 @@ else:
 def merge_ranges(
     outer_ranges: torch.Tensor,
     inner_ranges: torch.Tensor,
-    attn_type_map: torch.Tensor | None,
+    mask_types: torch.Tensor | None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -44,7 +44,7 @@ def merge_ranges(
         inner_ranges (torch.Tensor): A tensor of shape `[num_ranges, 2]`,
             where each row is paired with the corresponding row in
             `outer_ranges`, representing the inner ranges (e.g., K-block ranges).
-        attn_type_map (torch.Tensor): A tensor of shape `[num_ranges]`,
+        mask_types (torch.Tensor): A tensor of shape `[num_ranges]`,
             representing the attn_type of each range.
 
     Returns:
@@ -56,7 +56,7 @@ def merge_ranges(
           after being sorted. Shape: `[num_ranges, 2]`.
         - sorted_inner_ranges (torch.Tensor): The original `inner_ranges` tensor,
           reordered to match the sorting of `outer_ranges`. Shape: `[num_ranges, 2]`.
-        - sorted_attn_type_map (torch.Tensor | None): Mask types in sorted order.
+        - sorted_mask_types (torch.Tensor | None): Mask types in sorted order.
         - range_map (torch.Tensor): The inverse index map. A tensor of shape
           `[num_ranges]`, where the value `range_map[i]` is the index of
           `sorted_outer_ranges[i]` in the `merge_outer_ranges` tensor.
@@ -66,15 +66,15 @@ def merge_ranges(
     Example:
         >>> outer_ranges = torch.tensor([[20, 30], [10, 20], [10, 20], [20, 30]], device='cuda', type=torch.int32)
         >>> inner_ranges = torch.tensor([[100, 110], [120, 130], [140, 150], [160, 170]], device='cuda', type=torch.int32)
-        >>> attn_type_map = torch.tensor([0, 1, 0, 0], device='cuda', type=torch.int32)
+        >>> mask_types = torch.tensor([0, 1, 0, 0], device='cuda', type=torch.int32)
         >>> (
         ...     merge_outer_ranges,
         ...     sorted_outer_ranges,
         ...     sorted_inner_ranges,
-        ...     sorted_attn_type_map,
+        ...     sorted_mask_types,
         ...     range_map,
         ...     unique_count,
-        ... ) = merge_ranges(outer_ranges, inner_ranges, attn_type_map)
+        ... ) = merge_ranges(outer_ranges, inner_ranges, mask_types)
         >>> print("Unique Merged Outer Ranges:", merge_outer_ranges)
         Unique Merged Outer Ranges:
          tensor([[10, 20],
@@ -93,7 +93,7 @@ def merge_ranges(
                 [140, 150],
                 [100, 110],
                 [160, 170]])
-        >>> print("Sorted Attention Type Map:", sorted_attn_type_map)
+        >>> print("Sorted Attention Type Map:", sorted_mask_types)
         Sorted Attention Type Map:
          tensor([1, 0, 0, 0])
         >>> print("Range Map (inverse indices):", range_map)
@@ -108,17 +108,17 @@ def merge_ranges(
     ), "magi_attn_ext must be installed to use merge_ranges function."
 
     sorted_idx, is_sorted = magi_attn_ext.argsort_ranges(outer_ranges)
-    # Reorder q/k ranges and attn_type_map in a single kernel based on the sorted index.
+    # Reorder q/k ranges and mask_types in a single kernel based on the sorted index.
     (
         sorted_outer_ranges,
         sorted_inner_ranges,
-        sorted_attn_type_map,
+        sorted_mask_types,
     ) = magi_attn_ext.reorder_ranges_and_attn_type_maps(
-        outer_ranges, inner_ranges, attn_type_map, sorted_idx, is_sorted
+        outer_ranges, inner_ranges, mask_types, sorted_idx, is_sorted
     )
 
-    if attn_type_map is None:
-        sorted_attn_type_map = None
+    if mask_types is None:
+        sorted_mask_types = None
 
     (
         merge_outer_ranges,
@@ -130,7 +130,7 @@ def merge_ranges(
         merge_outer_ranges,
         sorted_outer_ranges,
         sorted_inner_ranges,
-        sorted_attn_type_map,
+        sorted_mask_types,
         range_map,
         unique_count,
     )

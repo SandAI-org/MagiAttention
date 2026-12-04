@@ -159,7 +159,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(path.q_ranges, self.device),
             k_ranges=to_ranges_tensor(path.k_ranges, self.device),
-            attn_type_map=MT_MAP.full,
+            mask_types=MT_MAP.full,
             max_seqlen_q=_max_len(path.q_ranges),
             max_seqlen_k=_max_len(path.k_ranges),
             disable_fwd_atomic_reduction=path.disable_fwd_atomic_reduction,
@@ -177,7 +177,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=path.q_ranges,
             k_ranges=path.k_ranges,
-            attn_type_map=[MT_MAP.full] * len(path.q_ranges),
+            mask_types=[MT_MAP.full] * len(path.q_ranges),
             test_case=test_case,
         )
 
@@ -236,7 +236,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=GRAD_RANGES,
             k_ranges=GRAD_RANGES,
-            attn_type_map=[MT_MAP.full] * len(GRAD_RANGES),
+            mask_types=[MT_MAP.full] * len(GRAD_RANGES),
             test_case=test_case,
         )
 

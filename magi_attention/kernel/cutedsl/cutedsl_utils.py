@@ -38,6 +38,8 @@ from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import NumericMeta, T, dsl_user_op
 
+from magi_attention.utils.arch import get_dev_cap_num
+
 from .dsl_compat import FastDivmodDivisor
 
 StaticTypes = (cutlass.Constexpr, NumericMeta, int, bool, str, float, type(None))
@@ -58,9 +60,8 @@ def get_max_active_clusters(cluster_size):
     )
 
 
-@lru_cache
-def get_device_capacity(device: torch.device = None) -> Tuple[int, int]:
-    return torch.cuda.get_device_capability(device)
+def get_device_capacity(device: torch.device | None = None) -> tuple[int, int]:
+    return divmod(get_dev_cap_num(device), 10)
 
 
 def assume_strides_aligned(t):

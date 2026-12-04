@@ -26,12 +26,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_block_sparse_met
     torch::Tensor k_ranges,
     torch::Tensor cu_k_ranges_num,
     torch::Tensor unique_count,
-    torch::optional<torch::Tensor> attn_type_map,
+    torch::optional<torch::Tensor> mask_types,
     int tile_size);
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_attn_type_maps(
     torch::Tensor outer_ranges,
     torch::Tensor inner_ranges,
-    torch::optional<torch::Tensor> attn_type_map,
+    torch::optional<torch::Tensor> mask_types,
     torch::Tensor sorted_idx,
     torch::Tensor is_sorted);
 std::tuple<torch::Tensor, torch::Tensor> argsort_ranges(torch::Tensor outer_ranges);

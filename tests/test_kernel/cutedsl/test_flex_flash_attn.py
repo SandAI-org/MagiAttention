@@ -122,7 +122,7 @@ class TestFlexFlashAttn(CuteDSLDistTestBase):
             self.device,
         )
 
-        out, _ = flex_flash_attn_func(q, k, v, attn_type_map=mask_type)
+        out, _ = flex_flash_attn_func(q, k, v, mask_types=mask_type)
         do = torch.randn_like(out)
         dq, dk, dv = torch.autograd.grad(out, (q, k, v), do)
 
@@ -137,7 +137,7 @@ class TestFlexFlashAttn(CuteDSLDistTestBase):
             ),
             q_ranges=ranges_from_lengths([seq_config.seqlen_q] * batch_size),
             k_ranges=ranges_from_lengths([seq_config.seqlen_k] * batch_size),
-            attn_type_map=[mask_type] * batch_size,
+            mask_types=[mask_type] * batch_size,
             test_case=test_case,
         )
 
@@ -174,7 +174,7 @@ class TestFlexFlashAttn(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            attn_type_map=mask_type,
+            mask_types=mask_type,
             max_seqlen_q=max(seq_config.q_lengths),
             max_seqlen_k=max(seq_config.k_lengths),
         )
@@ -189,7 +189,7 @@ class TestFlexFlashAttn(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=[mask_type] * len(q_ranges),
+            mask_types=[mask_type] * len(q_ranges),
             test_case=test_case,
         )
 

@@ -84,7 +84,7 @@ struct Flash_fwd_params : public Qkv_params {
   // Ranges params (The triplet determines the specific computation)
   int2* __restrict__ q_ranges;
   int2* __restrict__ k_ranges;
-  int* __restrict__ attn_type_map;
+  int* __restrict__ mask_types;
 
   // RangeMerge params
   int merge_batch_size;

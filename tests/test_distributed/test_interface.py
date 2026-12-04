@@ -152,7 +152,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [1024, 2048],
                     ]
                 ),
-                "attn_type_mapping": 0,
+                "mask_types": 0,
                 "total_seqlen_q": 2048,
                 "total_seqlen_k": 2048,
                 "chunk_size": 1024,
@@ -177,7 +177,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [4096, 6144],
                     ]
                 ),
-                "attn_type_mapping": [0, 0, 0],
+                "mask_types": [0, 0, 0],
                 "total_seqlen_q": 6144,
                 "total_seqlen_k": 6144,
                 "chunk_size": 1536,
@@ -209,7 +209,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [768, 1050],
                     ]
                 ),
-                "attn_type_mapping": 0,
+                "mask_types": 0,
                 "total_seqlen_q": 1050,
                 "total_seqlen_k": 1050,
                 "chunk_size": 257,
@@ -248,7 +248,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [768, 1050],
                     ]
                 ),
-                "attn_type_mapping": [0] * 7,
+                "mask_types": [0] * 7,
                 "new_cu_seqlens_q": torch.tensor([0, 512, 1050], dtype=torch.int32),
                 "new_cu_seqlens_k": torch.tensor([0, 512, 1050], dtype=torch.int32),
                 "new_q_ranges": AttnRanges.from_ranges(
@@ -263,7 +263,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [512, 1050],
                     ]
                 ),
-                "new_attn_type_mapping": 0,
+                "new_mask_types": 0,
                 "total_seqlen_q": 1050,
                 "total_seqlen_k": 1050,
                 "chunk_size": 568,
@@ -297,7 +297,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [768, 960],
                     ]
                 ),
-                "attn_type_mapping": [0, 1, 2, 3, 1, 2, 3],
+                "mask_types": [0, 1, 2, 3, 1, 2, 3],
                 "new_q_ranges": AttnRanges.from_ranges(
                     [
                         [0, 512],
@@ -310,7 +310,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                         [512, 960],
                     ]
                 ),
-                "new_attn_type_mapping": 1,
+                "new_mask_types": 1,
                 "total_seqlen_q": 960,
                 "total_seqlen_k": 960,
                 "chunk_size": 568,
@@ -323,7 +323,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                 INTERFACE: "set_mesh_and_group",
                 "q_ranges": AttnRanges.from_ranges([[0, 960]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 960]]),
-                "attn_type_mapping": [0],
+                "mask_types": [0],
                 "total_seqlen_q": 960,
                 "total_seqlen_k": 960,
                 "chunk_size": 568,
@@ -336,7 +336,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
                 INTERFACE: "test_for_invalid_mask",
                 "q_ranges": AttnRanges.from_ranges([[0, 960]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 960]]),
-                "attn_type_mapping": [0],
+                "mask_types": [0],
                 "attn_mask_type": ["casual"],
                 "total_seqlen_q": 960,
                 "total_seqlen_k": 960,
@@ -427,7 +427,7 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
         q_ranges: AttnRanges = attn_config["q_ranges"]
         k_ranges: AttnRanges = attn_config["k_ranges"]
         interface: str = attn_config["interface"]
-        attn_type_mapping: int | list[int] = attn_config["attn_type_mapping"]
+        mask_types: int | list[int] = attn_config["mask_types"]
         total_seqlen_q: int = attn_config["total_seqlen_q"]
         total_seqlen_k: int = attn_config["total_seqlen_k"]
         chunk_size: int = attn_config["chunk_size"]
@@ -467,12 +467,10 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
 
         # ------ calculate attn_mask_type ------ #
 
-        if isinstance(attn_type_mapping, list):
-            attn_mask_type = list(map(AttnMaskType.from_int_type, attn_type_mapping))
+        if isinstance(mask_types, list):
+            attn_mask_type = list(map(AttnMaskType.from_int_type, mask_types))
         else:
-            attn_mask_type = [AttnMaskType.from_int_type(attn_type_mapping)] * len(
-                q_ranges
-            )
+            attn_mask_type = [AttnMaskType.from_int_type(mask_types)] * len(q_ranges)
 
         # ------ test interface ------ #
 
@@ -668,17 +666,15 @@ class TestInterfaceBaseWithWorldSize1(DistTestBase):
         if attn_config.get("test_make_new_key", False):
             new_q_ranges: AttnRanges = attn_config["new_q_ranges"]
             new_k_ranges: AttnRanges = attn_config["new_k_ranges"]
-            new_attn_type_mapping: int | list[int] = attn_config[
-                "new_attn_type_mapping"
-            ]
-            if isinstance(new_attn_type_mapping, list):
+            new_mask_types: int | list[int] = attn_config["new_mask_types"]
+            if isinstance(new_mask_types, list):
                 new_attn_mask_type = list(
-                    map(AttnMaskType.from_int_type, new_attn_type_mapping)
+                    map(AttnMaskType.from_int_type, new_mask_types)
                 )
             else:
-                new_attn_mask_type = [
-                    AttnMaskType.from_int_type(new_attn_type_mapping)
-                ] * len(new_q_ranges)
+                new_attn_mask_type = [AttnMaskType.from_int_type(new_mask_types)] * len(
+                    new_q_ranges
+                )
 
             new_dist_attn_config = DistAttnConfig(
                 grpcoll_config=GrpCollConfig(num_sms=8)

@@ -43,7 +43,7 @@ def profile_dense_bwd(S, nhq, nhk, hd, swap_loop=False):
     v = torch.randn(S, nhk, hd, device=device, dtype=dtype, requires_grad=True)
     q_ranges = torch.tensor([[0, S]], dtype=torch.int32, device=device)
     k_ranges = torch.tensor([[0, S]], dtype=torch.int32, device=device)
-    attn_type_map = torch.tensor([0], dtype=torch.int32, device=device)
+    mask_types = torch.tensor([0], dtype=torch.int32, device=device)
 
     o, *_ = ffa_func(
         q,
@@ -51,7 +51,7 @@ def profile_dense_bwd(S, nhq, nhk, hd, swap_loop=False):
         v,
         q_ranges=q_ranges,
         k_ranges=k_ranges,
-        attn_type_map=attn_type_map,
+        mask_types=mask_types,
         swap_bwd_qk_loop=swap_loop,
     )
     do = torch.randn_like(o)

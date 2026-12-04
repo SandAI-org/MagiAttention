@@ -49,6 +49,7 @@ from .cache_utils import get_jit_cache
 from .cutedsl_utils import (
     ThreadCooperativeGroup,
     cp_async_16_zfill,
+    get_device_capacity,
     opaque_u32,
     to_cute_tensor,
 )
@@ -2459,7 +2460,7 @@ def ffa_fwd_sm100_index(
     compile_key = (
         dtype,
         group,
-        torch.cuda.get_device_capability(q.device),
+        get_device_capacity(q.device),
         magiattn_cutedsl.is_ffa_debug_mode_enabled(),
         ids_all_valid,
         index_sparse_lengths is not None,

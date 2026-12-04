@@ -120,7 +120,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
 
         q_ranges = torch.tensor(cu_ranges, dtype=torch.int32, device=device)
         k_ranges = torch.tensor(cu_ranges, dtype=torch.int32, device=device)
-        attn_type_map = (
+        mask_types = (
             torch.ones(len(cu_ranges), dtype=torch.int32, device=device)
             if causal
             else torch.zeros(len(cu_ranges), dtype=torch.int32, device=device)
@@ -137,7 +137,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
 
         q_ranges = torch.tensor([[0, sq]], dtype=torch.int32, device=device)
         k_ranges = torch.tensor([[0, sk]], dtype=torch.int32, device=device)
-        attn_type_map = torch.tensor(
+        mask_types = torch.tensor(
             [1 if causal else 0], dtype=torch.int32, device=device
         )
 
@@ -158,7 +158,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
             v,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             return_max_logits=return_max_logits,
         )
 

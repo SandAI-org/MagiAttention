@@ -22,13 +22,13 @@ from magi_attention.common import AttnRanges
 from magi_attention.common.enum import MagiAttentionKernelBackend
 from magi_attention.common.range import AttnRange
 from magi_attention.common.range_merge import merge_ranges
-from magi_attention.kernel.ffa import resolve_ffa_backend
 from magi_attention.utils import (
     format_dict_field,
     format_list_field,
     make_attn_mask_from_ffa_args,
     nvtx,
 )
+from magi_attention.utils.arch import get_dev_cap_num
 from magi_attention.utils.backend_requirements import fa4_not_installed_message
 
 _DEFAULT_FA4_TILE_SIZE = (128, 128)
@@ -70,17 +70,14 @@ try:
 except (ImportError, AttributeError):
     flex_arbitrary_mask = None  # type: ignore[assignment]
 
-try:
-    COMPUTE_CAPABILITY = torch.cuda.get_device_capability()[0]
-except Exception:
-    COMPUTE_CAPABILITY = 10
+COMPUTE_CAPABILITY = get_dev_cap_num(None) // 10 if torch.cuda.is_available() else 10
 
 
 @dataclass(repr=False)
 class AttnArg:
     q_ranges: AttnRanges
     k_ranges: AttnRanges
-    attn_type_map: list[int]
+    mask_types: list[int]
 
     # total area of the attn arg, -1 means unknown
     total_area: int = -1
@@ -99,10 +96,10 @@ class AttnArg:
     #
     #   q_ranges_bwd: AttnRanges
     #   k_ranges_bwd: AttnRanges
-    #   attn_type_map_bwd: list[int]
+    #   bwd_mask_types: list[int]
     #   ffa_bwd_args_dict: dict
     #   skip_attn_bwd: bool
-    #   disable_bwd_dkv_atomic_reduction: bool
+    #   bwd_ranges_allow_direct_dkv: bool
     #
     #   Range flags of the `ffa_bwd_args_dict` tensors, in their row order.
     #   A length satisfies a flag when it equals the field:
@@ -114,7 +111,7 @@ class AttnArg:
 
     def __post_init__(self):
         # shape check
-        assert len(self.q_ranges) == len(self.k_ranges) == len(self.attn_type_map)
+        assert len(self.q_ranges) == len(self.k_ranges) == len(self.mask_types)
 
         # init fwd ffa args dict
         # NOTE: we need to init fwd args first before bwd args
@@ -161,7 +158,7 @@ class AttnArg:
             device=torch.cuda.current_device()
         )
         mask_type_tensor_fwd = torch.tensor(
-            self.attn_type_map,
+            self.mask_types,
             dtype=torch.int32,
             device=torch.cuda.current_device(),
         )
@@ -175,7 +172,6 @@ class AttnArg:
                 assert mask_type_tensor_fwd.shape == torch.Size([batch_size_fwd])
 
         if env.general.is_range_merge_enable():
-            # lazy import to avoid circular import
             # merge q_ranges to reduce the number of unique ranges
             (
                 merge_q_ranges,
@@ -187,14 +183,14 @@ class AttnArg:
             ) = merge_ranges(
                 q_ranges_tensor_fwd,
                 k_ranges_tensor_fwd,
-                attn_type_map=mask_type_tensor_fwd,
+                mask_types=mask_type_tensor_fwd,
             )
 
             self.ffa_fwd_args_dict = dict(
                 merge_q_ranges=merge_q_ranges,
                 q_ranges=q_ranges_tensor_fwd,
                 k_ranges=k_ranges_tensor_fwd,
-                attn_type_map=mask_type_tensor_fwd,
+                mask_types=mask_type_tensor_fwd,
                 fwd_qk_map=fwd_qk_map,
                 fwd_unique_count=fwd_unique_count,
             )
@@ -207,7 +203,7 @@ class AttnArg:
             self.ffa_fwd_args_dict = dict(
                 q_ranges=q_ranges_tensor_fwd,
                 k_ranges=k_ranges_tensor_fwd,
-                attn_type_map=mask_type_tensor_fwd,
+                mask_types=mask_type_tensor_fwd,
             )
             fwd_args_row_order = list(range(len(self.q_ranges)))
 
@@ -223,8 +219,8 @@ class AttnArg:
         self.skip_attn_bwd = self.skip_attn_fwd
         self.q_ranges_bwd = self.q_ranges
         self.k_ranges_bwd = self.k_ranges
-        self.attn_type_map_bwd = self.attn_type_map
-        self.disable_bwd_dkv_atomic_reduction = False
+        self.bwd_mask_types = self.mask_types
+        self.bwd_ranges_allow_direct_dkv = False
         self.bwd_args_q_sorted = False
         self.bwd_args_q_coverage_end: int | None = None
         self.bwd_args_k_partition_end: int | None = None
@@ -240,8 +236,8 @@ class AttnArg:
         k_ranges_tensor_bwd = self.k_ranges_bwd.to_tensor(
             device=torch.cuda.current_device()
         )
-        attn_type_map = torch.tensor(
-            self.attn_type_map_bwd,
+        mask_types = torch.tensor(
+            self.bwd_mask_types,
             dtype=torch.int32,
             device=torch.cuda.current_device(),
         )
@@ -253,10 +249,9 @@ class AttnArg:
             if not self.skip_attn_bwd:
                 assert q_ranges_tensor_bwd.shape == torch.Size([batch_size_bwd, 2])
                 assert k_ranges_tensor_bwd.shape == torch.Size([batch_size_bwd, 2])
-                assert attn_type_map.shape == torch.Size([batch_size_bwd])
+                assert mask_types.shape == torch.Size([batch_size_bwd])
 
         if env.general.is_range_merge_enable():
-            # lazy import to avoid circular import
             # merge k_ranges to reduce the number of unique ranges
             (
                 merge_k_ranges,
@@ -266,14 +261,14 @@ class AttnArg:
                 bwd_kq_map,
                 bwd_unique_count,
             ) = merge_ranges(
-                k_ranges_tensor_bwd, q_ranges_tensor_bwd, attn_type_map=attn_type_map
+                k_ranges_tensor_bwd, q_ranges_tensor_bwd, mask_types=mask_types
             )
 
             self.ffa_bwd_args_dict = dict(
                 merge_k_ranges=merge_k_ranges,
                 q_ranges=q_ranges_tensor_bwd,
                 k_ranges=k_ranges_tensor_bwd,
-                attn_type_map=mask_type_tensor_bwd,
+                mask_types=mask_type_tensor_bwd,
                 bwd_kq_map=bwd_kq_map,
                 bwd_unique_count=bwd_unique_count,
             )
@@ -286,34 +281,18 @@ class AttnArg:
             self.ffa_bwd_args_dict = dict(
                 q_ranges=q_ranges_tensor_bwd,
                 k_ranges=k_ranges_tensor_bwd,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
             )
             bwd_args_row_order = list(range(len(self.k_ranges_bwd)))
 
         self._init_bwd_args_range_flags(bwd_args_row_order)
 
-        # init `disable_bwd_dkv_atomic_reduction` flag
-        # NOTE: this flag only considers the non-overlapping and sorted of k ranges,
-        # but it can only be enabled with MHA or GQA/MQA with special configuration (e.g., CatGQA)
-        # thus requiring the upper level logic to decide whether to enable it actually
-        # Only the cutedsl backward reads the bwd pack factor, so it qualifies GQA
-        # only on that backend.
-        self.disable_bwd_dkv_atomic_reduction = (
-            self.k_ranges_bwd.is_non_overlap()
+        # Range merge needs a separate proof over the merged K ranges.
+        self.bwd_ranges_allow_direct_dkv = (
+            not env.general.is_range_merge_enable()
+            and self.k_ranges_bwd.is_non_overlap()
             and self.k_ranges_bwd.is_sorted()
-            and (
-                env.general.is_cat_gqa_enable()
-                or (
-                    env.general.bwd_pack_factor() > 1
-                    and env.general.kernel_backend() == MagiAttentionKernelBackend.FFA
-                    and resolve_ffa_backend(
-                        None, layout="distributed"
-                    ).supports_bwd_pack_factor
-                )
-            )
-            # TODO: support auto range merge:
-            #  when enabled, we should use the merged k_ranges above
-        ) and not env.general.is_range_merge_enable()
+        )
 
     def _init_bwd_args_range_flags(self, row_order: list[int]) -> None:
         q_rows = AttnRanges.from_ranges([self.q_ranges_bwd[i] for i in row_order])
@@ -334,7 +313,7 @@ class AttnArg:
 
         repr_str += f"{indent}    q_ranges={repr(self.q_ranges)},\n"
         repr_str += f"{indent}    k_ranges={repr(self.k_ranges)},\n"
-        repr_str += f"{indent}    attn_type_map={self.attn_type_map},\n"
+        repr_str += f"{indent}    mask_types={self.mask_types},\n"
         repr_str += f"{indent}    total_area={self.total_area},\n"
 
         repr_str += f"{indent}    # Generated by __post_init__ (fwd):\n"
@@ -347,12 +326,12 @@ class AttnArg:
         repr_str += f"{indent}    # Generated by __post_init__ (bwd):\n"
         repr_str += f"{indent}    q_ranges_bwd={repr(self.q_ranges_bwd)},\n"
         repr_str += f"{indent}    k_ranges_bwd={repr(self.k_ranges_bwd)},\n"
-        repr_str += f"{indent}    attn_type_map_bwd={self.attn_type_map_bwd},\n"
+        repr_str += f"{indent}    bwd_mask_types={self.bwd_mask_types},\n"
         repr_str += format_dict_field(
             "ffa_bwd_args_dict", self.ffa_bwd_args_dict, indent
         )
         repr_str += f"{indent}    skip_attn_bwd={self.skip_attn_bwd},\n"
-        repr_str += f"{indent}    disable_bwd_dkv_atomic_reduction={self.disable_bwd_dkv_atomic_reduction},\n"
+        repr_str += f"{indent}    bwd_ranges_allow_direct_dkv={self.bwd_ranges_allow_direct_dkv},\n"
 
         repr_str = repr_str.rstrip(",\n") + "\n)"
         return repr_str
@@ -661,7 +640,7 @@ class FA4AttnArg(AttnArg):
         hstu_func = magi_to_hstu_cuda.magi_to_hstu(
             q_ranges=self.ffa_fwd_args_dict["q_ranges"],
             k_ranges=self.ffa_fwd_args_dict["k_ranges"],
-            mask_types=self.ffa_fwd_args_dict["attn_type_map"],
+            mask_types=self.ffa_fwd_args_dict["mask_types"],
             seqlen_q=self.seqlen_q,
             seqlen_k=self.seqlen_k,
             n_max_func=n_ub_func,
@@ -693,7 +672,7 @@ class FA4AttnArg(AttnArg):
         mask_from_ffa = make_attn_mask_from_ffa_args(
             q_ranges=self.q_ranges,
             k_ranges=self.k_ranges,
-            attn_type_map=self.attn_type_map,
+            mask_types=self.mask_types,
             total_seqlen_q=self.seqlen_q,
             total_seqlen_k=self.seqlen_k,
             device=hstu_func.device,
@@ -714,7 +693,7 @@ class FA4AttnArg(AttnArg):
 
             raise RuntimeError(
                 f"magi_to_hstu conversion mismatch! {diff_count} positions differ, "
-                f"where:\n      {self.q_ranges=}\n      {self.k_ranges=}\n      {self.attn_type_map=}\n"
+                f"where:\n      {self.q_ranges=}\n      {self.k_ranges=}\n      {self.mask_types=}\n"
                 f"      {self.n_func=}\n"
                 f"      with the first mismatch at position: {q_idx=}, {k_idx=}, "
                 f"ffa={mask_from_ffa[q_idx, k_idx].item()}, "
@@ -897,7 +876,7 @@ class CalcMeta:
             self.local_attn_arg = FA4AttnArg(
                 q_ranges=self.local_attn_arg.q_ranges,
                 k_ranges=self.local_attn_arg.k_ranges,
-                attn_type_map=self.local_attn_arg.attn_type_map,
+                mask_types=self.local_attn_arg.mask_types,
                 total_area=self.local_attn_arg.total_area,
                 tile_m=fwd_tile_m,
                 tile_n=fwd_tile_n,
@@ -917,7 +896,7 @@ class CalcMeta:
                 self.remote_attn_args_list[stage] = FA4AttnArg(
                     q_ranges=remote_attn_arg.q_ranges,
                     k_ranges=remote_attn_arg.k_ranges,
-                    attn_type_map=remote_attn_arg.attn_type_map,
+                    mask_types=remote_attn_arg.mask_types,
                     total_area=remote_attn_arg.total_area,
                     tile_m=fwd_tile_m,
                     tile_n=fwd_tile_n,
@@ -953,7 +932,7 @@ class CalcMeta:
         """
         merged_q_ranges = AttnRanges.from_ranges(list(self.local_attn_arg.q_ranges))
         merged_k_ranges = AttnRanges.from_ranges(list(self.local_attn_arg.k_ranges))
-        merged_attn_type_map = list(self.local_attn_arg.attn_type_map)
+        merged_mask_types = list(self.local_attn_arg.mask_types)
         merged_total_area = self.local_attn_arg.total_area
 
         for remote_arg in self.remote_attn_args_list:
@@ -968,7 +947,7 @@ class CalcMeta:
                         k_range.end + local_kv_seqlen,
                     )
                 )
-            merged_attn_type_map.extend(remote_arg.attn_type_map)
+            merged_mask_types.extend(remote_arg.mask_types)
             if remote_arg.total_area >= 0 and merged_total_area >= 0:
                 merged_total_area += remote_arg.total_area
             else:
@@ -979,7 +958,7 @@ class CalcMeta:
             return FA4AttnArg(
                 q_ranges=merged_q_ranges,
                 k_ranges=merged_k_ranges,
-                attn_type_map=merged_attn_type_map,
+                mask_types=merged_mask_types,
                 total_area=merged_total_area,
                 tile_m=self.local_attn_arg.tile_m,
                 tile_n=self.local_attn_arg.tile_n,
@@ -995,7 +974,7 @@ class CalcMeta:
         return AttnArg(
             q_ranges=merged_q_ranges,
             k_ranges=merged_k_ranges,
-            attn_type_map=merged_attn_type_map,
+            mask_types=merged_mask_types,
             total_area=merged_total_area,
         )
 

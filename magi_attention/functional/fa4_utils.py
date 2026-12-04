@@ -152,7 +152,7 @@ def _compile_ffa_fa4_config(config: FA4PrecompileConfig, device: int) -> None:
         attn_arg = FA4AttnArg(
             q_ranges=AttnRanges.from_ranges([(0, seq_q)] * len(k_ranges)),
             k_ranges=k_ranges,
-            attn_type_map=[0] * len(k_ranges),
+            mask_types=[0] * len(k_ranges),
             seqlen_q=seq_q,
             seqlen_k=seq_k,
             headdim=head_dim,

@@ -95,12 +95,12 @@ synchronized with the real test modules; do not include removed extension APIs.
 
 ## Kernel Backend
 
-`test_pipeline.py` parameterizes over **all five kernel backends** (`ffa`, `sdpa`, `sdpa_ol`, `fa4`, `cutedsl`). Each `attn_config` is tagged with the set of backends it applies to, so incompatible (backend, config) pairs are automatically skipped.
+`test_pipeline.py` parameterizes over **four kernel backends** (`ffa`, `sdpa`, `sdpa_ol`, `fa4`). Each `attn_config` is tagged with the set of backends it applies to, so incompatible (backend, config) pairs are automatically skipped.
 
-- `ffa` / `fa4` / `cutedsl` -- run large-seqlen configs with fp16/bf16, using norm-based + mismatch-based tolerance checks.
+- `ffa` / `fa4` -- run large-seqlen configs with fp16/bf16, using norm-based + mismatch-based tolerance checks.
 - `sdpa` / `sdpa_ol` -- run small-seqlen configs with fp64, using exact (EPSILON) tolerance checks.
 
-The backend is controlled by `MAGI_ATTENTION_KERNEL_BACKEND` (see below).
+The backend is controlled by `MAGI_ATTENTION_KERNEL_BACKEND` (see below). FFA uses the device-selected implementation unless `MAGI_ATTENTION_FFA_BACKEND` is set explicitly.
 
 ## Test Case Filtering
 
@@ -115,7 +115,7 @@ You can use environment variables to precisely control which parameterized test 
 | `MAGI_ATTENTION_TEST_NUM_HEADS` | `num_heads` | Underscore-separated, e.g. `8_8` for `(8, 8)` |
 | `MAGI_ATTENTION_TEST_HEAD_DIM` | `head_dim` | String repr, e.g. `64` |
 | `MAGI_ATTENTION_TEST_DTYPE` | `dtype` | String repr, e.g. `torch.float16` |
-| `MAGI_ATTENTION_TEST_BACKEND` | `backend` | Canonical `.value`, e.g. `ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl` |
+| `MAGI_ATTENTION_TEST_BACKEND` | `backend` | Canonical `.value`, e.g. `ffa` / `sdpa` / `sdpa_ol` / `fa4` |
 
 For dict-typed parameters (e.g. `attn_config`), the filter matches against the `NAME` field value. For `Enum` parameters (e.g. `backend`), it matches the canonical `.value` (`ffa`), the member `.name` (`FFA`), and `str()` (`MagiAttentionKernelBackend.FFA`). For other types, the `str()` representation is used.
 
@@ -204,8 +204,6 @@ MAGI_ATTENTION_TEST_ATTN_CONFIG=full_attn_14k \
 | `MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE` | `bwd_hp_reduce` | `0` / `1` |
 | `MAGI_ATTENTION_FLATTEN_HEAD_GROUPS` | `flatten_head_groups` | `0` / `1` |
 | `MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE` | `bwd_hide_tail_reduce` | `0` / `1` |
-
-> **Note:** The legacy env vars `MAGI_ATTENTION_SDPA_BACKEND` and `MAGI_ATTENTION_FA4_BACKEND` are still supported for backward compatibility, but must **not** be set together with `MAGI_ATTENTION_KERNEL_BACKEND`.
 
 ## Flag Combination Generator
 

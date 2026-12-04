@@ -247,7 +247,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
         k_ranges_t = torch.tensor(cu_ranges, dtype=torch.int32, device=device)
         cu_seqlens_q = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
         cu_seqlens_k = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-        attn_type_map = torch.full(
+        mask_types = torch.full(
             (len(cu_ranges),), 1 if causal else 0, dtype=torch.int32, device=device
         )
     else:
@@ -266,7 +266,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
         cu_seqlens_k = torch.tensor([0, sk], dtype=torch.int32, device=device)
         max_seqlen_q = sq
         max_seqlen_k = sk
-        attn_type_map = torch.tensor(
+        mask_types = torch.tensor(
             [1 if causal else 0], dtype=torch.int32, device=device
         )
 
@@ -297,7 +297,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
                     v,
                     q_ranges=q_ranges_t,
                     k_ranges=k_ranges_t,
-                    attn_type_map=ffa_mask_types,
+                    mask_types=ffa_mask_types,
                     max_seqlen_q=max_seqlen_q,
                     max_seqlen_k=max_seqlen_k,
                     **opt_kwargs,
@@ -306,7 +306,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
         else:
 
             def fn():
-                return ffa_func(q, k, v, attn_type_map=ffa_mask_types, **opt_kwargs)
+                return ffa_func(q, k, v, mask_types=ffa_mask_types, **opt_kwargs)
 
         if wd == "bwd":
             try:
@@ -331,7 +331,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
             v,
             q_ranges=q_ranges_t,
             k_ranges=k_ranges_t,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             reuse_attn_arg=False,
         )
         torch.cuda.synchronize()
@@ -343,7 +343,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
                 v,
                 q_ranges=q_ranges_t,
                 k_ranges=k_ranges_t,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 reuse_attn_arg=True,
             )
 

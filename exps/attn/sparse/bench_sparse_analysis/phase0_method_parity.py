@@ -55,7 +55,7 @@ def _phase0_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=torch.tensor([[0, topk]], dtype=torch.int32, device=device),
             k_ranges=torch.tensor([[0, topk]], dtype=torch.int32, device=device),
-            attn_type_map=torch.zeros(1, dtype=torch.int32, device=device),
+            mask_types=torch.zeros(1, dtype=torch.int32, device=device),
             pack_gqa=True,
         )
         if pass_type != "fwd":
@@ -66,7 +66,7 @@ def _phase0_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=torch.tensor([[0, topk]], dtype=torch.int32, device=device),
             k_ranges=torch.tensor([[0, topk]], dtype=torch.int32, device=device),
-            attn_type_map=torch.zeros(1, dtype=torch.int32, device=device),
+            mask_types=torch.zeros(1, dtype=torch.int32, device=device),
             pack_gqa=False,
         )
         if pass_type != "fwd":
@@ -88,7 +88,7 @@ def _phase0_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=q_r,
             k_ranges=k_r,
-            attn_type_map=atm,
+            mask_types=atm,
             block_sparse=False,
             pack_gqa=True,
         )
@@ -101,7 +101,7 @@ def _phase0_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=q_r,
             k_ranges=k_r,
-            attn_type_map=atm,
+            mask_types=atm,
             block_sparse=False,
             pack_gqa=False,
         )
@@ -127,7 +127,7 @@ def _phase0_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=atm,
+            mask_types=atm,
             block_sparse=True,
             range_merge=True,
             pack_gqa=True,
@@ -351,7 +351,7 @@ def _phase0_ncu():
                 f"    ia_3d, block_m=1, block_n={KBS}, num_k_blocks={S}//{KBS})\n"
                 f"atm = torch.zeros(q_ranges.size(0), dtype=torch.int32, device='cuda')\n"
                 f"out, _ = flex_flash_attn_func(q, k, v,\n"
-                f"    q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm,\n"
+                f"    q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm,\n"
                 f"    block_sparse=True, range_merge=True, pack_gqa=True,\n"
                 f"    sparse_k_block_size={KBS},\n"
                 f"    {'swap_bwd_qk_loop=' + swap_loopk + ',' if is_bwd else ''})"
@@ -362,7 +362,7 @@ def _phase0_ncu():
                 f"k_ranges = torch.tensor([[0, {S}]], dtype=torch.int32, device='cuda')\n"
                 f"atm = torch.zeros(1, dtype=torch.int32, device='cuda')\n"
                 f"out, _ = flex_flash_attn_func(q, k, v,\n"
-                f"    q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm,\n"
+                f"    q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm,\n"
                 f"    pack_gqa=False,\n"
                 f"    {'swap_bwd_qk_loop=' + swap_loopk + ',' if is_bwd else ''})"
             )

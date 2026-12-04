@@ -228,7 +228,7 @@ class TestFFAPackGqaFwd(TestCase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=AttnRanges.from_ranges(q_ranges),
             k_ranges=AttnRanges.from_ranges(k_ranges),
-            attn_type_map=[MT_MAP.full] * num_rel,
+            mask_types=[MT_MAP.full] * num_rel,
             total_seqlen_q=q.shape[0],
             total_seqlen_k=k.shape[0],
             device=device,
@@ -480,7 +480,7 @@ class TestFFAPackGqaFwd(TestCase):
         for pack in (False, True):
             qkv = [t.detach().clone().requires_grad_() for t in (q, k, v)]
             ranges = _range_args(relations)
-            ranges["attn_type_map"] = ranges.pop("mask_types")
+            ranges["mask_types"] = ranges.pop("mask_types")
             out, _ = flex_flash_attn_func(
                 *qkv,
                 **ranges,
@@ -538,7 +538,7 @@ class TestFFAPackGqaFwd(TestCase):
                     v=v,
                     q_ranges=ranges["q_ranges"],
                     k_ranges=ranges["k_ranges"],
-                    attn_type_map=ranges["mask_types"],
+                    mask_types=ranges["mask_types"],
                     max_outer_range_width=ranges["max_seqlen_q"],
                     max_seqlen_k=ranges["max_seqlen_k"],
                     out_type=torch.float32,

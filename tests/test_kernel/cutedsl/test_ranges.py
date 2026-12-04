@@ -121,7 +121,7 @@ class TestRanges(CuteDSLDistTestBase):
         *,
         q_ranges: Ranges,
         k_ranges: Ranges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         heads: HeadConfig,
         test_case: str,
         disable_fwd_atomic_reduction: bool = False,
@@ -141,7 +141,7 @@ class TestRanges(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            attn_type_map=mask_types_arg(attn_type_map, self.device),
+            mask_types=mask_types_arg(mask_types, self.device),
             max_seqlen_q=max(end - start for start, end in q_ranges),
             max_seqlen_k=max(end - start for start, end in k_ranges),
             disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
@@ -157,7 +157,7 @@ class TestRanges(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -169,7 +169,7 @@ class TestRanges(CuteDSLDistTestBase):
         self._run_and_check(
             q_ranges=ranges_from_lengths([Q_RANGE_LEN] * NUM_RELATIONS),
             k_ranges=ranges_from_lengths([K_RANGE_LEN] * NUM_RELATIONS),
-            attn_type_map=cycle_mask_types(MASK_PATTERNS[pattern], NUM_RELATIONS),
+            mask_types=cycle_mask_types(MASK_PATTERNS[pattern], NUM_RELATIONS),
             heads=heads,
             test_case=f"[test_per_range_mask_types][{pattern}][{heads.name}]",
         )
@@ -185,7 +185,7 @@ class TestRanges(CuteDSLDistTestBase):
         self._run_and_check(
             q_ranges=[[0, 4 * SPAN], [2 * SPAN, 6 * SPAN]],
             k_ranges=[[0, 4 * SPAN], [4 * SPAN, 6 * SPAN]],
-            attn_type_map=[mask_type] * 2,
+            mask_types=[mask_type] * 2,
             heads=heads,
             test_case=f"[test_overlapping_q_ranges][{mask_type=}][{heads.name}]",
         )
@@ -197,7 +197,7 @@ class TestRanges(CuteDSLDistTestBase):
         self._run_and_check(
             q_ranges=ranges_from_lengths([Q_RANGE_LEN] * NUM_RELATIONS),
             k_ranges=ranges_from_lengths([K_RANGE_LEN] * NUM_RELATIONS),
-            attn_type_map=cycle_mask_types(MASK_PATTERNS[case.pattern], NUM_RELATIONS),
+            mask_types=cycle_mask_types(MASK_PATTERNS[case.pattern], NUM_RELATIONS),
             heads=case.heads,
             disable_fwd_atomic_reduction=case.disable_fwd_atomic_reduction,
             disable_bwd_dkv_atomic_reduction=case.disable_bwd_dkv_atomic_reduction,
@@ -488,7 +488,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            attn_type_map=mask_types,
+            mask_types=mask_types,
             max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seqlen_k,
             disable_fwd_atomic_reduction=direct,
@@ -568,7 +568,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
                 actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=[MT_MAP.full] * NUM_RELATIONS,
+                mask_types=[MT_MAP.full] * NUM_RELATIONS,
                 test_case=f"{test_case}[{margin=}]",
             )
 
@@ -602,7 +602,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
             EMPTY_TILE_SEGMENTS * heads.num_heads_q, 4 * (sm_count - margin)
         )
         pattern = [MT_MAP.full, MT_MAP.bi_causal, MT_MAP.bi_causal, MT_MAP.bi_causal]
-        attn_type_map = cycle_mask_types(pattern, EMPTY_TILE_SEGMENTS)
+        mask_types = cycle_mask_types(pattern, EMPTY_TILE_SEGMENTS)
         q_ranges = ranges_from_lengths([EMPTY_TILE_LEN_Q] * EMPTY_TILE_SEGMENTS)
         k_ranges = ranges_from_lengths([EMPTY_TILE_LEN_K] * EMPTY_TILE_SEGMENTS)
         q, k, v = make_qkv(
@@ -622,7 +622,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
             do,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=mask_types_arg(attn_type_map, self.device),
+            mask_types=mask_types_arg(mask_types, self.device),
             max_seqlen_q=EMPTY_TILE_LEN_Q,
             max_seqlen_k=EMPTY_TILE_LEN_K,
             sm_margin=margin,
@@ -641,7 +641,7 @@ class TestPersistentSmMargin(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 

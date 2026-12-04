@@ -23,7 +23,7 @@ from magi_attention.common import AttnRanges
 from magi_attention.meta.collection import calc_meta
 from magi_attention.meta.collection.calc_meta import AttnArg, FA4AttnArg
 from magi_attention.testing import assert_equal, parameterize
-from magi_attention.testing.utils import switch_env, switch_envvar_context
+from magi_attention.testing.utils import switch_envvar_context
 
 
 class TestFA4AttnArg(TestCase):
@@ -32,7 +32,7 @@ class TestFA4AttnArg(TestCase):
         arg.k_ranges = AttnRanges.from_ranges([[1, 4]])
         arg.seqlen_q, arg.seqlen_k = 2, 4
         arg.tile_m, arg.tile_m_bwd = 2, 4
-        arg.ffa_fwd_args_dict = dict(q_ranges=None, k_ranges=None, attn_type_map=None)
+        arg.ffa_fwd_args_dict = dict(q_ranges=None, k_ranges=None, mask_types=None)
         for source, expected_rows in (
             (torch.tensor([[0, 0], [1, 1], [4, 4], [0, 0]]), 3),
             (torch.zeros(3, 2, dtype=torch.int32), 1),
@@ -63,9 +63,6 @@ class TestFA4AttnArg(TestCase):
 
 
 RANGE_MERGE_ENV = "MAGI_ATTENTION_RANGE_MERGE"
-
-
-BWD_PACK_FACTOR_ENV = "MAGI_ATTENTION_BWD_PACK_FACTOR"
 
 
 ROW_SETS: list[tuple[list[list[int]], list[list[int]]]] = [
@@ -120,33 +117,12 @@ def _make_attn_arg(
         return AttnArg(
             q_ranges=AttnRanges.from_ranges(q_rows),
             k_ranges=AttnRanges.from_ranges(k_rows),
-            attn_type_map=[0] * len(q_rows),
+            mask_types=[0] * len(q_rows),
         )
 
 
 def _end_if(ranges: AttnRanges, predicate: Callable[[int], bool]) -> int | None:
     return ranges.end if predicate(ranges.end) else None
-
-
-def _fold_env(
-    backend: str, cat_gqa: bool, pack_factor: int, range_merge: bool = False
-) -> dict[str, str]:
-    """Environment variables that decide AttnArg's direct dK/dV grant and the
-    cutedsl backward GQA fold; the legacy backend toggles stay off so that
-    MAGI_ATTENTION_KERNEL_BACKEND alone selects the backend."""
-    return {
-        "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"
-        if backend in ("cutedsl", "cutlass")
-        else backend,
-        "MAGI_ATTENTION_FFA_BACKEND": backend
-        if backend in ("cutedsl", "cutlass")
-        else "auto",
-        "MAGI_ATTENTION_SDPA_BACKEND": "0",
-        "MAGI_ATTENTION_FA4_BACKEND": "0",
-        "MAGI_ATTENTION_CATGQA": "1" if cat_gqa else "0",
-        BWD_PACK_FACTOR_ENV: str(pack_factor),
-        RANGE_MERGE_ENV: "1" if range_merge else "0",
-    }
 
 
 class TestAttnArgBwdArgs(TestCase):
@@ -195,65 +171,23 @@ class TestAttnArgFwdArgs(TestCase):
         )
 
 
-class TestAttnArgDirectDkvGrant(TestCase):
-    """AttnArg grants the direct dK/dV store (``disable_bwd_dkv_atomic_reduction``)
-    to sorted, disjoint k ranges only under CatGQA, or under a bwd pack factor
-    above 1 on the cutedsl backend, the only backend that reads
-    MAGI_ATTENTION_BWD_PACK_FACTOR."""
-
-    @staticmethod
-    def _grant(
-        q_rows: list[list[int]],
-        k_rows: list[list[int]],
-        *,
-        backend: str,
-        cat_gqa: bool = False,
-        pack_factor: int = 1,
-        range_merge: bool = False,
-    ) -> bool:
-        with switch_env(_fold_env(backend, cat_gqa, pack_factor, range_merge)):
-            attn_arg = AttnArg(
-                q_ranges=AttnRanges.from_ranges(q_rows),
-                k_ranges=AttnRanges.from_ranges(k_rows),
-                attn_type_map=[0] * len(q_rows),
-            )
-        return attn_arg.disable_bwd_dkv_atomic_reduction
-
-    @parameterize("backend", ["cutedsl", "sdpa", "sdpa_ol", "fa4"])
-    def test_grant_by_backend(self, backend: str):
-        if backend == "cutedsl" and (
-            not torch.cuda.is_available()
-            or torch.cuda.get_device_capability()[0] not in (10, 11)
-        ):
-            self.skipTest("Distributed range CuTeDSL requires SM100/SM110")
-        rows = [[0, 128], [128, 256]]
-        self.assertFalse(self._grant(rows, rows, backend=backend), backend)
-        self.assertTrue(self._grant(rows, rows, backend=backend, cat_gqa=True), backend)
-        self.assertEqual(
-            self._grant(rows, rows, backend=backend, pack_factor=4),
-            backend == "cutedsl",
-            backend,
-        )
-
-    def test_pack_factor_keeps_the_k_range_conditions(self):
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[
-            0
-        ] not in (
-            10,
-            11,
-        ):
-            self.skipTest("Distributed range CuTeDSL requires SM100/SM110")
+class TestAttnArgDirectDkvRanges(TestCase):
+    @parameterize(
+        "case",
+        [
+            ([[0, 128], [128, 256]], False, True),
+            ([[0, 128], [64, 192]], False, False),
+            ([[128, 256], [0, 128]], False, False),
+            ([[0, 128], [128, 256]], True, False),
+        ],
+    )
+    def test_direct_dkv_requires_sorted_disjoint_ranges(
+        self, case: tuple[list[list[int]], bool, bool]
+    ) -> None:
+        k_rows, range_merge, expected = case
         q_rows = [[0, 128], [128, 256]]
-        for k_rows in ([[0, 128], [64, 192]], [[128, 256], [0, 128]]):
-            self.assertFalse(
-                self._grant(q_rows, k_rows, backend="cutedsl", pack_factor=4),
-                str(k_rows),
-            )
-        self.assertFalse(
-            self._grant(
-                q_rows, q_rows, backend="cutedsl", pack_factor=4, range_merge=True
-            )
-        )
+        attn_arg = _make_attn_arg(q_rows, k_rows, range_merge)
+        self.assertEqual(attn_arg.bwd_ranges_allow_direct_dkv, expected)
 
 
 if __name__ == "__main__":

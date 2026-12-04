@@ -16,14 +16,15 @@
 
 import warnings
 from contextlib import contextmanager
-from typing import NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
 import triton
 from packaging import version
 
-from magi_attention.common.enum import AttnSinkLayout
+from magi_attention import env
+from magi_attention.common.enum import AttnSinkLayout, FFABackend
 from magi_attention.common.range_merge import merge_ranges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
 from magi_attention.kernel.triton.attn_correction import (
@@ -34,8 +35,12 @@ from magi_attention.kernel.triton.attn_correction import (
     correct_partitioned_out_lse_,
 )
 from magi_attention.utils import nvtx
+from magi_attention.utils.arch import get_dev_cap_num
 from magi_attention.utils.dtype import max_fp_dtype, to_higher_fp_dtype, to_triton_dtype
 from magi_attention.utils.sparse_utils import invert_index_sparse_indices
+
+if TYPE_CHECKING:
+    from magi_attention.kernel.cutedsl.range_merge import RangeMergePlan
 
 # ---------------------------------------------------------------------------
 # Softmax and gradient utilities
@@ -520,8 +525,7 @@ def correct_attn_out_lse(
     # both the input and output tiles in shared memory as fp32, and
     # 128 * 256 * 4 (out) + 128 * 256 * 4 (inp) ~= 256 KiB which overflows even
     # Blackwell's per-SM SMEM.
-    sm_major, _ = torch.cuda.get_device_capability(out1.device)
-    M_BLOCK = 64 if (sm_major < 9 or N_BLOCK >= 256) else 128
+    M_BLOCK = 64 if (get_dev_cap_num(out1.device) < 90 or N_BLOCK >= 256) else 128
     NUM_M_BLOCKS = triton.cdiv(M, M_BLOCK)  # number of M blocks along seqlen_q
 
     grid = (NUM_M_BLOCKS, H)
@@ -671,6 +675,50 @@ correct_attn_out_lse_with_sink_compiled = torch.compile(dynamic=True)(
 )
 
 # ---------------------------------------------------------------------------
+# FFA implementation selection
+# ---------------------------------------------------------------------------
+
+
+def resolve_ffa_backend(
+    device: torch.device | str | int | None,
+    backend: FFABackend | None = None,
+    *,
+    layout: Literal["local", "distributed", "packed_index"] = "local",
+) -> FFABackend:
+    """Select and validate an implementation for range or packed indexed FFA."""
+    arch = get_dev_cap_num(device)
+    backend = backend or env.general.ffa_backend()
+    if backend is None:
+        if arch == 90:
+            backend = FFABackend.CUTLASS
+        elif arch in (100, 103, 110):
+            backend = FFABackend.CUTEDSL
+        else:
+            raise NotImplementedError(f"No default FFA implementation for SM{arch}")
+
+    match backend:
+        case FFABackend.CUTLASS:
+            supported = arch == 90
+        case FFABackend.CUTEDSL:
+            if layout == "packed_index":
+                supported = arch in (100, 103)
+            elif layout == "distributed":
+                supported = arch in (100, 103, 110)
+            else:
+                supported = arch // 10 in (8, 9, 10, 11, 12)
+        case FFABackend.TRITON:
+            supported = layout == "packed_index"
+        case _:
+            raise ValueError(f"Unsupported FFA implementation {backend!r}")
+    if not supported:
+        raise NotImplementedError(
+            f"{backend.value!r} FFA does not support the {layout!r} layout on SM{arch}"
+        )
+
+    return backend
+
+
+# ---------------------------------------------------------------------------
 # FFA compiler compatibility
 # ---------------------------------------------------------------------------
 
@@ -759,7 +807,7 @@ class FFARanges(NamedTuple):
 def prepare_ffa_ranges(
     q_ranges: torch.Tensor | None,
     k_ranges: torch.Tensor | None,
-    attn_type_map: torch.Tensor | None,
+    mask_types: torch.Tensor | None,
     *,
     merge: bool,
     outer_q: bool,
@@ -767,13 +815,13 @@ def prepare_ffa_ranges(
 ) -> FFARanges:
     """Prepare Q/K pairs in the order of the outer kernel loop."""
     if not merge:
-        return FFARanges(q_ranges, k_ranges, attn_type_map)
+        return FFARanges(q_ranges, k_ranges, mask_types)
 
     assert q_ranges is not None and k_ranges is not None
     outer, inner = (q_ranges, k_ranges) if outer_q else (k_ranges, q_ranges)
     with maybe_profile_ffa_ctx(profile_label):
         merged, sorted_outer, sorted_inner, mask, mapping, count = merge_ranges(
-            outer, inner, attn_type_map
+            outer, inner, mask_types
         )
     q, k = (sorted_outer, sorted_inner) if outer_q else (sorted_inner, sorted_outer)
 
@@ -788,7 +836,7 @@ def prepare_ffa_ranges(
 def _validate_range_layout(
     q_ranges: torch.Tensor | None,
     k_ranges: torch.Tensor | None,
-    attn_type_map: torch.Tensor | None,
+    mask_types: torch.Tensor | None,
     *,
     phase: str,
 ) -> None:
@@ -796,14 +844,73 @@ def _validate_range_layout(
         raise ValueError(f"{phase} Q and K ranges must be provided together")
     if q_ranges.ndim != 2 or q_ranges.shape[1] != 2 or q_ranges.shape != k_ranges.shape:
         raise ValueError(f"{phase} Q and K ranges must have matching [N, 2] shapes")
-    if attn_type_map is not None and attn_type_map.shape != (q_ranges.shape[0],):
-        raise ValueError(f"{phase} attention type map must have one entry per range")
+    if mask_types is not None and mask_types.shape != (q_ranges.shape[0],):
+        raise ValueError(f"{phase} mask_types must have one entry per range")
+
+
+def validate_ffa_options(
+    *,
+    backend: FFABackend,
+    q_ranges: torch.Tensor | None,
+    k_ranges: torch.Tensor | None,
+    mask_types: torch.Tensor | int | None,
+    bwd_q_ranges: torch.Tensor | None,
+    bwd_k_ranges: torch.Tensor | None,
+    bwd_mask_types: torch.Tensor | None,
+    index_sparse_indices: torch.Tensor | None,
+    index_sparse: bool,
+    block_sparse: bool,
+    swap_ab: bool,
+    ref_block_size: tuple[int, int] | None,
+    disable_bwd_dq_atomic_reduction: bool,
+    swap_bwd_qk_loop: bool | None,
+    range_merge: "bool | RangeMergePlan",
+    has_flex_attn_args: bool,
+    out_dtype: torch.dtype | None,
+    lse_requires_grad: bool,
+    return_lse: bool,
+) -> None:
+    """Check which launch options and mask layouts the implementation supports."""
+    if lse_requires_grad and not return_lse:
+        raise ValueError("lse_requires_grad requires return_lse=True")
+
+    if backend == FFABackend.CUTEDSL:
+        if (
+            index_sparse
+            or swap_ab
+            or ref_block_size is not None
+            or disable_bwd_dq_atomic_reduction
+            or swap_bwd_qk_loop is not None
+        ):
+            raise ValueError("The requested FFA launch options require CUTLASS")
+    else:
+        if isinstance(mask_types, int) or not isinstance(range_merge, bool):
+            raise ValueError("Scalar masks and precomputed range plans require CuTeDSL")
+        if has_flex_attn_args or out_dtype is not None:
+            raise ValueError("flex_attn_args and out_dtype require CuTeDSL")
+        validate_ffa_mask(
+            q_ranges,
+            k_ranges,
+            mask_types,
+            index_sparse_indices,
+            block_sparse=block_sparse,
+            index_sparse=index_sparse,
+            swap_ab=swap_ab,
+        )
+
+    validate_bwd_layout(
+        bwd_q_ranges,
+        bwd_k_ranges,
+        bwd_mask_types,
+        mask_types=mask_types if isinstance(mask_types, torch.Tensor) else None,
+        index_sparse=index_sparse,
+    )
 
 
 def validate_ffa_mask(
     q_ranges: torch.Tensor | None,
     k_ranges: torch.Tensor | None,
-    attn_type_map: torch.Tensor | None,
+    mask_types: torch.Tensor | None,
     index_sparse_indices: torch.Tensor | None,
     *,
     block_sparse: bool,
@@ -814,12 +921,10 @@ def validate_ffa_mask(
     if index_sparse:
         if index_sparse_indices is None:
             raise ValueError("IndexSparse requires index_sparse_indices")
-        if block_sparse or any(
-            x is not None for x in (q_ranges, k_ranges, attn_type_map)
-        ):
+        if block_sparse or any(x is not None for x in (q_ranges, k_ranges, mask_types)):
             raise ValueError("IndexSparse and range masks are mutually exclusive")
     else:
-        _validate_range_layout(q_ranges, k_ranges, attn_type_map, phase="Forward")
+        _validate_range_layout(q_ranges, k_ranges, mask_types, phase="Forward")
     if swap_ab and (block_sparse or index_sparse):
         raise ValueError("swap_ab is incompatible with block_sparse and index_sparse")
 
@@ -827,22 +932,20 @@ def validate_ffa_mask(
 def validate_bwd_layout(
     bwd_q_ranges: torch.Tensor | None,
     bwd_k_ranges: torch.Tensor | None,
-    bwd_attn_type_map: torch.Tensor | None,
+    bwd_mask_types: torch.Tensor | None,
     *,
-    attn_type_map: torch.Tensor | None,
+    mask_types: torch.Tensor | None,
     index_sparse: bool,
 ) -> None:
     """Validate the optional backward traversal of a range mask."""
-    if all(x is None for x in (bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map)):
+    if all(x is None for x in (bwd_q_ranges, bwd_k_ranges, bwd_mask_types)):
         return
     if index_sparse:
         raise ValueError("A separate backward layout requires an attention range mask")
 
-    _validate_range_layout(
-        bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map, phase="Backward"
-    )
-    if bwd_attn_type_map is None and attn_type_map is not None:
-        raise ValueError("bwd_attn_type_map is required when attn_type_map is set")
+    _validate_range_layout(bwd_q_ranges, bwd_k_ranges, bwd_mask_types, phase="Backward")
+    if bwd_mask_types is None and mask_types is not None:
+        raise ValueError("bwd_mask_types is required when mask_types is set")
 
 
 def validate_index_sparse(

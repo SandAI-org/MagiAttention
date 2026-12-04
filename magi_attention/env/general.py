@@ -114,31 +114,8 @@ def kernel_backend() -> "MagiAttentionKernelBackend":
     - ``sdpa``: offline SDPA implementation (for testing / high precision like fp32/fp64)
     - ``sdpa_ol``: online (block-wise) SDPA implementation (for testing, lower memory than sdpa)
     - ``fa4``: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs)
-
-    Backward compatibility: the legacy env vars ``MAGI_ATTENTION_SDPA_BACKEND=1``
-    and ``MAGI_ATTENTION_FA4_BACKEND=1`` are still supported, but must NOT be set
-    at the same time as ``MAGI_ATTENTION_KERNEL_BACKEND``.
     """
     from magi_attention.common.enum import MagiAttentionKernelBackend
-
-    has_unified = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND") is not None
-    has_legacy_sdpa = os.environ.get("MAGI_ATTENTION_SDPA_BACKEND", "0") == "1"
-    has_legacy_fa4 = os.environ.get("MAGI_ATTENTION_FA4_BACKEND", "0") == "1"
-
-    assert not (has_unified and (has_legacy_sdpa or has_legacy_fa4)), (
-        "MAGI_ATTENTION_KERNEL_BACKEND cannot be set together with the legacy "
-        "MAGI_ATTENTION_SDPA_BACKEND / MAGI_ATTENTION_FA4_BACKEND env vars. "
-        "Please use only MAGI_ATTENTION_KERNEL_BACKEND."
-    )
-    assert not (has_legacy_sdpa and has_legacy_fa4), (
-        "MAGI_ATTENTION_SDPA_BACKEND and MAGI_ATTENTION_FA4_BACKEND "
-        "cannot both be set to 1 at the same time."
-    )
-
-    if has_legacy_sdpa:
-        return MagiAttentionKernelBackend.SDPA
-    if has_legacy_fa4:
-        return MagiAttentionKernelBackend.FA4
 
     raw = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND", "ffa").lower()
     return MagiAttentionKernelBackend(raw)

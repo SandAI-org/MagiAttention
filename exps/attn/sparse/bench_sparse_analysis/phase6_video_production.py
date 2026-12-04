@@ -212,7 +212,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                             disable_fwd_atomic_reduction=True,
                         )
@@ -243,7 +243,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=False,
                             disable_fwd_atomic_reduction=True,
                         )
@@ -267,7 +267,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=bs_q_ranges,
                             k_ranges=bs_k_ranges,
-                            attn_type_map=bs_atm,
+                            mask_types=bs_atm,
                             pack_gqa=True,
                             range_merge=True,
                             disable_fwd_atomic_reduction=True,
@@ -292,7 +292,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=bs_q_ranges,
                             k_ranges=bs_k_ranges,
-                            attn_type_map=bs_atm,
+                            mask_types=bs_atm,
                             pack_gqa=True,
                             block_sparse=True,
                             sparse_k_block_size=KBS,
@@ -570,7 +570,7 @@ q_ranges, k_ranges = generate_ranges_from_topk_indices(
     ia_3d, block_m=1, block_n=KBS, num_k_blocks=n_kv_blocks
 )
 atm = torch.zeros(q_ranges.size(0), dtype=torch.int32, device=device)
-kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm,
+kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm,
     pack_gqa=True, block_sparse=True, sparse_k_block_size=KBS, swap_bwd_qk_loop={SWAP_QK})
 out, _ = flex_flash_attn_func(q, k, v, **kw)
 do = torch.randn_like(out)

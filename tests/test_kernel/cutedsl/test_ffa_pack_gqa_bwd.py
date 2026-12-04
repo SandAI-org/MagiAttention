@@ -118,7 +118,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             if isinstance(mask_types, int)
             else torch.tensor(mask_types, device=device, dtype=torch.int32)
         )
-        out, meta = flex_flash_attn_func(q, k, v, attn_type_map=mask, **kwargs)
+        out, meta = flex_flash_attn_func(q, k, v, mask_types=mask, **kwargs)
         do = torch.randn_like(out)
         return q, k, v, out.to(dtype), meta.lse, do, {**kwargs, "mask_types": mask}
 
@@ -160,14 +160,14 @@ class TestFFAPackGqaBwd(DistTestBase):
             return
         q_ranges = _contiguous_ranges(_Q_LENS)
         k_ranges = _contiguous_ranges(_K_LENS)
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
         q, k, v, out, lse, do, kwargs = self._inputs(
             num_head=num_head,
             num_head_kv=num_head_kv,
             d=d,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + d + num_head + int(direct),
         )
         test_case = f"[test_ranges_fold][{d=}][{fold_case=}][{direct=}]"
@@ -195,7 +195,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -242,7 +242,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=[mask_type] * len(q_ranges),
+            mask_types=[mask_type] * len(q_ranges),
             test_case=test_case,
         )
 
@@ -255,14 +255,14 @@ class TestFFAPackGqaBwd(DistTestBase):
         mask-union reference applies."""
         q_ranges = [[0, 300], [200, 600], [600, 1000], [0, 150], [999, 1300]]
         k_ranges = [[0, 300], [300, 700], [100, 500], [700, 1000], [900, 1300]]
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(q_ranges))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(q_ranges))]
         q, k, v, out, lse, do, kwargs = self._inputs(
             num_head=8,
             num_head_kv=2,
             d=d,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + d,
         )
         test_case = f"[test_overlap][{d=}]"
@@ -281,7 +281,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -296,7 +296,7 @@ class TestFFAPackGqaBwd(DistTestBase):
         num_head, num_head_kv, pack_factor, expected = _FOLD_CASES[fold_case]
         nseg, len_q, len_k = 24, 300, 150
         pattern = [MT_MAP.full, MT_MAP.bi_causal, MT_MAP.bi_causal, MT_MAP.causal]
-        attn_type_map = [pattern[i % 4] for i in range(nseg)]
+        mask_types = [pattern[i % 4] for i in range(nseg)]
         q_ranges = _contiguous_ranges([len_q] * nseg)
         k_ranges = _contiguous_ranges([len_k] * nseg)
         q, k, v, out, lse, do, kwargs = self._inputs(
@@ -305,7 +305,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             d=d,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + d + num_head,
         )
         num_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -335,7 +335,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -358,7 +358,7 @@ class TestFFAPackGqaBwd(DistTestBase):
         relation_ids = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (2, 0)]
         q_ranges = [list(q_groups[qi]) for qi, _ in relation_ids]
         k_ranges = [list(k_groups[ki]) for _, ki in relation_ids]
-        attn_type_map = [
+        mask_types = [
             MT_MAP.bi_causal,
             MT_MAP.causal,
             MT_MAP.full,
@@ -380,9 +380,7 @@ class TestFFAPackGqaBwd(DistTestBase):
                 v,
                 q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
                 k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-                attn_type_map=torch.tensor(
-                    attn_type_map, device=device, dtype=torch.int32
-                ),
+                mask_types=torch.tensor(mask_types, device=device, dtype=torch.int32),
                 max_seqlen_q=257,
                 max_seqlen_k=257,
                 disable_fwd_atomic_reduction=True,
@@ -403,7 +401,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out.detach(), *grads),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -416,7 +414,7 @@ class TestFFAPackGqaBwd(DistTestBase):
         every q row stays covered."""
         q_ranges = [[0, 100], [100, 100], [0, 77], [100, 250], [250, 250], [250, 314]]
         k_ranges = [[0, 90], [90, 140], [140, 140], [140, 220], [220, 220], [220, 284]]
-        attn_type_map = [
+        mask_types = [
             MT_MAP.causal,
             MT_MAP.full,
             MT_MAP.full,
@@ -430,7 +428,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             d=128,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + int(direct),
         )
         test_case = f"[test_empty_ranges][{direct=}]"
@@ -459,7 +457,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -470,14 +468,14 @@ class TestFFAPackGqaBwd(DistTestBase):
         the atomic path and are overwritten by the direct store."""
         q_ranges = _contiguous_ranges(_Q_LENS)
         k_ranges = _contiguous_ranges(_K_LENS)
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
         q, k, v, out, lse, do, kwargs = self._inputs(
             num_head=8,
             num_head_kv=2,
             d=128,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + int(direct),
         )
         fp32 = dict(dq_type=torch.float32, dk_type=torch.float32, dv_type=torch.float32)
@@ -536,14 +534,14 @@ class TestFFAPackGqaBwd(DistTestBase):
         fp32 rounding of the reduction."""
         q_ranges = _contiguous_ranges(_Q_LENS)
         k_ranges = _contiguous_ranges(_K_LENS)
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
         q, k, v, out, lse, do, kwargs = self._inputs(
             num_head=8,
             num_head_kv=2,
             d=d,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + d,
         )
         fp32 = dict(dq_type=torch.float32, dk_type=torch.float32, dv_type=torch.float32)
@@ -592,14 +590,14 @@ class TestFFAPackGqaBwd(DistTestBase):
         qhead_per_kvhead = num_head // num_head_kv
         q_ranges = _contiguous_ranges(_Q_LENS)
         k_ranges = _contiguous_ranges(_K_LENS)
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
         q, k, v, out, lse, do, kwargs = self._inputs(
             num_head=num_head,
             num_head_kv=num_head_kv,
             d=d,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + d + num_head,
         )
         test_case = f"[test_wide_full_pack][{case=}]"
@@ -628,7 +626,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -643,14 +641,14 @@ class TestFFAPackGqaBwd(DistTestBase):
         of the dist backward: declared coverage and ``sm_margin > 0``."""
         q_ranges = _contiguous_ranges(_Q_LENS)
         k_ranges = _contiguous_ranges(_K_LENS)
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
         q, k, v, out, lse, do, kwargs = self._inputs(
             num_head=8,
             num_head_kv=2,
             d=d,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            mask_types=attn_type_map,
+            mask_types=mask_types,
             seed=self.seed + d + len(variant),
         )
         num_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -703,7 +701,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out, dq - dq_init, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -716,7 +714,7 @@ class TestFFAPackGqaBwd(DistTestBase):
         num_head, num_head_kv, pack_factor, expected = _FOLD_CASES[fold_case]
         q_ranges = _contiguous_ranges(_Q_LENS)
         k_ranges = _contiguous_ranges(_K_LENS)
-        attn_type_map = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
+        mask_types = [_MASK_CYCLE[i % 4] for i in range(len(_Q_LENS))]
         device, dtype = self.device, torch.bfloat16
         total_q = max(end for _, end in q_ranges)
         total_k = max(end for _, end in k_ranges)
@@ -735,9 +733,7 @@ class TestFFAPackGqaBwd(DistTestBase):
                 v,
                 q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
                 k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-                attn_type_map=torch.tensor(
-                    attn_type_map, device=device, dtype=torch.int32
-                ),
+                mask_types=torch.tensor(mask_types, device=device, dtype=torch.int32),
                 max_seqlen_q=max(end - start for start, end in q_ranges),
                 max_seqlen_k=max(end - start for start, end in k_ranges),
                 sink=sink,
@@ -774,7 +770,7 @@ class TestFFAPackGqaBwd(DistTestBase):
             actual=AttnTensors(out.detach(), dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 

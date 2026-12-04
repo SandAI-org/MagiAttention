@@ -24,12 +24,12 @@ from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
 from magi_attention.utils.arch import is_hopper
 
 
-def _make_mask(q_ranges, k_ranges, attn_type_map, total_q, total_k):
-    """Build a full attention mask from ranges + attn_type_map for reference computation."""
+def _make_mask(q_ranges, k_ranges, mask_types, total_q, total_k):
+    """Build a full attention mask from ranges + mask_types for reference computation."""
     mask = torch.zeros(total_q, total_k, dtype=torch.bool, device="cuda")
     qa = torch.arange(total_q, device="cuda").unsqueeze(1)
     ka = torch.arange(total_k, device="cuda").unsqueeze(0)
-    for (q0, q1), (k0, k1), atype in zip(q_ranges, k_ranges, attn_type_map):
+    for (q0, q1), (k0, k1), atype in zip(q_ranges, k_ranges, mask_types):
         in_q = (qa >= q0) & (qa < q1)
         in_k = (ka >= k0) & (ka < k1)
         rect = in_q & in_k
@@ -131,7 +131,7 @@ class TestRangeMergeBwdLoopK(DistTestBase):
             v,
             q_ranges=qr,
             k_ranges=kr,
-            attn_type_map=am,
+            mask_types=am,
             range_merge=True,
             swap_bwd_qk_loop=True,
         )

@@ -33,7 +33,6 @@ from magi_attention.common.enum import (
     MagiAttentionKernelBackend,
     SinkGradReduceOp,
 )
-from magi_attention.kernel.ffa import resolve_ffa_backend
 from magi_attention.meta.collection import CalcMeta, CommMeta
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.utils import is_same_process_group, nvtx
@@ -44,7 +43,12 @@ from .fa4 import fa4_bwd, fa4_fwd
 from .flex_flash_attn import _flex_flash_attn_backward, _flex_flash_attn_forward
 from .sdpa import sdpa_bwd, sdpa_fwd
 from .sdpa_online import sdpa_online_bwd, sdpa_online_fwd
-from .utils import calc_lse_sink_compiled, correct_attn_out_lse, sink_bwd_compiled
+from .utils import (
+    calc_lse_sink_compiled,
+    correct_attn_out_lse,
+    resolve_ffa_backend,
+    sink_bwd_compiled,
+)
 
 if TYPE_CHECKING:
     from magi_attention.magi_attn_ext import KernelBarrier
@@ -1361,6 +1365,12 @@ class DistAttnRuntime:
                 ffa_backend = self.ffa_backend
                 use_fused_dkv = ffa_backend.prefers_fused_dkv_buffer
                 use_range_bounds = ffa_backend.uses_range_width_bounds
+                cat_gqa = env.general.is_cat_gqa_enable()
+                bwd_pack_factor = (
+                    env.general.bwd_pack_factor()
+                    if ffa_backend.supports_bwd_pack_factor
+                    else 1
+                )
                 grad_dtype = self.hp_dtype
                 partial_dk = partial_dv = None
                 if use_fused_dkv:
@@ -1416,17 +1426,16 @@ class DistAttnRuntime:
                         and attn_arg.bwd_args_q_sorted
                     ),
                     disable_bwd_dkv_atomic_reduction=(
-                        attn_arg.disable_bwd_dkv_atomic_reduction
+                        attn_arg.bwd_ranges_allow_direct_dkv
+                        and (cat_gqa or bwd_pack_factor > 1)
                     ),
                     native_range_merge=env.general.is_range_merge_enable(),
                     dq_type=grad_dtype,
                     dk_type=grad_dtype,
                     dv_type=grad_dtype,
                     sm_margin=self.bwd_sm_margin,
-                    cat_gqa=env.general.is_cat_gqa_enable(),
-                    bwd_pack_factor=env.general.bwd_pack_factor()
-                    if ffa_backend.supports_bwd_pack_factor
-                    else 1,
+                    cat_gqa=cat_gqa,
+                    bwd_pack_factor=bwd_pack_factor,
                     ffa_backend=ffa_backend,
                 )
                 if not use_fused_dkv:

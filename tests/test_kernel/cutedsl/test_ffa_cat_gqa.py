@@ -104,7 +104,7 @@ class TestFFACatGqa(DistTestBase):
                 q,
                 k,
                 v,
-                attn_type_map=MT_MAP.causal,
+                mask_types=MT_MAP.causal,
                 deterministic=True,
                 cat_gqa=cat_gqa,
             )
@@ -147,7 +147,7 @@ class TestFFACatGqa(DistTestBase):
                 ),
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=[MT_MAP.causal] * batch,
+                mask_types=[MT_MAP.causal] * batch,
                 test_case=f"{test_case}[{cat_gqa=}]",
             )
 
@@ -158,7 +158,7 @@ class TestFFACatGqa(DistTestBase):
     def _ranges_inputs(self, nheads_kv: int, d: int, seed: int):
         """24 tile-unaligned segments of full / causal / inv-causal relations."""
         nseg, seqlen, nheads = 24, 320, 8
-        attn_type_map = [MT_MAP.full, MT_MAP.causal, MT_MAP.inv_causal] * (nseg // 3)
+        mask_types = [MT_MAP.full, MT_MAP.causal, MT_MAP.inv_causal] * (nseg // 3)
         torch.random.manual_seed(seed)
         dtype, device = torch.bfloat16, self.device
         q = torch.randn(nseg * seqlen, nheads, d, device=device, dtype=dtype)
@@ -172,11 +172,11 @@ class TestFFACatGqa(DistTestBase):
             max_seqlen_q=seqlen,
             max_seqlen_k=seqlen,
         )
-        mask = torch.tensor(attn_type_map, device=device, dtype=torch.int32)
-        out, meta = flex_flash_attn_func(q, k, v, attn_type_map=mask, **kwargs)
+        mask = torch.tensor(mask_types, device=device, dtype=torch.int32)
+        out, meta = flex_flash_attn_func(q, k, v, mask_types=mask, **kwargs)
         kwargs["mask_types"] = mask
         do = torch.randn_like(out)
-        return q, k, v, out.to(dtype), meta.lse, do, ranges, attn_type_map, kwargs
+        return q, k, v, out.to(dtype), meta.lse, do, ranges, mask_types, kwargs
 
     @with_run_in_mp
     @parameterize("mha_type", ["gqa", "mqa"])
@@ -190,7 +190,7 @@ class TestFFACatGqa(DistTestBase):
         and the persistent loop carries pipeline phases and ``tile_done``
         across tiles."""
         nheads_kv = {"gqa": 2, "mqa": 1}[mha_type]
-        q, k, v, out, lse, do, ranges, attn_type_map, kwargs = self._ranges_inputs(
+        q, k, v, out, lse, do, ranges, mask_types, kwargs = self._ranges_inputs(
             nheads_kv, d, self.seed + d + int(few_ctas) + int(direct) + nheads_kv
         )
         num_sm = torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -246,7 +246,7 @@ class TestFFACatGqa(DistTestBase):
                 actual=AttnTensors(out, *grads),
                 q_ranges=ranges,
                 k_ranges=ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 test_case=f"{test_case}[{cat_gqa=}]",
             )
 
@@ -263,7 +263,7 @@ class TestFFACatGqa(DistTestBase):
         relation_ids = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (2, 0)]
         q_ranges = [list(q_groups[qi]) for qi, _ in relation_ids]
         k_ranges = [list(k_groups[ki]) for _, ki in relation_ids]
-        attn_type_map = [
+        mask_types = [
             MT_MAP.bi_causal,
             MT_MAP.causal,
             MT_MAP.full,
@@ -285,9 +285,7 @@ class TestFFACatGqa(DistTestBase):
                 v,
                 q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
                 k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-                attn_type_map=torch.tensor(
-                    attn_type_map, device=device, dtype=torch.int32
-                ),
+                mask_types=torch.tensor(mask_types, device=device, dtype=torch.int32),
                 max_seqlen_q=257,
                 max_seqlen_k=257,
                 disable_fwd_atomic_reduction=True,
@@ -311,7 +309,7 @@ class TestFFACatGqa(DistTestBase):
             actual=AttnTensors(out.detach(), *grads),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 

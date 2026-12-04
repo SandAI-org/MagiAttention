@@ -71,6 +71,7 @@ from .cutedsl_utils import (
     cvt_pack,
     fence_acq_rel_gpu,
     fmax_f32,
+    get_device_capacity,
     ld_global_b32_pred,
     ld_global_cg_v2_f32,
     ld_global_cg_v4_f32,
@@ -1233,7 +1234,7 @@ def ffa_fwd_sm120_index(
     compile_key = (
         dtype,
         group,
-        torch.cuda.get_device_capability(q.device),
+        get_device_capacity(q.device),
         magiattn_cutedsl.is_ffa_debug_mode_enabled(),
         ids_all_valid,
         stream_k,

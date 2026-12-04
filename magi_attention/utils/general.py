@@ -1002,7 +1002,7 @@ def make_slice_mask_from_ffa_attn_type(
 def make_attn_mask_from_ffa_args(
     q_ranges: "AttnRanges",
     k_ranges: "AttnRanges",
-    attn_type_map: list[int],
+    mask_types: list[int],
     total_seqlen_q: int,
     total_seqlen_k: int,
     device: str | int = "cuda",
@@ -1012,7 +1012,7 @@ def make_attn_mask_from_ffa_args(
     Args:
         q_ranges (AttnRanges): the query ranges
         k_ranges (AttnRanges): the key ranges
-        attn_type_map (list[int]): the mask type list
+        mask_types (list[int]): the mask type list
         total_seqlen_q (int): the total seqlen of query
         total_seqlen_k (int): the total seqlen of key
         device (str | int, optional): the device of the mask tensor.
@@ -1028,7 +1028,7 @@ def make_attn_mask_from_ffa_args(
         device=device,
     )
 
-    for q_range, k_range, attn_type_idx in zip(q_ranges, k_ranges, attn_type_map):
+    for q_range, k_range, attn_type_idx in zip(q_ranges, k_ranges, mask_types):
         slice_mask = make_slice_mask_from_ffa_attn_type(
             seqlen_q=q_range.seqlen,
             seqlen_k=k_range.seqlen,

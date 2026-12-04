@@ -29,6 +29,7 @@ from magi_attention.functional.dist_attn_runtime import DistAttnRuntime
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.testing import assert_equal, parameterize
 from magi_attention.testing.utils import switch_env
+from magi_attention.utils.arch import is_blackwell, is_sm
 
 
 class TestRuntimeForwardChecks(TestCase):
@@ -256,8 +257,6 @@ class TestCheckFlagComb(unittest.TestCase):
     a dist-attn runtime is built; no device work."""
 
     _BASE_FLAGS = {
-        "MAGI_ATTENTION_SDPA_BACKEND": "0",
-        "MAGI_ATTENTION_FA4_BACKEND": "0",
         "MAGI_ATTENTION_DETERMINISTIC_MODE": "0",
         "MAGI_ATTENTION_HIERARCHICAL_COMM": "0",
         "MAGI_ATTENTION_NATIVE_GRPCOLL": "0",
@@ -280,10 +279,8 @@ class TestCheckFlagComb(unittest.TestCase):
                 check_flag_comb()
 
     def test_bwd_pack_factor_rejects_cat_gqa(self):
-        if not torch.cuda.is_available() or torch.cuda.get_device_capability()[
-            0
-        ] not in (10, 11):
-            self.skipTest("Distributed range CuTeDSL requires SM100/SM110")
+        if not torch.cuda.is_available() or not (is_blackwell() or is_sm(110)):
+            self.skipTest("Distributed range CuTeDSL requires SM100/SM103/SM110")
         flags = {
             **self._BASE_FLAGS,
             "MAGI_ATTENTION_KERNEL_BACKEND": "ffa",

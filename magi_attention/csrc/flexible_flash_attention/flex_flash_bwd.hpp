@@ -95,7 +95,7 @@ std::tuple<Flash_bwd_params, at::Tensor, at::Tensor, at::Tensor, at::Tensor> pre
     const at::Tensor& softmax_lse,
     std::optional<const at::Tensor>& q_ranges_,
     std::optional<const at::Tensor>& k_ranges_,
-    std::optional<const at::Tensor>& attn_type_map_,
+    std::optional<const at::Tensor>& mask_types_,
     std::optional<const at::Tensor>& merge_k_ranges_,
     std::optional<const at::Tensor>& bwd_kq_map_,
     std::optional<const at::Tensor>& bwd_unique_count_,
@@ -169,15 +169,15 @@ std::tuple<Flash_bwd_params, at::Tensor, at::Tensor, at::Tensor, at::Tensor> pre
     CHECK_CONTIGUOUS(k_ranges);
   }
 
-  // Init attn_type_map
-  at::Tensor attn_type_map;
-  bool const has_attn_type_map = attn_type_map_.has_value();
-  if (has_attn_type_map) {
-    attn_type_map = attn_type_map_.value();
-    TORCH_CHECK(attn_type_map.dtype() == torch::kInt32);
-    CHECK_DEVICE(attn_type_map);
-    CHECK_SHAPE(attn_type_map, batch_size);
-    CHECK_CONTIGUOUS(attn_type_map);
+  // Init mask_types
+  at::Tensor mask_types;
+  bool const has_mask_types = mask_types_.has_value();
+  if (has_mask_types) {
+    mask_types = mask_types_.value();
+    TORCH_CHECK(mask_types.dtype() == torch::kInt32);
+    CHECK_DEVICE(mask_types);
+    CHECK_SHAPE(mask_types, batch_size);
+    CHECK_CONTIGUOUS(mask_types);
   }
 
   // Transfer sink_layout
@@ -452,7 +452,7 @@ std::tuple<Flash_bwd_params, at::Tensor, at::Tensor, at::Tensor, at::Tensor> pre
       dsink_reduce_cnt, // workspace tensors
       /*q_ranges=*/has_index_sparse ? nullptr : q_ranges.data_ptr(),
       /*k_ranges=*/has_index_sparse ? nullptr : k_ranges.data_ptr(),
-      /*attn_type_map=*/has_attn_type_map ? attn_type_map.data_ptr() : nullptr,
+      /*mask_types=*/has_mask_types ? mask_types.data_ptr() : nullptr,
       /*merge_batch_size=*/merge_batch_size,
       /*merge_k_ranges=*/has_merge_k_ranges ? merge_k_ranges.data_ptr() : nullptr,
       /*bwd_kq_map=*/has_bwd_kq_map ? bwd_kq_map.data_ptr() : nullptr,

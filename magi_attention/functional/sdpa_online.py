@@ -70,7 +70,7 @@ def _make_block_attn_bias(
     mask = torch.zeros((bq_len, bk_len), dtype=torch.bool, device=device)
 
     for q_range, k_range, attn_type_idx in zip(
-        attn_arg.q_ranges, attn_arg.k_ranges, attn_arg.attn_type_map
+        attn_arg.q_ranges, attn_arg.k_ranges, attn_arg.mask_types
     ):
         qr_s, qr_e = q_range.start, q_range.end
         kr_s, kr_e = k_range.start, k_range.end
@@ -302,7 +302,7 @@ def sdpa_online_bwd(
     attn_mask = make_attn_mask_from_ffa_args(
         q_ranges=attn_arg.q_ranges_bwd,
         k_ranges=attn_arg.k_ranges_bwd,
-        attn_type_map=attn_arg.attn_type_map_bwd,
+        mask_types=attn_arg.bwd_mask_types,
         total_seqlen_q=q.shape[-2],
         total_seqlen_k=k.shape[-2],
         device=torch.cuda.current_device(),

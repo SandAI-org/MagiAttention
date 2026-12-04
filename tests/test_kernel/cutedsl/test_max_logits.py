@@ -103,7 +103,7 @@ class TestMaxLogits(TestCase):
             v,
             q_ranges=to_ranges_tensor(q_ranges, self.device),
             k_ranges=to_ranges_tensor(k_ranges, self.device),
-            attn_type_map=MT_MAP.full,
+            mask_types=MT_MAP.full,
             max_seqlen_q=max(Q_GROUP_LENGTHS),
             max_seqlen_k=max(K_GROUP_LENGTHS),
             softmax_scale=SCALE,

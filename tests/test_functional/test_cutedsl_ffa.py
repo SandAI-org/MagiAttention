@@ -177,7 +177,7 @@ def _make_attn_arg(
         return AttnArg(
             q_ranges=AttnRanges.from_ranges(q_rows),
             k_ranges=AttnRanges.from_ranges(k_rows),
-            attn_type_map=[0] * len(q_rows),
+            mask_types=[0] * len(q_rows),
         )
 
 
@@ -204,8 +204,6 @@ def _fold_env(
         "MAGI_ATTENTION_FFA_BACKEND": backend
         if backend in ("cutedsl", "cutlass")
         else "auto",
-        "MAGI_ATTENTION_SDPA_BACKEND": "0",
-        "MAGI_ATTENTION_FA4_BACKEND": "0",
         "MAGI_ATTENTION_CATGQA": "1" if cat_gqa else "0",
         BWD_PACK_FACTOR_ENV: str(pack_factor),
         RANGE_MERGE_ENV: "1" if range_merge else "0",
@@ -526,7 +524,7 @@ class TestCutedslBwdPackFactor(_DistRuntimeTestCase):
             attn_arg = AttnArg(
                 q_ranges=AttnRanges.from_ranges(rows),
                 k_ranges=AttnRanges.from_ranges(rows),
-                attn_type_map=[0] * len(rows),
+                mask_types=[0] * len(rows),
             )
             out, meta = self.launch_fwd(q=q, k=k, v=v, attn_arg=attn_arg)
             assert meta.lse is not None

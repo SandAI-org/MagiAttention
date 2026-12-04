@@ -37,6 +37,7 @@ from magi_attention.testing.precision import (
     extract_mismatch_threshold,
 )
 from magi_attention.utils import make_attn_mask_from_ffa_args
+from magi_attention.utils.arch import get_dev_cap_num, is_hopper
 
 # isort: split
 try:
@@ -71,7 +72,7 @@ from magi_attn_extensions.fa4_interface_with_sink import (
     fa4_varlen_func_with_sink,
 )
 
-DEVICE_CAPABILITY = torch.cuda.get_device_capability()[0]
+DEVICE_CAPABILITY = get_dev_cap_num() if torch.cuda.is_available() else 0
 
 
 def _sink_grad_atol(
@@ -136,7 +137,7 @@ class TestFAInterfaceWithSink(TestCase):
     @parameterize("dtype", [torch.float16, torch.bfloat16])
     @parameterize("causal", [False, True])
     @unittest.skipIf(
-        DEVICE_CAPABILITY < 8,
+        DEVICE_CAPABILITY < 80,
         "FA2 requires SM80+ (compute capability >= 8)",
     )
     def test_fa2_interface_with_sink(
@@ -182,10 +183,10 @@ class TestFAInterfaceWithSink(TestCase):
 
         # construct mask
         cu_seqlens_q, cu_seqlens_k = infer_varlen_mask_from_batch(b, sq)
-        q_ranges, k_ranges, attn_type_map, *rest = infer_attn_mask_from_cu_seqlens(
+        q_ranges, k_ranges, mask_types, *rest = infer_attn_mask_from_cu_seqlens(
             cu_seqlens_q, cu_seqlens_k, causal=causal
         )
-        attn_type_map = [t.to_int_type() for t in attn_type_map]
+        mask_types = [t.to_int_type() for t in mask_types]
 
         # run FA2 with sink
         match mode:
@@ -326,7 +327,7 @@ class TestFAInterfaceWithSink(TestCase):
         self.assert_close_to_torch_ref(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=b * sq,
             total_seqlen_k=b * sk,
             total_q=q,
@@ -348,10 +349,7 @@ class TestFAInterfaceWithSink(TestCase):
             ),
         )
 
-    @unittest.skipIf(
-        DEVICE_CAPABILITY != 9,
-        "FA3 requires SM90 (compute capability == 9)",
-    )
+    @unittest.skipUnless(DEVICE_CAPABILITY and is_hopper(), "FA3 requires Hopper")
     @parameterize("mode", ["batch", "varlen", "qkvpacked"])
     @parameterize("sink_layout", ["sh", "ssh"])  # ["sh", "ssh", "shd"])
     @parameterize(
@@ -422,10 +420,10 @@ class TestFAInterfaceWithSink(TestCase):
 
         # construct mask
         cu_seqlens_q, cu_seqlens_k = infer_varlen_mask_from_batch(b, sq)
-        q_ranges, k_ranges, attn_type_map, *rest = infer_attn_mask_from_cu_seqlens(
+        q_ranges, k_ranges, mask_types, *rest = infer_attn_mask_from_cu_seqlens(
             cu_seqlens_q, cu_seqlens_k, causal=causal
         )
-        attn_type_map = [t.to_int_type() for t in attn_type_map]
+        mask_types = [t.to_int_type() for t in mask_types]
 
         # run FA3 with sink
         match mode:
@@ -505,7 +503,7 @@ class TestFAInterfaceWithSink(TestCase):
         self.assert_close_to_torch_ref(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=b * sq,
             total_seqlen_k=b * sk,
             total_q=q,
@@ -528,7 +526,7 @@ class TestFAInterfaceWithSink(TestCase):
         )
 
     @unittest.skipIf(
-        DEVICE_CAPABILITY < 10,
+        DEVICE_CAPABILITY < 100,
         "FA4 requires SM100+ (compute capability >= 10)",
     )
     @parameterize("mode", ["batch", "varlen"])
@@ -605,10 +603,10 @@ class TestFAInterfaceWithSink(TestCase):
 
         # construct mask
         cu_seqlens_q, cu_seqlens_k = infer_varlen_mask_from_batch(b, sq)
-        q_ranges, k_ranges, attn_type_map, *rest = infer_attn_mask_from_cu_seqlens(
+        q_ranges, k_ranges, mask_types, *rest = infer_attn_mask_from_cu_seqlens(
             cu_seqlens_q, cu_seqlens_k, causal=causal
         )
-        attn_type_map = [t.to_int_type() for t in attn_type_map]
+        mask_types = [t.to_int_type() for t in mask_types]
 
         # run FA4 with sink
         match mode:
@@ -685,7 +683,7 @@ class TestFAInterfaceWithSink(TestCase):
         self.assert_close_to_torch_ref(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=b * sq,
             total_seqlen_k=b * sk,
             total_q=q,
@@ -713,7 +711,7 @@ class TestFAInterfaceWithSink(TestCase):
         self,
         q_ranges: AttnRanges,
         k_ranges: AttnRanges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         total_seqlen_q: int,
         total_seqlen_k: int,
         total_q: torch.Tensor,
@@ -778,7 +776,7 @@ class TestFAInterfaceWithSink(TestCase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=total_seqlen_q,
             total_seqlen_k=total_seqlen_k,
             device=self.device,

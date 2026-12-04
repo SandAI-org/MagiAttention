@@ -789,7 +789,7 @@ struct CollectiveMainloopBwdSm90 {
     float const softcap_val;
     int2 const* const q_ranges;
     int2 const* const k_ranges;
-    int const* const attn_type_map = nullptr;
+    int const* const mask_types = nullptr;
     int const* const cu_batches = nullptr;
     int* dq_determin_conflict_state;
     int* dq_determin_range_locks;
@@ -835,7 +835,7 @@ struct CollectiveMainloopBwdSm90 {
     int2 const* const q_ranges;
     int2 const* const k_ranges;
     int const n_block_max_num;
-    int const* const attn_type_map = nullptr;
+    int const* const mask_types = nullptr;
     int const* const cu_batches = nullptr;
     /* deterministic */
     int* dq_determin_conflict_state;
@@ -1066,7 +1066,7 @@ struct CollectiveMainloopBwdSm90 {
         /*q_ranges=*/args.q_ranges,
         /*k_ranges=*/args.k_ranges,
         /*n_block_max_num=*/!BwdInnerLoopK ? cute::ceil_div(get<0>(args.shape_KVdKdV), kBlockN) : cute::ceil_div(get<0>(args.shape_QdOdQ), kBlockM),
-        /*attn_type_map=*/args.attn_type_map,
+        /*mask_types=*/args.mask_types,
         /*cu_batches=*/args.cu_batches,
         /*dq_determin_conflict_state=*/args.dq_determin_conflict_state,
         /*dq_determin_range_locks=*/args.dq_determin_range_locks,

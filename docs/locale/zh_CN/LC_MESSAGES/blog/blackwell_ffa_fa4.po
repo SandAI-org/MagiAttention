@@ -100,10 +100,10 @@ msgstr "启用"
 #: ../../source/blog/blackwell_ffa_fa4.md:30
 msgid ""
 "To enable `FFA_FA4` backend on `Blackwell` GPUs, users can simply set the "
-"environment variable `export MAGI_ATTENTION_FA4_BACKEND=1`."
+"environment variable `export MAGI_ATTENTION_KERNEL_BACKEND=fa4`."
 msgstr ""
 "要在 `Blackwell` GPU 上启用 `FFA_FA4` 后端，用户只需设置环境变量 `export "
-"MAGI_ATTENTION_FA4_BACKEND=1`。"
+"MAGI_ATTENTION_KERNEL_BACKEND=fa4`。"
 
 #: ../../source/blog/blackwell_ffa_fa4.md:32
 msgid "Pre-Compilation"

@@ -131,7 +131,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
         q, k, v = make_qkv(tokens, tokens, heads, DTYPE, self.device)
         sink = make_sink(num_sinks, heads.num_heads_q, self.device)
 
-        out, meta = flex_flash_attn_func(q, k, v, attn_type_map=mask_type, sink=sink)
+        out, meta = flex_flash_attn_func(q, k, v, mask_types=mask_type, sink=sink)
         do = torch.randn_like(out)
         dq, dk, dv, dsink = torch.autograd.grad(out, (q, k, v, sink), do)
         self.assertEqual(dsink.dtype, sink.dtype)
@@ -162,7 +162,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
             ),
             q_ranges=ranges_from_lengths([DENSE_SEQLEN] * DENSE_BATCH_SIZE),
             k_ranges=ranges_from_lengths([DENSE_SEQLEN] * DENSE_BATCH_SIZE),
-            attn_type_map=[mask_type] * DENSE_BATCH_SIZE,
+            mask_types=[mask_type] * DENSE_BATCH_SIZE,
             test_case=test_case,
         )
 
@@ -188,7 +188,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
             v,
             q_ranges=to_ranges_tensor(geometry.q_ranges, self.device),
             k_ranges=to_ranges_tensor(geometry.k_ranges, self.device),
-            attn_type_map=MT_MAP.full,
+            mask_types=MT_MAP.full,
             max_seqlen_q=max(end - start for start, end in geometry.q_ranges),
             max_seqlen_k=max(end - start for start, end in geometry.k_ranges),
             disable_fwd_atomic_reduction=geometry.disable_fwd_atomic_reduction,
@@ -214,7 +214,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=geometry.q_ranges,
             k_ranges=geometry.k_ranges,
-            attn_type_map=[MT_MAP.full] * len(geometry.q_ranges),
+            mask_types=[MT_MAP.full] * len(geometry.q_ranges),
             test_case=test_case,
         )
 

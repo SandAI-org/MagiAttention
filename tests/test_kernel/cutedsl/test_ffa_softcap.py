@@ -97,7 +97,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         grads: tuple[torch.Tensor, ...],
         q_ranges: list[list[int]],
         k_ranges: list[list[int]],
-        attn_type_map: list[int],
+        mask_types: list[int],
         test_case: str,
         sink: torch.Tensor | None = None,
         lse: torch.Tensor | None = None,
@@ -117,7 +117,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             actual=AttnTensors(out, dq, dk, dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
             sink=sink,
             softcap=softcap,
@@ -131,7 +131,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
                 sink=sink,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 softcap=softcap,
                 softmax_scale=softmax_scale,
             )
@@ -188,9 +188,9 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         self._log_ran(test_case)
 
         out, _, do, grads, built = self._fwd_bwd(
-            q, k, v, _SOFTCAP, attn_type_map=mask_type
+            q, k, v, _SOFTCAP, mask_types=mask_type
         )
-        _, _, _, _, built_plain = self._fwd_bwd(q, k, v, 0.0, attn_type_map=mask_type)
+        _, _, _, _, built_plain = self._fwd_bwd(q, k, v, 0.0, mask_types=mask_type)
         self._assert_native(built, test_case)
         for direction in ("fwd", "bwd"):
             self.assertEqual(
@@ -214,14 +214,14 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=tuple(thd(g) for g in grads),
             q_ranges=ranges,
             k_ranges=ranges,
-            attn_type_map=[mask_type] * batch,
+            mask_types=[mask_type] * batch,
             test_case=test_case,
         )
 
     def _ranges_inputs(self, nheads_kv: int, d: int, seed: int):
         """8 tile-unaligned relations cycling over the four mask types."""
         nrel, seqlen_q, seqlen_k, nheads = 8, 300, 520, 8
-        attn_type_map = [
+        mask_types = [
             MT_MAP.full,
             MT_MAP.causal,
             MT_MAP.inv_causal,
@@ -237,16 +237,16 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         kwargs = dict(
             q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-            attn_type_map=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
+            mask_types=torch.tensor(mask_types, device=device, dtype=torch.int32),
             max_seqlen_q=seqlen_q,
             max_seqlen_k=seqlen_k,
         )
-        return q, k, v, q_ranges, k_ranges, attn_type_map, kwargs
+        return q, k, v, q_ranges, k_ranges, mask_types, kwargs
 
     @with_run_in_mp
     def test_ranges_direct_store(self):
         """Direct stores support native softcap with per-range mask types."""
-        q, k, v, q_ranges, k_ranges, attn_type_map, kwargs = self._ranges_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types, kwargs = self._ranges_inputs(
             8, 64, self.seed
         )
         test_case = "[test_ranges_direct_store]"
@@ -270,14 +270,14 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=grads,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
     @with_run_in_mp
     def test_ranges_gqa_packed_fwd_cat_gqa_bwd(self):
         """GQA ranges with the packed atomic fwd and the CatGQA bwd."""
-        q, k, v, q_ranges, k_ranges, attn_type_map, kwargs = self._ranges_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types, kwargs = self._ranges_inputs(
             2, 64, self.seed
         )
         test_case = "[test_ranges_gqa_packed_fwd_cat_gqa_bwd]"
@@ -300,7 +300,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=grads,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -310,7 +310,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         """GQA ranges with the packed bwd: every q head of a kv head shares
         one Q tile (pack factor 4), or two packed groups share it one after
         another in the head loop (pack factor 2)."""
-        q, k, v, q_ranges, k_ranges, attn_type_map, kwargs = self._ranges_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types, kwargs = self._ranges_inputs(
             2, 128, self.seed + pack_factor
         )
         qhead_per_kvhead = q.shape[1] // k.shape[1]
@@ -335,7 +335,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=grads,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 
@@ -374,15 +374,15 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         v = torch.randn_like(k)
         q_ranges = [r[0] for r in relations]
         k_ranges = [r[1] for r in relations]
-        attn_type_map = [r[2] for r in relations]
+        mask_types = [r[2] for r in relations]
         kwargs = dict(
             q_ranges=torch.tensor(q_ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(k_ranges, device=device, dtype=torch.int32),
-            attn_type_map=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
+            mask_types=torch.tensor(mask_types, device=device, dtype=torch.int32),
             max_seqlen_q=256,
             max_seqlen_k=300,
         )
-        return q, k, v, q_ranges, k_ranges, attn_type_map, kwargs
+        return q, k, v, q_ranges, k_ranges, mask_types, kwargs
 
     @with_run_in_mp
     @parameterize("path", ["atomic", "merge_cat_gqa"])
@@ -391,7 +391,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         group (RangeMerge fwd Q groups and bwd K groups, with CatGQA), incl.
         a relation without any pair: the capped partials merge to the
         reference, i.e. the cap applies per score, not to the merged result."""
-        q, k, v, q_ranges, k_ranges, attn_type_map, kwargs = self._overlap_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types, kwargs = self._overlap_inputs(
             2, 128, self.seed, holes=path == "atomic"
         )
         if path == "merge_cat_gqa":
@@ -423,7 +423,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=grads,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
             lse=meta.lse,
         )
@@ -433,7 +433,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         """The cap is a runtime scalar: one fwd and one bwd kernel serve
         several cap values (and a non-default softmax_scale) in turn, each
         matching its reference, incl. returning to the first value."""
-        q, k, v, q_ranges, k_ranges, attn_type_map, kwargs = self._overlap_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types, kwargs = self._overlap_inputs(
             2, 128, self.seed, holes=False
         )
         softmax_scale = 0.07
@@ -456,7 +456,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
                     grads=grads,
                     q_ranges=q_ranges,
                     k_ranges=k_ranges,
-                    attn_type_map=attn_type_map,
+                    mask_types=mask_types,
                     test_case=f"{test_case}[{softcap=}]",
                     lse=meta.lse,
                     softcap=softcap,
@@ -482,11 +482,11 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         k[..., 0] = (u * _SOFTCAP / softmax_scale)[:, None].to(dtype)
         v = torch.randn_like(k)
         ranges = [[i * seqlen, (i + 1) * seqlen] for i in range(nrel)]
-        attn_type_map = [MT_MAP.full, MT_MAP.causal] * (nrel // 2)
+        mask_types = [MT_MAP.full, MT_MAP.causal] * (nrel // 2)
         kwargs = dict(
             q_ranges=torch.tensor(ranges, device=device, dtype=torch.int32),
             k_ranges=torch.tensor(ranges, device=device, dtype=torch.int32),
-            attn_type_map=torch.tensor(attn_type_map, device=device, dtype=torch.int32),
+            mask_types=torch.tensor(mask_types, device=device, dtype=torch.int32),
             max_seqlen_q=seqlen,
             max_seqlen_k=seqlen,
             softmax_scale=softmax_scale,
@@ -504,7 +504,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=grads,
             q_ranges=ranges,
             k_ranges=ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
             lse=meta.lse,
             softmax_scale=softmax_scale,
@@ -515,7 +515,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
         """Atomic fwd with a sink on the overlap inputs: rows outside every q
         range and rows of a relation without any pair hold only the sink;
         O, LSE, dQ/dK/dV and dsink match the reference."""
-        q, k, v, q_ranges, k_ranges, attn_type_map, kwargs = self._overlap_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types, kwargs = self._overlap_inputs(
             2, 128, self.seed + 7, holes=True
         )
         sink = torch.randn(3, q.shape[1], device=q.device, dtype=torch.float32)
@@ -535,7 +535,7 @@ class TestFFASoftcap(CuteDSLDistTestBase):
             grads=grads,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
             sink=sink,
             lse=meta.lse,

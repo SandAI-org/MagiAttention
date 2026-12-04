@@ -213,7 +213,7 @@ class TestRefAttnFunc(DistTestBase):
         head_dim: int,
         q_ranges: AttnRanges,
         k_ranges: AttnRanges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         sink_layout: AttnSinkLayout,
         return_max_logits: bool,
         test_case: str,
@@ -270,7 +270,7 @@ class TestRefAttnFunc(DistTestBase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=seqlen_q,
             total_seqlen_k=seqlen_kv,
             device=self.device,
@@ -354,7 +354,7 @@ class TestRefAttnFunc(DistTestBase):
                         [0, 2048],
                     ]
                 ),
-                "attn_type_map": [0],
+                "mask_types": [0],
             },
             {
                 "name": "varlen_full_1k",
@@ -389,7 +389,7 @@ class TestRefAttnFunc(DistTestBase):
                         [1023, 1024],
                     ]
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "block_causal_2k",
@@ -418,7 +418,7 @@ class TestRefAttnFunc(DistTestBase):
                         [0, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "varlen_block_causal_2k",
@@ -447,7 +447,7 @@ class TestRefAttnFunc(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "sparse_attn_2k",
@@ -488,7 +488,7 @@ class TestRefAttnFunc(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "varlen_block_causal_2k_with_disjoint_ranges",
@@ -513,7 +513,7 @@ class TestRefAttnFunc(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "sparse_attn_2k_with_disjoint_ranges",
@@ -552,7 +552,7 @@ class TestRefAttnFunc(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "sparse_attn_2k_with_same_k_ranges",
@@ -591,7 +591,7 @@ class TestRefAttnFunc(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
         ],
     )
@@ -624,13 +624,13 @@ class TestRefAttnFunc(DistTestBase):
             },
         ],
     )
-    @parameterize("random_attn_type_map", [False, True])
+    @parameterize("random_mask_types", [False, True])
     @parameterize("return_max_logits", [False, True])
     def test_ref_attn_func(
         self,
         attn_mask_config: dict[str, Any],
         model_config: dict[str, Any],
-        random_attn_type_map: bool,
+        random_mask_types: bool,
         return_max_logits: bool,
     ):
         # extract config
@@ -639,25 +639,25 @@ class TestRefAttnFunc(DistTestBase):
         sink_layout: AttnSinkLayout = attn_mask_config.get("sink_layout", "sh")
         q_ranges: AttnRanges = attn_mask_config["q_ranges"]
         k_ranges: AttnRanges = attn_mask_config["k_ranges"]
-        attn_type_map: list[int] = attn_mask_config["attn_type_map"]
+        mask_types: list[int] = attn_mask_config["mask_types"]
         num_heads_q = model_config["num_heads_q"]
         num_heads_kv = model_config["num_heads_kv"]
         head_dim = model_config["head_dim"]
-        assert len(q_ranges) == len(k_ranges) == len(attn_type_map), (
-            "q_ranges, k_ranges and attn_type_map should have the same length"
-            f", but got {len(q_ranges)=}, {len(k_ranges)=}, {len(attn_type_map)=}"
+        assert len(q_ranges) == len(k_ranges) == len(mask_types), (
+            "q_ranges, k_ranges and mask_types should have the same length"
+            f", but got {len(q_ranges)=}, {len(k_ranges)=}, {len(mask_types)=}"
         )
 
-        if random_attn_type_map:
+        if random_mask_types:
             # we now support attn type idx in {0, 1, 2, 3}
-            attn_type_map = torch.randint(0, 4, (len(attn_type_map),)).tolist()
+            mask_types = torch.randint(0, 4, (len(mask_types),)).tolist()
 
         test_case = (
             "[test_ref_attn_func]"
             f"[{attn_mask_config['name']}]"
             f"[{model_config['name']}]"
             f"[dtype={self.dtype}]"
-            f"[random_attn_type_map={random_attn_type_map}]"
+            f"[random_mask_types={random_mask_types}]"
             f"[has_sink={seqlen_sink > 0}]"
             f"[sink_layout={sink_layout}]"
             f"[return_max_logits={return_max_logits}]"
@@ -672,7 +672,7 @@ class TestRefAttnFunc(DistTestBase):
             head_dim=head_dim,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             sink_layout=sink_layout,
             return_max_logits=return_max_logits,
             test_case=test_case,

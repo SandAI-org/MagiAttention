@@ -91,11 +91,6 @@ Set this env variable to choose the attn kernel backend. Valid values are:
 - `sdpa_ol`: online (block-wise) SDPA implementation (for testing, lower memory than `sdpa`).
 - `fa4`: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs).
 
-```{note}
-This supersedes the legacy `MAGI_ATTENTION_SDPA_BACKEND=1` and `MAGI_ATTENTION_FA4_BACKEND=1`
-toggles, which are still supported but must NOT be set together with `MAGI_ATTENTION_KERNEL_BACKEND`.
-```
-
 **MAGI_ATTENTION_FFA_BACKEND**
 
 - **Defaults to:** `auto`
@@ -203,18 +198,6 @@ These switches disable specific operations in the backward kernel for performanc
 | `MAGI_ATTENTION_FFA_BWD_SKIP_DV_MMA` | `PerfDebugSkipDvMma` | Skip dV MMA |
 
 ---
-
-**MAGI_ATTENTION_FA4_BACKEND**
-
-- **Defaults to:** `0`
-- **Used by:** `magi_attention.env.general.kernel_backend`
-
-Toggle this env variable to `1` to switch the attn kernel backend from `FFA` to `FFA_FA4`, a monkey patch version of Flash-Attention 4, to temporarily support arbitrary mask on Blackwell GPUs.
-
-```{note}
-This is a legacy toggle kept for backward compatibility; prefer `MAGI_ATTENTION_KERNEL_BACKEND=fa4`.
-This is for now a workaround solution might be removed or updated in the future.
-```
 
 **MAGI_ATTENTION_NATIVE_GRPCOLL**
 
@@ -373,18 +356,6 @@ Toggle this env variable to `1` to enable many sanity check codes inside magi_at
 
 ```{note}
 This is only supposed to be used for testing or debugging, since the extra sanity-check overhead might be non-negligible.
-```
-
-**MAGI_ATTENTION_SDPA_BACKEND**
-
-- **Defaults to:** `0`
-- **Used by:** `magi_attention.env.general.kernel_backend`
-
-Toggle this env variable to `1` can switch the attn kernel backend from ffa to sdpa-math, to support higher precision like `fp32` or `fp64`.
-
-```{note}
-This is a legacy toggle kept for backward compatibility; prefer `MAGI_ATTENTION_KERNEL_BACKEND=sdpa`.
-This is only supposed to be used for testing or debugging, since the performance is not acceptable.
 ```
 
 **MAGI_ATTENTION_DETERMINISTIC_MODE**

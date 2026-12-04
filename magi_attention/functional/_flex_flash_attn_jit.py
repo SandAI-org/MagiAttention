@@ -25,6 +25,7 @@ from magi_attention.common.jit import env as jit_env
 from magi_attention.common.jit.core import JitSpec, gen_jit_spec
 from magi_attention.common.jit.utils import write_if_different
 from magi_attention.env.build import is_no_build_cache
+from magi_attention.utils.arch import get_dev_cap_num
 
 logger = logging.getLogger(__name__)
 
@@ -820,7 +821,7 @@ def get_ffa_jit_mod(
     _env_snapshot: tuple[tuple[str, str | None], ...] = (),
 ) -> Any:
     assert torch.cuda.is_available(), "CUDA is not available"
-    arch = torch.cuda.get_device_capability()
+    arch = divmod(get_dev_cap_num(None), 10)
     check_cuda_compute_capability(arch)
 
     logger.info(

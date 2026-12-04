@@ -76,9 +76,8 @@ class ENVVAR_CONFIG:
                 # turn it to `1` to flatten query head groups
                 # for better dynamic solver partitioning
                 "MAGI_ATTENTION_FLATTEN_HEAD_GROUPS": [0],
-                # --- MagiAttention blackwell --- #
-                # turn it to `1` to enable FA4 backend for Blackwell
-                "MAGI_ATTENTION_FA4_BACKEND": [0],
+                # Use "fa4" for the FlashAttention 4 backend.
+                "MAGI_ATTENTION_KERNEL_BACKEND": ["ffa"],
             },
             # optionally set the extended label for each envvar combination
             # which only works when `use_extend_labels` is True

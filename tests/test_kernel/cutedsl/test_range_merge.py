@@ -94,7 +94,7 @@ class TestRangeMerge(CuteDSLDistTestBase):
         k_groups = ranges_from_lengths(K_GROUP_LENGTHS)
         q_ranges = [q_groups[q_group] for q_group, _ in RELATION_GROUPS]
         k_ranges = [k_groups[k_group] for _, k_group in RELATION_GROUPS]
-        attn_type_map = MASK_PATTERNS[pattern]
+        mask_types = MASK_PATTERNS[pattern]
         q, k, v = (
             t.detach()
             for t in make_qkv(
@@ -107,11 +107,11 @@ class TestRangeMerge(CuteDSLDistTestBase):
         )
         q_ranges_t = to_ranges_tensor(q_ranges, self.device)
         k_ranges_t = to_ranges_tensor(k_ranges, self.device)
-        mask_types = mask_types_arg(attn_type_map, self.device)
+        kernel_mask_types = mask_types_arg(mask_types, self.device)
         range_merge: bool | RangeMergePlan = (
             True
             if pattern == "full"
-            else plan_range_merge(q_ranges_t, k_ranges_t, mask_types)
+            else plan_range_merge(q_ranges_t, k_ranges_t, kernel_mask_types)
         )
 
         out, lse = _flex_flash_attn_fwd(
@@ -120,7 +120,7 @@ class TestRangeMerge(CuteDSLDistTestBase):
             v,
             q_ranges=q_ranges_t,
             k_ranges=k_ranges_t,
-            mask_types=mask_types,
+            mask_types=kernel_mask_types,
             max_seqlen_q=max(Q_GROUP_LENGTHS),
             max_seqlen_k=max(K_GROUP_LENGTHS),
             disable_fwd_atomic_reduction=True,
@@ -136,7 +136,7 @@ class TestRangeMerge(CuteDSLDistTestBase):
             do,
             q_ranges=q_ranges_t,
             k_ranges=k_ranges_t,
-            mask_types=mask_types,
+            mask_types=kernel_mask_types,
             max_seqlen_q=max(Q_GROUP_LENGTHS),
             max_seqlen_k=max(K_GROUP_LENGTHS),
             disable_bwd_dkv_atomic_reduction=True,
@@ -151,7 +151,7 @@ class TestRangeMerge(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             test_case=test_case,
         )
 

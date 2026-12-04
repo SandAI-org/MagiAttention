@@ -45,7 +45,7 @@ from magi_attention.utils import nvtx
 class RunTimeMeta:
     q_ranges_tensor: torch.Tensor
     k_ranges_tensor: torch.Tensor
-    attn_type_map_tensor: torch.Tensor
+    mask_types_tensor: torch.Tensor
 
 
 # all-gather with dispatch to contiguous
@@ -232,16 +232,16 @@ class FFATopkAGAttnFunc(torch.autograd.Function):
         block_num_q_per_head = cmp_topk_index_kv.shape[1]
         topk = cmp_topk_index_kv.shape[2]
 
-        # attn_type_map (torch.Tensor): Attention type map with dtype=torch.int32.
+        # mask_types (torch.Tensor): Attention type map with dtype=torch.int32.
         #     0: full attention
         #     1: causal attention
 
         if causal:
-            attn_type_map_tensor = torch.ones(
+            mask_types_tensor = torch.ones(
                 block_num_q_per_head * heads_k * topk, dtype=torch.int32, device=device
             )
         else:
-            attn_type_map_tensor = torch.zeros(
+            mask_types_tensor = torch.zeros(
                 block_num_q_per_head * heads_k * topk, dtype=torch.int32, device=device
             )
 
@@ -281,7 +281,7 @@ class FFATopkAGAttnFunc(torch.autograd.Function):
             None,  # lse
             q_ranges_tensor,
             k_ranges_tensor,
-            attn_type_map_tensor,
+            mask_types_tensor,
             *ffa_forward_args,
         )
         flatten_softmax_lse = meta.lse
@@ -336,11 +336,11 @@ class FFATopkAGAttnFunc(torch.autograd.Function):
         device = q.device
         attn_block_num = ctx.q_ranges_tensor.shape[0]
         if ctx.causal:
-            attn_type_map_tensor = torch.ones(
+            mask_types_tensor = torch.ones(
                 attn_block_num, dtype=torch.int32, device=device
             )
         else:
-            attn_type_map_tensor = torch.zeros(
+            mask_types_tensor = torch.zeros(
                 attn_block_num, dtype=torch.int32, device=device
             )
 
@@ -373,7 +373,7 @@ class FFATopkAGAttnFunc(torch.autograd.Function):
             None,  # dsink
             ctx.q_ranges_tensor,
             ctx.k_ranges_tensor,
-            attn_type_map_tensor,
+            mask_types_tensor,
             ctx.softmax_scale,
             *ffa_backward_args,
         )
@@ -454,7 +454,7 @@ class FFAWinAGAttnFunc(torch.autograd.Function):
             None,  # lse
             runtime_meta.q_ranges_tensor,
             runtime_meta.k_ranges_tensor,
-            runtime_meta.attn_type_map_tensor,
+            runtime_meta.mask_types_tensor,
             *ffa_forward_args,
         )
         softmax_lse = meta.lse
@@ -462,7 +462,7 @@ class FFAWinAGAttnFunc(torch.autograd.Function):
         ctx.save_for_backward(q, k, v, out, softmax_lse)
         ctx.total_gather_indices = total_gather_indices
         ctx.total_scatter_indices = total_scatter_indices
-        ctx.attn_type_map_tensor = runtime_meta.attn_type_map_tensor
+        ctx.mask_types_tensor = runtime_meta.mask_types_tensor
         ctx.q_ranges_tensor = runtime_meta.q_ranges_tensor
         ctx.k_ranges_tensor = runtime_meta.k_ranges_tensor
         ctx.cp_group = cp_group
@@ -509,7 +509,7 @@ class FFAWinAGAttnFunc(torch.autograd.Function):
             None,  # dsink
             ctx.q_ranges_tensor,
             ctx.k_ranges_tensor,
-            ctx.attn_type_map_tensor,
+            ctx.mask_types_tensor,
             ctx.softmax_scale,
             *ffa_backward_args,
         )
@@ -617,11 +617,11 @@ class FFACmpAGAttnFunc(torch.autograd.Function):
         device = q_cmp.device
         # construct meta args
         if causal:
-            attn_type_map_tensor = torch.ones(
+            mask_types_tensor = torch.ones(
                 q_ranges.size, dtype=torch.int32, device=device
             )
         else:
-            attn_type_map_tensor = torch.zeros(
+            mask_types_tensor = torch.zeros(
                 q_ranges.size, dtype=torch.int32, device=device
             )
 
@@ -645,7 +645,7 @@ class FFACmpAGAttnFunc(torch.autograd.Function):
             None,  # lse
             runtime_meta.q_ranges_tensor,
             runtime_meta.k_ranges_tensor,
-            attn_type_map_tensor,
+            mask_types_tensor,
             *ffa_forward_args,
         )
         softmax_lse = meta.lse
@@ -677,11 +677,11 @@ class FFACmpAGAttnFunc(torch.autograd.Function):
         device = q_cmp.device
         attn_block_num = ctx.q_ranges_tensor.shape[0]
         if ctx.causal:
-            attn_type_map_tensor = torch.ones(
+            mask_types_tensor = torch.ones(
                 attn_block_num, dtype=torch.int32, device=device
             )
         else:
-            attn_type_map_tensor = torch.zeros(
+            mask_types_tensor = torch.zeros(
                 attn_block_num, dtype=torch.int32, device=device
             )
 
@@ -710,7 +710,7 @@ class FFACmpAGAttnFunc(torch.autograd.Function):
             None,  # dsink
             ctx.q_ranges_tensor,
             ctx.k_ranges_tensor,
-            attn_type_map_tensor,
+            mask_types_tensor,
             ctx.softmax_scale,
             *ffa_backward_args,
         )
@@ -813,13 +813,13 @@ class USPAllGatherNSA:
         self.cmp_runtime_meta = RunTimeMeta(  # type: ignore[assignment]
             q_ranges_tensor=self.local_ranges_q.to_tensor(device),  # type: ignore[union-attr]
             k_ranges_tensor=self.ranges_k_cmp.to_tensor(device),  # type: ignore[union-attr]
-            attn_type_map_tensor=None,
+            mask_types_tensor=None,
         )
 
         # compute runtime meta for FFAWinAGAttnFunc
         q_ranges_lst_win = []
         k_ranges_lst_win = []
-        attn_type_map_lst_win = []
+        window_mask_types_list = []
         base_offset_q = 0
         for q_range, k_range in zip(self.global_ranges_q, self.ranges_k):  # type: ignore[arg-type]
             seqlen_q = q_range.end - q_range.start
@@ -838,16 +838,16 @@ class USPAllGatherNSA:
             base_offset_q += seqlen_q
             q_ranges_lst_win.append(segment_q_ranges)
             k_ranges_lst_win.append(segment_k_ranges)
-            attn_type_map_lst_win.append(segment_attn_type)
+            window_mask_types_list.append(segment_attn_type)
 
         q_ranges_tensor_win = torch.cat(q_ranges_lst_win, dim=0)
         k_ranges_tensor_win = torch.cat(k_ranges_lst_win, dim=0)
-        attn_type_map_tensor_win = torch.cat(attn_type_map_lst_win, dim=0)
+        window_mask_types_tensor = torch.cat(window_mask_types_list, dim=0)
 
         self.win_runtime_meta = RunTimeMeta(  # type: ignore[assignment]
             q_ranges_tensor=q_ranges_tensor_win,
             k_ranges_tensor=k_ranges_tensor_win,
-            attn_type_map_tensor=attn_type_map_tensor_win,
+            mask_types_tensor=window_mask_types_tensor,
         )
 
     def dispatch_ranges(

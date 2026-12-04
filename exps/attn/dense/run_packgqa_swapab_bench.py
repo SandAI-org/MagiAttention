@@ -210,7 +210,7 @@ def sparse_attn_benchmark(
                 flat_block_sparse_mask, block_m, block_n
             )
 
-            attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device="cuda")
+            mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device="cuda")
 
             # TODO: we need to optimize choose_ref_block.
             # You'd better set ref_blocks manually now
@@ -224,7 +224,7 @@ def sparse_attn_benchmark(
                     v,
                     q_ranges=q_ranges,
                     k_ranges=k_ranges,
-                    attn_type_map=attn_type_map,
+                    mask_types=mask_types,
                     range_merge=True,  # we should enable range_merge for block sparse mask.
                     ref_block_size=ref_block_size,
                     pack_gqa=True,
@@ -255,7 +255,7 @@ def sparse_attn_benchmark(
                 flat_block_sparse_mask, block_m, block_n
             )
 
-            attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device="cuda")
+            mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device="cuda")
 
             # ref_block_size = choose_ref_block((q_block_size, k_block_size))
             ref_block_size = (64, 64)
@@ -267,7 +267,7 @@ def sparse_attn_benchmark(
                     v,
                     q_ranges=q_ranges,
                     k_ranges=k_ranges,
-                    attn_type_map=attn_type_map,
+                    mask_types=mask_types,
                     range_merge=True,  # we should enable range_merge for block sparse mask.
                     ref_block_size=ref_block_size,
                     pack_gqa=False,

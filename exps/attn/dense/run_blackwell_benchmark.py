@@ -501,7 +501,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl, mask_nums):
                         sdpa_mask = make_attn_mask_from_ffa_args(
                             q_ranges=q_ranges_,
                             k_ranges=k_ranges_,
-                            attn_type_map=attn_mask_type_num,
+                            mask_types=attn_mask_type_num,
                             total_seqlen_q=sq,
                             total_seqlen_k=sk,
                             device=torch.cuda.current_device(),
@@ -832,7 +832,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl, mask_nums):
         elif attn_impl == "ffa":
             q_ranges_tensor = q_ranges_.to_tensor(device)
             k_ranges_tensor = k_ranges_.to_tensor(device)
-            attn_type_map_tensor = to_attn_mask_type_tensor(attn_mask_type, device)
+            mask_types_tensor = to_attn_mask_type_tensor(attn_mask_type, device)
 
             def fn():
                 return ffa_func(
@@ -841,7 +841,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl, mask_nums):
                     v,
                     q_ranges=q_ranges_tensor,
                     k_ranges=k_ranges_tensor,
-                    attn_type_map=attn_type_map_tensor,
+                    mask_types=mask_types_tensor,
                 )
 
             if wd == "bwd" and is_attn_impl_support_this_mask:
@@ -862,7 +862,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl, mask_nums):
         elif attn_impl == "ffa_fa4":
             q_ranges_tensor = q_ranges_.to_tensor(device)
             k_ranges_tensor = k_ranges_.to_tensor(device)
-            attn_type_map_tensor = to_attn_mask_type_tensor(attn_mask_type, device)
+            mask_types_tensor = to_attn_mask_type_tensor(attn_mask_type, device)
             # Warmup call to create cached FA4AttnArg (reuse_attn_arg=False)
             _ = ffa_fa4_func(
                 q,
@@ -870,7 +870,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl, mask_nums):
                 v,
                 q_ranges=q_ranges_tensor,
                 k_ranges=k_ranges_tensor,
-                attn_type_map=attn_type_map_tensor,
+                mask_types=mask_types_tensor,
                 reuse_attn_arg=False,
             )
             torch.cuda.synchronize()  # Wait for warmup kernel to complete
@@ -883,7 +883,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl, mask_nums):
                     v,
                     q_ranges=q_ranges_tensor,
                     k_ranges=k_ranges_tensor,
-                    attn_type_map=attn_type_map_tensor,
+                    mask_types=mask_types_tensor,
                     reuse_attn_arg=True,
                 )
 

@@ -43,7 +43,7 @@ from magi_attention.functional.dist_attn import dist_attn_func
 from magi_attention.functional.dist_attn_runtime import DistAttnRuntime
 from magi_attention.functional.roll import roll_p2p as roll_func
 from magi_attention.functional.roll import roll_simple_p2p as roll_simple_func
-from magi_attention.kernel.ffa import resolve_ffa_backend
+from magi_attention.functional.utils import resolve_ffa_backend
 from magi_attention.meta import (
     make_attn_meta_from_dispatch_meta,
     make_dispatch_meta_from_qk_ranges,
@@ -330,7 +330,7 @@ class DistAttnRuntimeMgr:
                     host_global_perm_sorted_q_ranges
                 ),
                 k_ranges=host_global_unperm_xattn_k_ranges,
-                attn_type_map=[0] * len(host_global_perm_sorted_q_ranges),
+                mask_types=[0] * len(host_global_perm_sorted_q_ranges),
             )
             return attn_arg
 
@@ -361,7 +361,7 @@ class DistAttnRuntimeMgr:
         attn_arg = AttnArg(
             q_ranges=total_global_perm_sorted_q_ranges,
             k_ranges=total_global_unperm_xattn_k_ranges,
-            attn_type_map=[0] * len(total_global_perm_sorted_q_ranges),
+            mask_types=[0] * len(total_global_perm_sorted_q_ranges),
         )
         return attn_arg
 
@@ -742,8 +742,8 @@ def init_dist_attn_runtime_mgr(
         "  qo_comm               : %s\n"
         "  native_grpcoll        : %s\n"
         "  flatten_head_groups   : %s\n"
-        "  sdpa_backend          : %s\n"
-        "  fa4_backend           : %s\n"
+        "  kernel_backend        : %s\n"
+        "  precision             : %s\n"
         "  range_merge      : %s\n"
         "  cat_gqa          : %s\n"
         "  bwd_pack_factor  : %d",

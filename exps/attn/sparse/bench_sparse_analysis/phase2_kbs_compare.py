@@ -103,7 +103,7 @@ def _phase2_bench(force=False):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=pg,
                         )
                         if is_bwd:
@@ -127,7 +127,7 @@ def _phase2_bench(force=False):
                         kw = dict(
                             q_ranges=q_r,
                             k_ranges=k_r,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             block_sparse=False,
                             pack_gqa=pg,
                         )

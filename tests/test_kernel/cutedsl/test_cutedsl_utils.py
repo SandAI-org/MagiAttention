@@ -32,7 +32,7 @@ from magi_attention.kernel.cutedsl.cutedsl_utils import (
 from magi_attention.kernel.cutedsl.dsl_compat import SmemAllocator, TmemAllocator
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_equal
-from magi_attention.utils.arch import is_sm
+from magi_attention.utils.arch import get_dev_cap_num, is_sm
 
 
 @cute.kernel
@@ -131,7 +131,7 @@ class TestCutedslUtils(TestCase):
 
     # Separate method: a skipTest here must not skip the other cases.
     def test_fmax_three_inputs(self):
-        if torch.cuda.get_device_capability()[0] < 10:
+        if get_dev_cap_num() < 100:
             self.skipTest("Three-input fmax requires SM100 or newer")
         _check_fmax(use_c=True)
 

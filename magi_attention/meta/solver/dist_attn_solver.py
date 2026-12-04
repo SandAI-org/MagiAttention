@@ -1867,7 +1867,7 @@ class DistAttnSolver(BaseDistAttnSolver):
             k_ranges=AttnRanges.from_ranges(
                 [attn_slice.k_range for attn_slice in host_slice_local_list]  # type: ignore[arg-type]
             ),
-            attn_type_map=[
+            mask_types=[
                 attn_slice.mask_type.to_int_type()  # type: ignore
                 for attn_slice in host_slice_local_list
             ],
@@ -1892,7 +1892,7 @@ class DistAttnSolver(BaseDistAttnSolver):
                     k_ranges=AttnRanges.from_ranges(
                         [attn_slice.k_range for attn_slice in remote_slice_local_list]  # type: ignore[arg-type]
                     ),
-                    attn_type_map=[
+                    mask_types=[
                         attn_slice.mask_type.to_int_type()  # type: ignore
                         for attn_slice in remote_slice_local_list
                     ],
