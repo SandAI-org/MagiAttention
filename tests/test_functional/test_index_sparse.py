@@ -83,9 +83,9 @@ from magi_attention.utils.sparse_utils import (
     get_sdpa_mask_from_index_sparse_indices,
 )
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # Helpers
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 _build_index_sparse_indices = build_index_sparse_indices
@@ -289,9 +289,9 @@ def _run_index_sparse_config(device, cfg: dict[str, Any]):
             raise AssertionError("\n".join(det_errs))
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # View-trick helpers
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 def _build_block_shared_indices(B, S, NHK, topk, qbs, device):
@@ -401,9 +401,9 @@ def _run_view_trick(
     return o_out
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # TestIndexSparseViewTrick — view-trick correctness tests
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 @unittest.skipUnless(is_hopper(), "requires Hopper")
@@ -506,9 +506,9 @@ class TestIndexSparseViewTrick(unittest.TestCase):
         assert diff < 0.02, f"MHA 32h permute: max_diff={diff:.6f} >= 0.02"
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # TestIndexSparseSweep — unified CI sweep
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 @unittest.skipUnless(is_hopper(), "requires Hopper")
@@ -593,9 +593,9 @@ class TestIndexSparseSweep(DistTestBase):
         _run_index_sparse_config(self.device, config)
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # TestIndexSparseComprehensiveSweep — comprehensive coverage (CI)
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 @unittest.skipUnless(is_hopper(), "requires Hopper")
