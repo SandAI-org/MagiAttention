@@ -37,8 +37,8 @@ from magi_attention.utils import is_same_process_group, nvtx
 from magi_attention.utils.dtype import max_fp_dtype
 
 from .dist_attn_utils import create_kernel_barrier
-from .dist_ffa import dist_ffa_bwd, dist_ffa_fwd
 from .fa4 import fa4_bwd, fa4_fwd
+from .flex_flash_attn import _flex_flash_attn_backward, _flex_flash_attn_forward
 from .sdpa import sdpa_bwd, sdpa_fwd
 from .sdpa_online import sdpa_online_bwd, sdpa_online_fwd
 from .utils import calc_lse_sink_compiled, correct_attn_out_lse, sink_bwd_compiled
@@ -1226,22 +1226,40 @@ class DistAttnRuntime:
                 )
                 meta = AttnForwardMeta(lse=partial_lse, max_logits=None)
             case MagiAttentionKernelBackend.FFA | MagiAttentionKernelBackend.CUTEDSL:
-                partial_out, meta = dist_ffa_fwd(
+                ffa_args = attn_arg.to_ffa_args(is_bwd=False)
+                if not ffa_args:
+                    raise RuntimeError("Cannot launch a skipped FFA forward stage")
+                cutedsl = backend == MagiAttentionKernelBackend.CUTEDSL
+                direct_store = attn_arg.disable_fwd_atomic_reduction and (
+                    attn_arg.fwd_args_q_sorted if cutedsl else out_acc is None
+                )
+                partial_out, meta = _flex_flash_attn_forward(
                     q=q,
                     k=k,
                     v=v,
-                    attn_arg=attn_arg,
+                    sink=sink if is_host_stage else None,
+                    # CUTLASS can accumulate into the preceding stage's output and LSE.
+                    out=None if cutedsl else out_acc,
+                    lse=None if cutedsl else lse_acc,
+                    **ffa_args,
                     softmax_scale=softmax_scale,
                     softcap=softcap,
-                    backend=backend,
-                    # Apply the sink once, in the host stage.
-                    sink=sink if is_host_stage else None,
-                    sm_margin=self.fwd_sm_margin,
-                    return_max_logits=return_max_logits,
-                    max_logits=max_logits_acc,
-                    out_acc=out_acc,
-                    lse_acc=lse_acc,
+                    out_type=self.hp_dtype,
+                    disable_fwd_atomic_reduction=direct_store,
                     deterministic=self.deterministic,
+                    sm_margin=self.fwd_sm_margin,
+                    max_outer_range_width=(
+                        attn_arg.q_ranges.max_seqlen if cutedsl else None
+                    ),
+                    max_seqlen_k=attn_arg.k_ranges.max_seqlen if cutedsl else None,
+                    range_merge=not cutedsl and env.general.is_range_merge_enable(),
+                    fill_uncovered_rows=(
+                        cutedsl and attn_arg.fwd_args_q_coverage_end != q.shape[0]
+                    ),
+                    pack_gqa=None if cutedsl else False,
+                    return_max_logits=return_max_logits,
+                    max_logits=max_logits_acc if return_max_logits else None,
+                    backend=backend,
                 )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
@@ -1322,8 +1340,13 @@ class DistAttnRuntime:
                     partial_dk, partial_dv, need_concat=self.concat_dkv
                 )
             case MagiAttentionKernelBackend.FFA | MagiAttentionKernelBackend.CUTEDSL:
+                ffa_args = attn_arg.to_ffa_args(is_bwd=True)
+                if not ffa_args:
+                    raise RuntimeError("Cannot launch a skipped FFA backward stage")
+                cutedsl = backend == MagiAttentionKernelBackend.CUTEDSL
+                grad_dtype = self.hp_dtype
                 partial_dk = partial_dv = None
-                if backend == MagiAttentionKernelBackend.FFA:
+                if not cutedsl:
                     assert k.shape == v.shape, (
                         "The fused dKV buffer requires symmetric K/V shapes, "
                         f"but got {k.shape=} and {v.shape=}."
@@ -1331,31 +1354,59 @@ class DistAttnRuntime:
                     # CUTLASS accumulates into views of a single dKV buffer.
                     partial_dkv = torch.zeros(
                         (k.shape[0] * 2, *k.shape[1:]),
-                        dtype=self.hp_dtype,
+                        dtype=grad_dtype,
                         device=k.device,
                     )
                     partial_dk, partial_dv = self._maybe_chunk(
                         partial_dkv, num_chunks=2
                     )
-                partial_dq, partial_dk, partial_dv, partial_dsink = dist_ffa_bwd(
-                    do=do,
+                (
+                    partial_dq,
+                    partial_dk,
+                    partial_dv,
+                    partial_dsink,
+                ) = _flex_flash_attn_backward(
+                    dout=do,
                     q=q,
                     k=k,
                     v=v,
-                    o=o,
+                    out=o,
                     lse=lse,
-                    attn_arg=attn_arg,
-                    softmax_scale=softmax_scale,
-                    softcap=softcap,
-                    backend=backend,
-                    dq_acc=dq_acc,
+                    dq=dq_acc,
                     dk=partial_dk,
                     dv=partial_dv,
                     sink=sink if is_host_stage else None,
-                    sm_margin=self.bwd_sm_margin,
+                    sink_layout="sh",
+                    **ffa_args,
+                    softmax_scale=softmax_scale,
+                    softcap=softcap,
                     deterministic=self.deterministic,
+                    max_seqlen_q=attn_arg.q_ranges.max_seqlen if cutedsl else None,
+                    max_seqlen_k=attn_arg.k_ranges.max_seqlen if cutedsl else None,
+                    declared_q_full_coverage=(
+                        cutedsl and attn_arg.bwd_args_q_coverage_end == q.shape[0]
+                    ),
+                    declared_k_full_coverage=(
+                        cutedsl and attn_arg.bwd_args_k_partition_end == k.shape[0]
+                    ),
+                    disable_fwd_atomic_reduction=(
+                        cutedsl
+                        and attn_arg.disable_fwd_atomic_reduction
+                        and attn_arg.bwd_args_q_sorted
+                    ),
+                    disable_bwd_dkv_atomic_reduction=(
+                        attn_arg.disable_bwd_dkv_atomic_reduction
+                    ),
+                    range_merge=not cutedsl and env.general.is_range_merge_enable(),
+                    dq_type=grad_dtype,
+                    dk_type=grad_dtype,
+                    dv_type=grad_dtype,
+                    sm_margin=self.bwd_sm_margin,
+                    cat_gqa=env.general.is_cat_gqa_enable(),
+                    bwd_pack_factor=env.general.bwd_pack_factor() if cutedsl else 1,
+                    backend=backend,
                 )
-                if backend == MagiAttentionKernelBackend.CUTEDSL:
+                if cutedsl:
                     partial_dkv = self._maybe_concat(
                         partial_dk, partial_dv, need_concat=self.concat_dkv
                     )

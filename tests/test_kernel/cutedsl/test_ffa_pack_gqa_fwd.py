@@ -20,11 +20,10 @@ from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.common import AttnRanges
 from magi_attention.common.enum import MagiAttentionKernelBackend
-from magi_attention.functional.dist_ffa import dist_ffa_fwd
+from magi_attention.functional.flex_flash_attn import _flex_flash_attn_forward
 from magi_attention.kernel.cutedsl import flex_flash_attn_func
 from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
 from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_fwd
-from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.cutedsl_utils import record_fwd_kernels
 from magi_attention.utils import make_attn_mask_from_ffa_args
@@ -517,29 +516,27 @@ class TestFFAPackGqaFwd(TestCase):
                 disable_fwd_atomic_reduction=False,
             )
 
-    def test_cutedsl_fwd_forwards_pack_gqa(self):
-        """The dist wrapper's explicit ``pack_gqa=True`` reaches the kernel
-        and matches its default unpacked atomic forward."""
+    def test_ffa_forward_forwards_pack_gqa(self):
+        """Explicit packing through FFA matches the default unpacked atomic forward."""
         group = 4
         relations, total_q, total_k = _overlapping_relations(
             [12, 140], coverage=2, mask_types=[MT_MAP.full, MT_MAP.causal]
         )
         q, k, v = _qkv(total_q, total_k, group)
-        attn_arg = AttnArg(
-            q_ranges=AttnRanges.from_ranges([r[0] for r in relations]),
-            k_ranges=AttnRanges.from_ranges([r[1] for r in relations]),
-            attn_type_map=[r[2] for r in relations],
-        )
+        ranges = _range_args(relations)
         results = {}
         for pack in (None, True):
             with record_fwd_kernels() as built:
-                out, meta = dist_ffa_fwd(
-                    q,
-                    k,
-                    v,
-                    attn_arg,
-                    softmax_scale=None,
-                    softcap=0.0,
+                out, meta = _flex_flash_attn_forward(
+                    q=q,
+                    k=k,
+                    v=v,
+                    q_ranges=ranges["q_ranges"],
+                    k_ranges=ranges["k_ranges"],
+                    attn_type_map=ranges["mask_types"],
+                    max_outer_range_width=ranges["max_seqlen_q"],
+                    max_seqlen_k=ranges["max_seqlen_k"],
+                    out_type=torch.float32,
                     backend=MagiAttentionKernelBackend.CUTEDSL,
                     pack_gqa=pack,
                 )
