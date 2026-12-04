@@ -1302,6 +1302,12 @@ class _SymmPipelineCreditDagSimulator:
         for arr in kb.arrive_nodes:
             self._add_edge(arr, sync_node)
 
+    @staticmethod
+    def _plan_has_self_dst(plan: magi_attn_comm_symm.TransferPlan, rank: int) -> bool:
+        return any(int(seg.dst_lsa_rank) == rank for seg in plan.ce_segments) or any(
+            int(t.dst_lsa_rank) == rank for t in plan.chunk_tasks
+        )
+
     def issue_group_cast(
         self,
         rank: int,
@@ -1355,7 +1361,8 @@ class _SymmPipelineCreditDagSimulator:
 
         send_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_e_send")
         self.cast_send_nodes[(rank, buf_idx, op_label)] = send_node
-        self.slot_epoch_writers.append((rank, buf_idx, s, e, send_node))
+        if self._plan_has_self_dst(plan, rank):
+            self.slot_epoch_writers.append((rank, buf_idx, s, e, send_node))
         for dst in plan.remote_notify_ranks:
             self.slot_epoch_writers.append((int(dst), buf_idx, s, e, send_node))
             notify_node = self._add_stream_op(
@@ -1500,6 +1507,8 @@ class _SymmPipelineCreditDagSimulator:
                 self.kb_reset_arrive_pairs.append((kb.reset_node, arr_node))
 
         send_node = self._add_stream_op(rank, comm_s, f"{op_label}:phase_e_send")
+        if self._plan_has_self_dst(plan, rank):
+            self.slot_epoch_writers.append((rank, buf_idx, s, e, send_node))
         for dst in plan.remote_notify_ranks:
             self.slot_epoch_writers.append((int(dst), buf_idx, s, e, send_node))
             notify_node = self._add_stream_op(

@@ -266,8 +266,8 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 assert_close(
                     symm_res[field],
                     a2av_res[field],
-                    atol=EPSILON,
-                    rtol=EPSILON,
+                    atol=1e-12,
+                    rtol=1e-12,
                     test_case=f"{case_name} symm_vs_a2av => {field}",
                 )
             return
@@ -1349,7 +1349,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
 
         # 2. Globally empty remote route (single chunk [0, 32) owned by one rank, so zero
         # cross-rank tokens and max_slot_bytes == 0 across all stages) must still pre-register
-        # active buffer windows up front so steady-state runs are sync-free.
+        # active buffer windows up front in ensure_symm_window_capacity before any collective runs.
         dist_attn_runtime_dict_mgr.clear()
         grpcoll_buffer_mgr.release_group(self.process_group)
 
@@ -1361,27 +1361,49 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             min_chunk_size=16,
             max_num_chunks=64,
         )
-        empty_res = self._run_dist_attn_step(
-            native_mode="symm",
-            q_global=q,
-            k_global=k,
-            v_global=v,
-            do_global=do,
-            q_ranges=empty_qr,
-            k_ranges=empty_kr,
-            mask_types=[AttnMaskType.FULL],
-            chunk_size=32,
-            overlap_config=ov1,
-        )
-        for kv_arg in empty_res[
-            "mgr"
-        ].dist_attn_runtime.comm_meta.kv_group_collective_args_list:
-            self.assertEqual(sum(kv_arg.output_split_size_list), 0)
         with switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
+            grpcoll_buffer_mgr.initialize(
+                group=self.process_group, config=GrpCollConfig()
+            )
+            cfg_empty = DistAttnConfig(
+                dispatch_config=DispatchConfig(chunk_size=32),
+                overlap_config=ov1,
+                grpcoll_config=GrpCollConfig(),
+            )
+            key_empty = magi_attn_flex_key(
+                q_ranges=empty_qr,
+                k_ranges=empty_kr,
+                attn_mask_type=[AttnMaskType.FULL],
+                total_seqlen_q=total_sq,
+                total_seqlen_k=total_sq,
+                num_heads_q=int(q.size(1)),
+                num_heads_kv=int(k.size(1)),
+                head_dim=int(q.size(2)),
+                pad_size=0,
+                cp_group_or_mesh=self.process_group,
+                dist_attn_config=cfg_empty,
+            )
+            mgr_empty = dist_attn_runtime_dict_mgr.get(key_empty)
+            self.assertIsNotNone(mgr_empty)
+            assert mgr_empty is not None
+            rt_empty = mgr_empty.dist_attn_runtime
+            for kv_arg in rt_empty.comm_meta.kv_group_collective_args_list:
+                self.assertEqual(sum(kv_arg.output_split_size_list), 0)
+
+            lq_e = dispatch(q, key_empty)
+            lk_e = dispatch(k, key_empty)
+            lv_e = dispatch(v, key_empty)
+            rt_empty.ensure_symm_window_capacity(
+                local_q=lq_e,
+                local_k=lk_e,
+                local_v=lv_e,
+                need_bwd=True,
+            )
             gc_empty_buf = grpcoll_buffer_mgr.get_symm_buffer(
                 self.process_group, GrpCollBufferName.GroupCastDefault
             )
-        self.assertGreater(gc_empty_buf.slot_stride_bytes, 0)
+            self.assertEqual(gc_empty_buf.epoch, 0)
+            self.assertGreater(gc_empty_buf.slot_stride_bytes, 0)
 
         self._run_dist_attn_step(
             native_mode="symm",
