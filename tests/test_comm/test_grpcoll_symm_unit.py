@@ -1112,6 +1112,162 @@ class TestGrpCollSymmUnit(TestCase):
         self.assertEqual(arg.group_cast_comm_tokens, 12)
         self.assertEqual(arg.group_reduce_comm_tokens, 12)
 
+    @parameterize("ws", [2, 3, 4, 5, 6, 7, 8])
+    def test_heterogeneous_split_granularity_cast_and_reduce(self, ws: int) -> None:
+        # Mirrors DynamicAttnSolver multi-rank scanline: rank 0 holds 1111 tokens split into
+        # [334 -> {dst_a, dst_b}, 777 -> {dst_a}] while receiver dst_a merges them into a single
+        # 1111-token output split from src=0.
+        dst_a = 0
+        dst_b = 1
+
+        in_splits: list[list[int]] = [[] for _ in range(ws)]
+        dst_indices: list[list[list[int]]] = [[] for _ in range(ws)]
+        in_splits[0] = [334, 777]
+        dst_indices[0] = [[dst_a, dst_b], [dst_a]]
+
+        out_splits: list[list[int]] = [[] for _ in range(ws)]
+        src_index: list[list[int]] = [[] for _ in range(ws)]
+        out_splits[dst_a].append(1111)
+        src_index[dst_a].append(0)
+        out_splits[dst_b].append(334)
+        src_index[dst_b].append(0)
+
+        tb = 128
+        lse_heads = 3
+        lse_elem_bytes = 4
+        lse_row_bytes = lse_heads * lse_elem_bytes
+
+        cast_plans = [
+            magi_attn_comm_symm.compile_group_cast_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=in_splits,
+                output_split_sizes_per_rank=out_splits,
+                dst_indices_per_rank=dst_indices,
+                src_index_per_rank=src_index,
+                input_tb=[tb],
+                num_heads=lse_heads,
+                lse_elem_bytes=lse_elem_bytes,
+            )
+            for r in range(ws)
+        ]
+
+        # On rank 0 -> dst_a, [334, 777] are contiguous on both sender and receiver, so they
+        # coalesce into a single 1111-token CeSegment.
+        segs_to_a = [
+            s
+            for s in cast_plans[0].ce_segments
+            if s.dst_lsa_rank == dst_a and s.group_idx == 0
+        ]
+        self.assertEqual(len(segs_to_a), 1)
+        self.assertEqual(segs_to_a[0].src_byte_off, 0)
+        self.assertEqual(segs_to_a[0].nbytes, 1111 * tb)
+
+        # Now compile the transposed group_reduce plan: dst_a sends ONE 1111-token split to owner 0,
+        # while owner 0 stages split 0 (334 tokens from {dst_a, dst_b}) and split 1 (777 tokens from {dst_a}).
+        # When dst_b != dst_a, dst_b's 334 staging tokens sit between dst_a's two staging slices on owner 0,
+        # requiring two non-contiguous transfers from dst_a's single input split!
+        red_plans = [
+            magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=out_splits,
+                output_split_sizes_per_rank=in_splits,
+                dst_index_per_rank=src_index,
+                src_indices_per_rank=dst_indices,
+                input_tb=[tb],
+                num_heads=lse_heads,
+                lse_elem_bytes=lse_elem_bytes,
+            )
+            for r in range(ws)
+        ]
+
+        red_segs_from_a = [
+            s
+            for s in red_plans[dst_a].ce_segments
+            if s.dst_lsa_rank == 0 and s.group_idx == 0
+        ]
+        self.assertEqual(len(red_segs_from_a), 2)
+        self.assertEqual([s.nbytes for s in red_segs_from_a], [334 * tb, 777 * tb])
+
+        red_max_slot = red_plans[0].max_slot_bytes
+        slots_ce = [bytearray(red_max_slot) for _ in range(ws)]
+        slots_tasks = [bytearray(red_max_slot) for _ in range(ws)]
+        src_data = [
+            b"".join(
+                struct.pack("<I", (r << 20) | tok) * (tb // 4)
+                for tok in range(red_plans[r].in_num_tokens)
+            )
+            for r in range(ws)
+        ]
+        src_lse = [
+            b"".join(
+                bytes([((r * 29 + tok * 11 + b) & 0xFF) for b in range(lse_row_bytes)])
+                for tok in range(red_plans[r].in_num_tokens)
+            )
+            for r in range(ws)
+        ]
+
+        for r in range(ws):
+            srcs = {0: src_data[r], 3: src_lse[r]}
+            for seg in red_plans[r].ce_segments:
+                slots_ce[seg.dst_lsa_rank][
+                    seg.dst_byte_off : seg.dst_byte_off + seg.nbytes
+                ] = srcs[seg.group_idx][
+                    seg.src_byte_off : seg.src_byte_off + seg.nbytes
+                ]
+            for task in red_plans[r].chunk_tasks:
+                s_off = task.src_byte_offset()
+                d_off = task.dst_byte_offset()
+                slots_tasks[task.dst_lsa_rank][d_off : d_off + task.nbytes] = srcs[
+                    task.group_idx
+                ][s_off : s_off + task.nbytes]
+
+        self.assertEqual(slots_ce[0], slots_tasks[0])
+        owner_plan = red_plans[0]
+        self.assertEqual(len(owner_plan.reduce_splits), 2)
+
+        # Verify split 0 (tokens 0..334) and split 1 (tokens 334..1111) staged exact sender payloads.
+        expected_tok_cursor = {dst_a: 0, dst_b: 0}
+        for sp in owner_plan.reduce_splits:
+            entries = owner_plan.reduce_src_entries[
+                sp.src_entry_off : sp.src_entry_off + sp.num_srcs
+            ]
+            for e in entries:
+                tok_base = expected_tok_cursor[e.src_rank]
+                expected_tok_cursor[e.src_rank] += sp.num_tokens
+                data_off = e.group_byte_offset(0)
+                first_tag = struct.unpack_from("<I", slots_ce[0], data_off)[0]
+                last_tag = struct.unpack_from(
+                    "<I", slots_ce[0], data_off + (sp.num_tokens - 1) * tb
+                )[0]
+                self.assertEqual(first_tag, (e.src_rank << 20) | tok_base)
+                self.assertEqual(
+                    last_tag, (e.src_rank << 20) | (tok_base + sp.num_tokens - 1)
+                )
+                lse_off = e.lse_byte_offset()
+                lse_span = sp.num_tokens * lse_row_bytes
+                self.assertEqual(
+                    bytes(slots_ce[0][lse_off : lse_off + lse_span]),
+                    src_lse[e.src_rank][
+                        tok_base * lse_row_bytes : tok_base * lse_row_bytes + lse_span
+                    ],
+                )
+
+        # Mismatched total token sum must still fail fast!
+        bad_out = [list(s) for s in out_splits]
+        bad_out[dst_a] = [1110]
+        with self.assertRaisesRegex(RuntimeError, "Mismatched total token count"):
+            magi_attn_comm_symm.compile_group_cast_plan(
+                rank=0,
+                world_size=ws,
+                input_split_sizes_per_rank=in_splits,
+                output_split_sizes_per_rank=bad_out,
+                dst_indices_per_rank=dst_indices,
+                src_index_per_rank=src_index,
+                input_tb=[tb],
+            )
+
 
 ALL_OVERLAP_DEGREES: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
 

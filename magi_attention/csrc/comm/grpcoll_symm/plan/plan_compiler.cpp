@@ -104,38 +104,63 @@ void validate_rank_tensor_bounds(
   }
 }
 
+size_t sum_split_tokens(const std::vector<SplitSpan>& splits) {
+  size_t total = 0;
+  for (const auto& sp : splits) {
+    SYMM_HOST_ASSERT(sp.num_tokens <= std::numeric_limits<size_t>::max() - total, "Split token stream sum overflow");
+    total += sp.num_tokens;
+  }
+  return total;
+}
+
 void validate_split_matching(
     int world_size,
     const std::vector<std::vector<std::vector<SplitSpan>>>& send_splits,
     const std::vector<std::vector<std::vector<SplitSpan>>>& recv_splits) {
   for (int src = 0; src < world_size; ++src) {
     for (int dst = 0; dst < world_size; ++dst) {
-      const auto& s_list = send_splits[src][dst];
-      const auto& r_list = recv_splits[src][dst];
-      SYMM_HOST_ASSERT(s_list.size() == r_list.size(), "Mismatched non-empty split count between sender and receiver");
-      for (size_t k = 0; k < s_list.size(); ++k) {
-        SYMM_HOST_ASSERT(s_list[k].num_tokens == r_list[k].num_tokens, "Mismatched split token count between sender and receiver");
-      }
+      const size_t send_tokens = sum_split_tokens(send_splits[src][dst]);
+      const size_t recv_tokens = sum_split_tokens(recv_splits[src][dst]);
+      SYMM_HOST_ASSERT(send_tokens == recv_tokens, "Mismatched total token count between sender and receiver");
     }
   }
 }
 
 std::vector<TokenTransferInterval> coalesce_token_intervals(const std::vector<SplitSpan>& send_list, const std::vector<SplitSpan>& recv_list) {
   std::vector<TokenTransferInterval> coalesced;
-  coalesced.reserve(send_list.size());
-  for (size_t k = 0; k < send_list.size(); ++k) {
-    const size_t s_off = send_list[k].tok_off;
-    const size_t d_off = recv_list[k].tok_off;
-    const size_t count = send_list[k].num_tokens;
+  coalesced.reserve(std::max(send_list.size(), recv_list.size()));
+  size_t si = 0;
+  size_t s_rel = 0;
+  size_t ri = 0;
+  size_t r_rel = 0;
+  while (si < send_list.size() && ri < recv_list.size()) {
+    const size_t s_rem = send_list[si].num_tokens - s_rel;
+    const size_t r_rem = recv_list[ri].num_tokens - r_rel;
+    const size_t step = std::min(s_rem, r_rem);
+    const size_t s_off = send_list[si].tok_off + s_rel;
+    const size_t d_off = recv_list[ri].tok_off + r_rel;
     if (!coalesced.empty()) {
       auto& back = coalesced.back();
       if (back.src_tok_off + back.num_tokens == s_off && back.dst_tok_off + back.num_tokens == d_off) {
-        back.num_tokens += count;
-        continue;
+        back.num_tokens += step;
+      } else {
+        coalesced.push_back(TokenTransferInterval{s_off, d_off, step});
       }
+    } else {
+      coalesced.push_back(TokenTransferInterval{s_off, d_off, step});
     }
-    coalesced.push_back(TokenTransferInterval{s_off, d_off, count});
+    s_rel += step;
+    if (s_rel == send_list[si].num_tokens) {
+      ++si;
+      s_rel = 0;
+    }
+    r_rel += step;
+    if (r_rel == recv_list[ri].num_tokens) {
+      ++ri;
+      r_rel = 0;
+    }
   }
+  SYMM_HOST_ASSERT(si == send_list.size() && ri == recv_list.size(), "Unconsumed split remainder after stream matching");
   return coalesced;
 }
 
