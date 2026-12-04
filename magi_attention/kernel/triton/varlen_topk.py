@@ -18,7 +18,7 @@ import triton
 import triton.language as tl
 
 from .fused_score_topk import score_histogram, score_row_tile
-from .row_topk import ordered_fp32_bits as _ordered
+from .radix_topk import ordered_fp32_bits as _ordered
 
 _SAMPLE_SIGMAS = 5
 _MIN_SAMPLE_MARGIN = 24

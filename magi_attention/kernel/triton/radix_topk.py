@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Threshold-filtered exact selection from a materialized CUDA score matrix.
+"""Radix top-k selection from a materialized CUDA score matrix.
 
 The selected set and ordering match the gather path of ``torch.topk(sorted=False)``.
-The sample threshold bounds candidate scratch. Rows outside the candidate bounds
-are selected from the full score row on device.
+A sampled radix cutoff bounds candidate scratch. Rows with too few or too many
+candidates use an exact radix scan over the full score row.
 """
 
 import math
@@ -49,20 +49,21 @@ def _count_ge(o, v):
 
 
 @triton.jit
-def _kth_largest(o, k):
+def radix_kth_largest(o, k):
     """Largest v with count(o >= v) >= k (o: 1-D int32 ordered values in registers).
 
     Signed int32 order: decide the sign bit first, then bits 30..0 (within a
     sign, magnitude order is the unsigned order).  k > numel(o) gives INT_MIN.
     """
-    return _kth_largest_bits(o, k, 31)
+    return _radix_kth_largest_bits(o, k, 31)
 
 
 @triton.jit
-def _kth_largest_bits(o, k, ROUNDS: tl.constexpr):
-    """_kth_largest deciding only the sign bit and the top ROUNDS magnitude
-    bits: the result is the lower edge of the k-th largest value's bucket
-    (<= the k-th largest; == it for ROUNDS == 31)."""
+def _radix_kth_largest_bits(o, k, ROUNDS: tl.constexpr):
+    """Find the lower edge of the k-th largest value's radix bucket.
+
+    The selected cutoff is exact when all 31 magnitude bits are considered.
+    """
     prefix = tl.where(_count_ge(o, 0) >= k, 0, -2147483648).to(tl.int32)
     for b in tl.static_range(30, 30 - ROUNDS, -1):
         cand = prefix | (1 << b)
@@ -80,7 +81,7 @@ def _ordered_to_float(o):
 
 
 @triton.jit
-def _sample_threshold_kernel(
+def _estimate_sample_cutoff_kernel(
     x_ptr,
     t_ptr,
     S,
@@ -100,12 +101,12 @@ def _sample_threshold_kernel(
     )
     o = ordered_fp32_bits(x, x.to(tl.int32, bitcast=True))
     o = tl.where(mask, o, -2147483648)
-    kth = _kth_largest_bits(o, m, ROUNDS)
+    kth = _radix_kth_largest_bits(o, m, ROUNDS)
     tl.store(t_ptr + row, _ordered_to_float(kth))
 
 
 @triton.jit
-def _filter_popc_kernel(
+def _filter_candidates_kernel(
     x_ptr,
     t_ptr,
     cand_v_ptr,
@@ -151,7 +152,7 @@ def _filter_popc_kernel(
 
 
 @triton.jit
-def _select_candidates(
+def _write_selected_candidates(
     cand_v_ptr, cand_i_ptr, out_ptr, row, n, K, CAP: tl.constexpr, LANES: tl.constexpr
 ):
     """The exact top-K of the first n (<= LANES <= CAP) candidates of a row,
@@ -162,7 +163,7 @@ def _select_candidates(
     x = tl.load(cand_v_ptr + cbase + offs, mask=valid, other=0.0)
     o = ordered_fp32_bits(x, x.to(tl.int32, bitcast=True))
     o = tl.where(valid, o, -2147483648)
-    kth = _kth_largest(o, K)
+    kth = radix_kth_largest(o, K)
     idx = tl.load(cand_i_ptr + cbase + offs, mask=valid, other=0)
     gt = (o > kth) & valid
     eq = (o == kth) & valid
@@ -180,7 +181,7 @@ def _select_candidates(
 
 
 @triton.jit
-def _candidate_topk_kernel(
+def _select_candidates_kernel(
     cand_v_ptr,
     cand_i_ptr,
     count_ptr,
@@ -199,13 +200,17 @@ def _candidate_topk_kernel(
     if good:
         if TIER > 0:
             if n <= TIER:
-                _select_candidates(
+                _write_selected_candidates(
                     cand_v_ptr, cand_i_ptr, out_ptr, row, n, K, CAP, TIER
                 )
             else:
-                _select_candidates(cand_v_ptr, cand_i_ptr, out_ptr, row, n, K, CAP, CAP)
+                _write_selected_candidates(
+                    cand_v_ptr, cand_i_ptr, out_ptr, row, n, K, CAP, CAP
+                )
         else:
-            _select_candidates(cand_v_ptr, cand_i_ptr, out_ptr, row, n, K, CAP, CAP)
+            _write_selected_candidates(
+                cand_v_ptr, cand_i_ptr, out_ptr, row, n, K, CAP, CAP
+            )
 
 
 @triton.jit
@@ -232,7 +237,7 @@ def _radix_histogram(
 
 
 @triton.jit
-def _fallback_exact_kernel(
+def _radix_select_full_rows_kernel(
     x_ptr,
     flag_ptr,
     out_ptr,
@@ -241,6 +246,7 @@ def _fallback_exact_kernel(
     stride_row,
     BLOCK: tl.constexpr,
 ):
+    """Select directly from score rows whose candidate count is out of bounds."""
     row = tl.program_id(0)
     flag = tl.load(flag_ptr + row)
     if flag != 0:
@@ -304,7 +310,7 @@ def candidate_cap(k: int) -> int:
     return max(4 * triton.next_power_of_2(k), 8192)
 
 
-def select_topk_indices(
+def radix_topk(
     x: torch.Tensor,
     k: int,
     *,
@@ -318,7 +324,8 @@ def select_topk_indices(
     Args:
         x: FP32 or BF16 scores of shape [rows, keys].
         k: Number of selected keys per row.
-        alpha: Candidate oversampling factor. Negative values force exact fallback.
+        alpha: Candidate oversampling factor. A smaller factor raises the cutoff
+            and can send more rows to the full-row scan.
         cap: Optional candidate capacity per row.
         debug: Optional output dictionary for device-side filter diagnostics.
         threshold_bits: Number of ordered score bits used to estimate the cutoff.
@@ -326,9 +333,7 @@ def select_topk_indices(
     if threshold_bits is None:
         threshold_bits = DEFAULT_THRESHOLD_BITS
     if x.dim() != 2 or x.dtype not in (torch.float32, torch.bfloat16) or not x.is_cuda:
-        raise ValueError(
-            "select_topk_indices needs a CUDA fp32 / bf16 [rows, S] tensor"
-        )
+        raise ValueError("radix_topk needs a CUDA fp32 / bf16 [rows, S] tensor")
     R, S = x.shape
     if k >= S or k < 1 or R == 0 or (R <= _TORCH_SORT_PATH_ROWS and S >= 100000):
         # k == S is a permutation torch writes in its own (sort-path) order;
@@ -356,7 +361,7 @@ def select_topk_indices(
     flag = torch.empty(R, dtype=torch.int32, device=dev)
     out = torch.empty(R, k, dtype=torch.int64, device=dev)
 
-    _sample_threshold_kernel[(R,)](
+    _estimate_sample_cutoff_kernel[(R,)](
         x,
         t,
         S,
@@ -368,7 +373,7 @@ def select_topk_indices(
         ROUNDS=max(1, min(31, int(threshold_bits))),
         num_warps=_SAMPLE_WARPS,
     )
-    _filter_popc_kernel[(R,)](
+    _filter_candidates_kernel[(R,)](
         x,
         t,
         cand_v,
@@ -384,10 +389,10 @@ def select_topk_indices(
     # most cap / 2 candidates (the usual case when 2 k <= cap / 2) on half the lanes
     cand_warps = min(32, max(4, _CAND_WARPS * cap // 8192))
     tier = cap // 2 if (2 * k <= cap // 2 and cap >= 2048) else 0
-    _candidate_topk_kernel[(R,)](
+    _select_candidates_kernel[(R,)](
         cand_v, cand_i, count, flag, out, k, CAP=cap, TIER=tier, num_warps=cand_warps
     )
-    _fallback_exact_kernel[(R,)](
+    _radix_select_full_rows_kernel[(R,)](
         x, flag, out, S, k, x.stride(0), BLOCK=2048, num_warps=8
     )
     if debug is not None:

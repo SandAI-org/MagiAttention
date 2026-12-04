@@ -18,8 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from .row_topk import _kth_largest
-from .row_topk import ordered_fp32_bits as _ordered
+from .radix_topk import ordered_fp32_bits as _ordered
+from .radix_topk import radix_kth_largest
 
 
 @triton.jit(do_not_specialize=["n"])
@@ -182,7 +182,7 @@ def _select_run_candidates(
     x = bits.to(tl.float32, bitcast=True)
     o = _ordered(x, bits)
     o = tl.where(valid, o, -2147483648)
-    kth = _kth_largest(o, K)
+    kth = radix_kth_largest(o, K)
     gt = (o > kth) & valid
     eq = (o == kth) & valid
     gti = gt.to(tl.int32)

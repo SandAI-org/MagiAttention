@@ -197,7 +197,7 @@ def extract_blocks_varlen(input: torch.Tensor, l: int, d: int):  # noqa: E741
 
 
 # q,k,v dispatch is contiguous
-class FFATopkAGAttnFunc(torch.autograd.Function):
+class FFATopKAGAttnFunc(torch.autograd.Function):
     @staticmethod
     def forward(
         ctx,
@@ -974,8 +974,8 @@ class USPAllGatherNSA:
                 None,
             )
 
-        with nvtx.record("FFATopkAGAttnFunc"):
-            out_slc, lse_slc = FFATopkAGAttnFunc.apply(
+        with nvtx.record("FFATopKAGAttnFunc"):
+            out_slc, lse_slc = FFATopKAGAttnFunc.apply(
                 q_layer,
                 k_layer,
                 v_layer,

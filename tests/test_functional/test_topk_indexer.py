@@ -19,15 +19,13 @@ import unittest
 import torch
 
 from magi_attention.functional.topk_indexer import (
-    fused_score_topk,
-    fused_score_topk_varlen,
-)
-from magi_attention.functional.topk_indexer import topk as select_topk
-from magi_attention.functional.topk_layout import (
     ExcludedKeys,
-    VarlenTopkLayout,
+    VarlenTopKLayout,
+    fused_score_topk,
+    select_topk,
     upload_int32_table,
     varlen_exclusion_bitmap,
+    varlen_fused_score_topk,
 )
 from magi_attention.kernel.triton.varlen_topk import (
     estimate_threshold_kernel,
@@ -44,8 +42,7 @@ def _mask_key_interval(scores: torch.Tensor, intervals: torch.Tensor) -> None:
     scores.masked_fill_((key >= start[:, None]) & (key < end[:, None]), -torch.inf)
 
 
-@unittest.skipUnless(is_hopper() or is_blackwell(), "requires Hopper or Blackwell")
-class TestTopk(unittest.TestCase):
+class TestTopKIndexer(unittest.TestCase):
     @parameterize("backend", ["triton", "radix", "stream", "torch"])
     def test_select_from_scores(self, backend):
         generator = torch.Generator(device="cuda").manual_seed(631)
@@ -70,12 +67,9 @@ class TestTopk(unittest.TestCase):
         assert_equal(indices, expected.topk(32, dim=-1, sorted=False).indices)
         assert_equal(values, expected.gather(-1, indices))
 
-
-@unittest.skipUnless(is_blackwell(), "requires Blackwell")
-class TestSM100FusedSelector(unittest.TestCase):
     def test_wide_sample_threshold_matches_sort(self):
         rows, keys, topk = 4, 98_304, 512
-        plan = VarlenTopkLayout.build((rows,), (keys,), (topk,), torch.device("cuda"))
+        plan = VarlenTopKLayout.build((rows,), (keys,), (topk,), torch.device("cuda"))
         samples = plan.sample_count
         self.assertEqual(samples, 4096)
 
@@ -120,7 +114,7 @@ class TestSM100FusedSelector(unittest.TestCase):
     def test_wide_sampling_preserves_row_wave_count(self, case):
         keys, widths, specialized, capacity = case
         state = torch.random.get_rng_state()
-        plan = VarlenTopkLayout.build(
+        plan = VarlenTopKLayout.build(
             (768,) * len(keys), keys, widths, torch.device("cuda")
         )
         self.assertEqual(plan.one_percent_sampling, specialized)
@@ -174,6 +168,7 @@ class TestSM100FusedSelector(unittest.TestCase):
         assert_equal(scratch[:23], expected[queue[:23].long()])
         self.assertTrue(scratch[23:].isnan().all().item())
 
+    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
     @parameterize("case", [(131_073, False), (262_145, False), (524_288, True)])
     def test_wide_sm100_selector_preserves_score_and_key_order(self, case):
         keys, tied = case
@@ -202,10 +197,11 @@ class TestSM100FusedSelector(unittest.TestCase):
         assert_equal(ids, expected_ids)
         assert_equal(values, scores.gather(-1, expected_ids))
 
+    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
     @parameterize("tied", [False, True])
     def test_fp16_packed_selection_matches_exact_scores(self, tied):
         rows, keys, topk = 257, 32775, 512
-        plan = VarlenTopkLayout.build((rows,), (keys,), (topk,), torch.device("cuda"))
+        plan = VarlenTopKLayout.build((rows,), (keys,), (topk,), torch.device("cuda"))
         self.assertIsNone(plan.small_scores)
         generator = torch.Generator(device="cuda").manual_seed(631)
         query = torch.randint(
@@ -223,7 +219,7 @@ class TestSM100FusedSelector(unittest.TestCase):
         _mask_key_interval(scores, runs)
         expected = select_topk(scores, topk).int()
 
-        indices, values = fused_score_topk_varlen(
+        indices, values = varlen_fused_score_topk(
             query,
             key,
             ExcludedKeys(runs, keys, tile_width=128).words.flatten(),
@@ -233,6 +229,7 @@ class TestSM100FusedSelector(unittest.TestCase):
         self.assertIsNone(values)
         assert_equal(indices.view_as(expected), expected)
 
+    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
     @parameterize(
         "case",
         [
@@ -243,7 +240,7 @@ class TestSM100FusedSelector(unittest.TestCase):
     )
     def test_ragged_selection_scatter_preserves_each_pool_and_ties(self, case):
         rows, keys, widths, small_scores = case
-        plan = VarlenTopkLayout.build(rows, keys, widths, torch.device("cuda"))
+        plan = VarlenTopKLayout.build(rows, keys, widths, torch.device("cuda"))
         self.assertEqual(plan.small_scores is not None, small_scores)
         if not small_scores and len(rows) > 1:
             self.assertGreater(len(plan.score_waves), 1)
@@ -279,10 +276,10 @@ class TestSM100FusedSelector(unittest.TestCase):
             torch.cat(excluded),
             upload_int32_table(interval_offsets, query.device),
         )
-        actual_ids, actual_scores = fused_score_topk_varlen(query, key, bitmap, plan)
+        actual_ids, actual_scores = varlen_fused_score_topk(query, key, bitmap, plan)
         assert_equal(actual_ids, torch.cat(expected_ids))
         assert_equal(actual_scores, torch.cat(expected_scores))
-        indices_only, values = fused_score_topk_varlen(
+        indices_only, values = varlen_fused_score_topk(
             query, key, bitmap, plan, return_scores=False
         )
         self.assertIsNone(values)
