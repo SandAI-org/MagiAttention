@@ -34,10 +34,14 @@ to trade-off double comm overhead for increased precision and less dtype-cast ov
 **MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE**
 
 - **Defaults to:** `0`
-- **Used by:** `magi_attention.env.comm.is_bwd_high_precision_reduce_enable`
+- **Used by:** `magi_attention.env.comm.is_bwd_high_precision_reduce_enable` and the
+  default value of `magi_attn_extensions.MSA.MsaConfig.high_precision_reduce`
 
 Toggle this env variable to `1` to enable high-precision (fp32) reduce for partial dq,dk,dv during dist-attn backward
 to trade-off double comm overhead for increased precision and less dtype-cast overhead.
+For MSA, it enables FP32 communication and cross-rank accumulation for backward
+required-dK group-reduce payloads unless `MsaConfig.high_precision_reduce` is
+set explicitly.
 
 ```{note}
 1. Inside the ffa backward kernel, we always use high-precision (fp32) accumulation for partial dq,dk,dv.
@@ -89,7 +93,8 @@ Set this env variable to choose the attn kernel backend. Valid values are:
 - `ffa`: flex-flash-attention (default, high-performance persistent kernel).
 - `sdpa`: offline SDPA implementation (for testing / high precision like `fp32`/`fp64`).
 - `sdpa_ol`: online (block-wise) SDPA implementation (for testing, lower memory than `sdpa`).
-- `fa4`: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs).
+- `fa4`: Magi-specific FFA_FA4 kernels (`flash_attn_cute`).
+- `cudnn`: NVIDIA Flex Attention (`cudnn.flex_attention`).
 
 ```{note}
 This supersedes the legacy `MAGI_ATTENTION_SDPA_BACKEND=1` and `MAGI_ATTENTION_FA4_BACKEND=1`

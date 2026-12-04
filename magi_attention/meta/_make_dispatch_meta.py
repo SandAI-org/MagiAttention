@@ -23,6 +23,7 @@ from magi_attention.meta.solver.dispatch_solver import (
     DispatchJob,
     DispatchSolution,
     DispatchSolver,
+    HierarchicalDispatchAlg,
     IOUAffinity,
     SampleIDAffinity,
     SortedSequentialSelectAlg,
@@ -324,7 +325,9 @@ def _make_self_attn_dispatch_meta_from_qk_ranges(
         affinities = [
             IOUAffinity.from_ranges(chunk.k_ranges) for chunk in global_bucket.q_chunks
         ]
-    elif isinstance(dispatch_config.alg, SortedSequentialSelectAlg):
+    elif isinstance(
+        dispatch_config.alg, (SortedSequentialSelectAlg, HierarchicalDispatchAlg)
+    ):
         affinities = [
             SampleIDAffinity.from_list(chunk.sample_ids)  # type: ignore
             for chunk in global_bucket.q_chunks
@@ -344,6 +347,12 @@ def _make_self_attn_dispatch_meta_from_qk_ranges(
         num_buckets=cp_size,
         sample_areas=sample_areas,  # type: ignore[arg-type]
     )
+    if isinstance(dispatch_config.alg, HierarchicalDispatchAlg):
+        from magi_attention.meta.solver.hierarchical import with_attention_geometry
+
+        dispatch_data = with_attention_geometry(
+            dispatch_data, global_bucket, chunk_size, chunk_actual_sizes
+        )
     dispatch_solution: DispatchSolution = dispatch_solver.solve(
         dispatch_data=dispatch_data,
     )
@@ -638,12 +647,130 @@ def make_global_bucket_from_qk_ranges(
     return global_bucket
 
 
+def _can_merge_adjacent_q_slices(
+    left: AttnSlice,
+    right: AttnSlice,
+    left_sample_id: int,
+    right_sample_id: int,
+) -> bool:
+    """Whether two dispatch slices have one equivalent combined mask."""
+
+    if (
+        left_sample_id != right_sample_id
+        or left.mask_type != right.mask_type
+        or left.q_range is None
+        or right.q_range is None
+        or left.k_range is None
+        or right.k_range is None
+        or left.q_range.end != right.q_range.start
+    ):
+        return False
+
+    match left.mask_type:
+        case AttnMaskType.FULL:
+            return left.k_range == right.k_range
+        case AttnMaskType.CAUSAL:
+            return (
+                left.k_range.start == right.k_range.start
+                and left.k_range.end - left.q_range.end
+                == right.k_range.end - right.q_range.end
+            )
+        case AttnMaskType.INVCAUSAL:
+            return (
+                left.k_range.end == right.k_range.end
+                and left.k_range.start - left.q_range.start
+                == right.k_range.start - right.q_range.start
+            )
+        case AttnMaskType.BICAUSAL:
+            return (
+                left.k_range.start - left.q_range.start
+                == right.k_range.start - right.q_range.start
+                and left.k_range.end - left.q_range.end
+                == right.k_range.end - right.q_range.end
+            )
+        case _:
+            return False
+
+
+def _merge_adjacent_q_chunks(bucket: AttnBucket) -> AttnBucket:
+    """Flatten a rank bucket and coalesce equivalent adjacent Q slices."""
+
+    slices_with_sample_ids: list[tuple[AttnSlice, int]] = []
+    for chunk in bucket.q_chunks:
+        if len(chunk.q_slices) != len(chunk.sample_ids):
+            raise ValueError("attention chunk has inconsistent sample metadata")
+        slices_with_sample_ids.extend(zip(chunk.q_slices, chunk.sample_ids))
+    slices_with_sample_ids.sort(
+        key=lambda item: (
+            item[0].q_range.start,  # type: ignore[union-attr]
+            item[0].q_range.end,  # type: ignore[union-attr]
+        )
+    )
+
+    merged_slices: list[AttnSlice] = []
+    merged_sample_ids: list[int] = []
+    for attn_slice, sample_id in slices_with_sample_ids:
+        if merged_slices and _can_merge_adjacent_q_slices(
+            merged_slices[-1],
+            attn_slice,
+            merged_sample_ids[-1],
+            sample_id,
+        ):
+            previous = merged_slices[-1]
+            assert (
+                previous.q_range is not None
+                and previous.k_range is not None
+                and attn_slice.q_range is not None
+                and attn_slice.k_range is not None
+            )
+            merged_slices[-1] = AttnSlice(
+                mask_type=previous.mask_type,
+                q_range=AttnRange(
+                    previous.q_range.start,
+                    attn_slice.q_range.end,
+                ),
+                k_range=AttnRange(
+                    previous.k_range.start,
+                    attn_slice.k_range.end,
+                ),
+            )
+        else:
+            assert attn_slice.q_range is not None and attn_slice.k_range is not None
+            merged_slices.append(
+                AttnSlice(
+                    mask_type=attn_slice.mask_type,
+                    q_range=attn_slice.q_range.clone(),
+                    k_range=attn_slice.k_range.clone(),
+                )
+            )
+            merged_sample_ids.append(sample_id)
+
+    for slice_id, attn_slice in enumerate(merged_slices):
+        attn_slice.slice_id = slice_id
+
+    return AttnBucket(
+        cp_rank=bucket.cp_rank,
+        q_chunks=(
+            [
+                AttnChunk(
+                    chunk_id=None,
+                    q_slices=merged_slices,
+                    sample_ids=merged_sample_ids,
+                )
+            ]
+            if merged_slices
+            else []
+        ),
+    )
+
+
 def make_bucket_per_rank_from_qk_ranges(
     q_ranges: AttnRanges,
     k_ranges: AttnRanges,
     attn_mask_type: list[AttnMaskType],
     dispatch_meta: DispatchMeta,
     sort: bool = True,
+    merge_adjacent_q_chunk: bool = False,
 ) -> list[AttnBucket]:
     """Make buckets per rank list
 
@@ -654,6 +781,9 @@ def make_bucket_per_rank_from_qk_ranges(
         dispatch_meta (DispatchMeta): dispatch meta
         sort (bool): whether to sort (q_range, k_range, masktype) with (q_range.start, q_range.end) manually
             Default: True, since we require the mask is sorted by q seqlen order
+        merge_adjacent_q_chunk (bool): whether to coalesce adjacent Q chunks
+            from the same sample when their masks have one equivalent
+            ``AttnSlice`` representation. Defaults to False.
 
     Returns:
         list[AttnBucket]: buckets per rank list
@@ -680,6 +810,10 @@ def make_bucket_per_rank_from_qk_ranges(
         )
         for rank, partition in enumerate(dispatch_meta.partitions)
     ]
+    if merge_adjacent_q_chunk:
+        bucket_per_rank = [
+            _merge_adjacent_q_chunks(bucket) for bucket in bucket_per_rank
+        ]
 
     return bucket_per_rank
 

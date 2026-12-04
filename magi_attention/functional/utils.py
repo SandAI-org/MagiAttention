@@ -385,6 +385,7 @@ def correct_out_lse_kernel(
     input_lse_stride_s,
     input_lse_stride_nh,
     M,
+    N,
     M_BLOCK: tl.constexpr,
     N_BLOCK: tl.constexpr,
     reduce_dtype: tl.constexpr,
@@ -396,6 +397,7 @@ def correct_out_lse_kernel(
     cols = tl.arange(0, N_BLOCK)[None, :]
     rows = tl.arange(0, M_BLOCK)[:, None]
     row_mask = curr_m_start + rows < M
+    elem_mask = row_mask & (cols < N)
 
     out_idx = curr_m_start * output_stride_s + head_idx * output_stride_nh
     curr_out_ptr = output_ptr + out_idx
@@ -416,7 +418,7 @@ def correct_out_lse_kernel(
     # load output
     out = tl.load(
         curr_out_ptr + out_offs,
-        mask=row_mask,
+        mask=elem_mask,
     ).to(reduce_dtype)
 
     # load output lse
@@ -428,7 +430,7 @@ def correct_out_lse_kernel(
     # load input
     inp = tl.load(
         curr_inp_ptr + inp_offs,
-        mask=row_mask,
+        mask=elem_mask,
     ).to(reduce_dtype)
 
     # load input lse
@@ -458,7 +460,7 @@ def correct_out_lse_kernel(
     out_lse = reduced_lse
 
     # store reduced output
-    tl.store(curr_out_ptr + out_offs, out, mask=row_mask)
+    tl.store(curr_out_ptr + out_offs, out, mask=elem_mask)
 
     # store reduced output lse
     tl.store(curr_out_lse_ptr + out_lse_offs, out_lse, mask=row_mask)
@@ -520,11 +522,10 @@ def correct_attn_out_lse(
     # ---   calculate grid size   --- #
 
     M, H, N = input.size()  # seqlen_q, num_heads_q, head_dim
-    assert (
-        triton.next_power_of_2(N) == N
-    ), "head_dim must be power of 2 for triton kernel"
-
-    N_BLOCK = N  # N block size, where one head dim is always a single n block
+    # Triton constexpr blocks must be powers of two.  N remains a runtime
+    # value so the kernel can mask the padded columns for non-power-of-two
+    # head dimensions (for example, head_dim=80).
+    N_BLOCK = triton.next_power_of_2(N)
     # Shard seqlen_q with M_BLOCK=128 on Hopper+ (CC major >= 9); use 64 on older
     # GPUs where the kernel's shared-memory usage at M_BLOCK=128 exceeds the limit.
     sm_major, _ = torch.cuda.get_device_capability(out1.device)
@@ -551,6 +552,7 @@ def correct_attn_out_lse(
         input_lse_stride_s,
         input_lse_stride_nh,
         M,
+        N,
         M_BLOCK,
         N_BLOCK,
         reduce_dtype,

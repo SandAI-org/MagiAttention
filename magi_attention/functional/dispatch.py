@@ -29,17 +29,17 @@ def _select_local_chunks(
     rank: int,
     seq_dim: int,
 ) -> torch.Tensor:
-    """Split *x* into chunks and concat only the ones assigned to *rank*.
+    """Concat only the chunks assigned to *rank*.
 
-    ``torch.split`` / ``torch.chunk`` are view-only (zero-copy); the single
-    ``torch.cat`` copies only O(shard_seqlen) data instead of the full sequence.
+    Each ``narrow`` is a view.  Building only this rank's views avoids
+    materializing all ``num_chunks`` views again for every dispatched tensor;
+    the single ``torch.cat`` still copies only O(shard_seqlen) data.
     """
-    local_chunk_idxs = meta.partitions[rank]
-    if meta.chunk_actual_sizes is not None:
-        all_chunks = torch.split(x, meta.chunk_actual_sizes, dim=seq_dim)
-    else:
-        all_chunks = torch.chunk(x, chunks=meta.num_chunks, dim=seq_dim)
-    return torch.cat([all_chunks[i] for i in local_chunk_idxs], dim=seq_dim)
+    local_ranges = (meta._chunk_range(chunk_id) for chunk_id in meta.partitions[rank])
+    return torch.cat(
+        [x.narrow(seq_dim, start, end - start) for start, end in local_ranges],
+        dim=seq_dim,
+    )
 
 
 def _gather_and_unpermute(
@@ -58,13 +58,29 @@ def _gather_and_unpermute(
     if meta.chunk_actual_sizes is not None:
         perm_sizes = [meta.chunk_actual_sizes[i] for i in meta.partitions_perm_idxs]
         perm_chunks = torch.split(x_perm, perm_sizes, dim=seq_dim)
-    else:
-        perm_chunks = torch.chunk(x_perm, meta.num_chunks, dim=seq_dim)
+        return torch.cat(
+            [perm_chunks[i] for i in meta.partitions_unperm_idxs],
+            dim=seq_dim,
+        )
 
-    return torch.cat(
-        [perm_chunks[i] for i in meta.partitions_unperm_idxs],
-        dim=seq_dim,
+    unpermute_indices = meta.device_partitions_unperm_idxs
+    if unpermute_indices is None:
+        perm_chunks = torch.chunk(x_perm, meta.num_chunks, dim=seq_dim)
+        return torch.cat(
+            [perm_chunks[i] for i in meta.partitions_unperm_idxs],
+            dim=seq_dim,
+        )
+
+    seq_dim %= x_perm.ndim
+    perm_chunks = x_perm.unflatten(
+        seq_dim,
+        (meta.num_chunks, meta.chunk_size),
     )
+    return torch.index_select(
+        perm_chunks,
+        seq_dim,
+        unpermute_indices,
+    ).flatten(seq_dim, seq_dim + 1)
 
 
 def _permute_and_reduce_scatter(

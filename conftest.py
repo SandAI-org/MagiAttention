@@ -30,6 +30,7 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "slow: marks a test as slow to run")
+    config.addinivalue_line("markers", "gpu: requires a CUDA GPU")
 
     attn_config_filter = config.getoption("--test-attn-config", default=None)
     if attn_config_filter is not None:

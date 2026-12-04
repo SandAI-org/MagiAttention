@@ -23,7 +23,7 @@ from typing_extensions import deprecated
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta, AttnRanges
 from magi_attention.common.enum import AttnMaskType
-from magi_attention.config import DistAttnConfig
+from magi_attention.config import DEFAULT_DISPATCH_CHUNK_SIZE, DistAttnConfig
 from magi_attention.dist_attn_runtime_mgr import (
     DistAttnRuntimeDict,
     DistAttnRuntimeKey,
@@ -590,6 +590,7 @@ def magi_attn_flex_key(
             )
     else:
         chunk_size = dispatch_config.chunk_size
+    chunk_size = DEFAULT_DISPATCH_CHUNK_SIZE if chunk_size is None else chunk_size
 
     uneven_shard: bool = dispatch_config.uneven_shard
 
@@ -636,15 +637,9 @@ def magi_attn_flex_key(
             f"but got {type(cp_group_or_mesh)=}"
         )
 
-    # Resolve chunk_size: when not provided, derive from total_seqlen_q;
-    # when provided, cap it to satisfy min_chunks_per_rank constraint
     cp_size = dist.get_world_size(cp_group)
-    auto_chunk_size = ceil_div(
-        total_seqlen_q, env.general.min_chunks_per_rank() * cp_size
-    )
-    chunk_size = (
-        min(auto_chunk_size, chunk_size) if chunk_size is not None else auto_chunk_size
-    )
+    if chunk_size <= 0:
+        raise ValueError("DispatchConfig.chunk_size must be positive")
 
     assert ceil_div(total_seqlen_q, chunk_size) >= cp_size, (
         f"The number of chunks (ceil_div({total_seqlen_q}, {chunk_size}) = "
@@ -655,7 +650,7 @@ def magi_attn_flex_key(
     if pad_size != 0:
         warnings.warn(
             "The `pad_size` parameter is deprecated and will be removed in future versions. "
-            "It is now computed internally based on the adjusted chunk_size.",
+            "It is now computed internally based on chunk_size.",
             DeprecationWarning,
             stacklevel=2,
         )

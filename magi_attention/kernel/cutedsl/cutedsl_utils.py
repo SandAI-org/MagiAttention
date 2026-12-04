@@ -504,12 +504,7 @@ sub_packed_f32x2 = partial(
 def atomic_add_fp32(
     a: float | Float32, gmem_ptr: cute.Pointer, *, loc=None, ip=None
 ) -> None:
-    nvvm.atomicrmw(
-        res=T.f32(),
-        op=nvvm.AtomicOpKind.FADD,
-        ptr=gmem_ptr.llvm_ptr,
-        a=Float32(a).ir_value(),
-    )
+    cute.arch.atomic_add(gmem_ptr, Float32(a), loc=loc, ip=ip)
 
 
 @dsl_user_op

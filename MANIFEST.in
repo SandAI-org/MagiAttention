@@ -6,6 +6,7 @@ include LICENSE
 recursive-include magi_attention/csrc/common *.h *.hpp
 recursive-include magi_attention/csrc/extensions *.hpp *.cpp *.cu *.cuh *.h
 recursive-include magi_attention/csrc/flexible_flash_attention *.h *.hpp *.cuh *.cu *.cpp *.jinja *.py
+recursive-include magi_attention/comm/primitive/grpcoll/zero_cta *.cpp *.cu *.h *.hpp
 # Cutlass: keep only headers under include/
 prune magi_attention/csrc/cutlass
 graft magi_attention/csrc/cutlass/include

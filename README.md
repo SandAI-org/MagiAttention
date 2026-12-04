@@ -41,7 +41,7 @@ A Distributed Attention Towards Linear Scalability for Ultra-Long Context, Heter
 
 - [2025/11] 🚀 We release [MagiAttention-v1.0.5](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.5) with native support for **(distributed) learnable attention sink** mechanism in both Flex-Flash-Attention and MagiAttention, plus a drop-in integration for Flash-Attention via our [Extensions](https://github.com/SandAI-org/MagiAttention/tree/v1.0.5/extensions#flashattention-with-attention-sink), alongside which we provide a [blog post](https://sandai-org.github.io/MagiAttention/blog/ffa_with_sink) that shares our design insights and implementation details. Furthermore, we support **native group collective kernels for intranode communication** based on [DeepEP](https://github.com/deepseek-ai/DeepEP) as an experimental feature.
 - [2025/09] 📌 We release [MagiAttention-v1.0.4](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.4) to update the API, **support compilable and jit-built FFA**, optimize the performance for sparse scenarios, reduce the workspace memory usage, and engage some experimental features in progress.
-- [2025/07] 🚀 We release [MagiAttention-v1.0.3](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.3) with improvements including [documentation](https://SandAI-org.github.io/MagiAttention/docs/), **support for all four mask types with arbitary overlapping**, deterministic mode, API updates, FFA performance enhancements with bug fixes, optimized dispatch solvers, hierarchical-comm support, and example codes to train Llama-3 1B model with MagiAttention + FSDP / Transformers.
+- [2025/07] 🚀 We release [MagiAttention-v1.0.3](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.3) with improvements including [documentation](https://SandAI-org.github.io/MagiAttention/docs/), **support for all four mask types with arbitrary overlapping**, deterministic mode, API updates, FFA performance enhancements with bug fixes, optimized dispatch solvers, hierarchical-comm support, and example codes to train Llama-3 1B model with MagiAttention + FSDP / Transformers.
 - [2025/06] 📌 We release [MagiAttention-v1.0.2](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.2) to provide the example code to **integrate Megatron-LM with MagiAttention** with several training convergence experiments (*see [here](./examples/megatron/README.md) for more details*), with some bug fixes and a roadmap added.
 - [2025/05] 📌 We release [MagiAttention-v1.0.1](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.1) to support overlapped q_ranges when all mask types are `FULL`, with some code cleanup and bug fixes.
 - [2025/04] 🎉 We release [MagiAttention-v1.0.0](https://github.com/SandAI-org/MagiAttention/releases/tag/v1.0.0) with its [blog](https://SandAI-org.github.io/MagiAttention/blog/): a distributed attention towards linear scalability for ultra-long context, heterogeneous mask training.
@@ -124,7 +124,7 @@ For detailed performance benchmarks of MagiAttention on various hardware setups 
 
 ## Contributing 🤝
 
-We welcome and value any contributions and collaborations. Please check out [CONTRIBUTING.md](./CONTRIBUTING.md) for how to get involved.
+We welcome and value any contributions and collaborations. Please check out [Contributing Guide](https://SandAI-org.github.io/MagiAttention/docs/main/developer_guide/contributing.html) for how to get involved.
 
 
 ## WeChat Group 💬
@@ -166,13 +166,11 @@ We would like to thank everyone who contributed to the development of MagiAttent
 | :------------ | :-------------------------- | :------------------------------ | :------------------------------------------- |
 | Zewei Tao     | SandAI                      | <zeweitao@sand.ai>              | [littsk](https://github.com/littsk)          |
 | Yunpeng Huang | SandAI                      | <yunpenghuang@sand.ai>          | [Strivin0311](https://github.com/Strivin0311)|
-| Qiangang Wang | SandAI, Nanjing University  | <522024330081@smail.nju.edu.cn> | [WT1W](https://github.com/WT1W)              |
-| Hanwen Sun    | Peking University           | <sunhanwen@stu.pku.edu.cn>      | [hanwen-sun](https://github.com/hanwen-sun)  |
 | Jin Li        | SandAI, Tsinghua University | <2609835176@qq.com>             | [lijinnn](https://github.com/lijinnn)        |
-| Tao Bu        | SandAI, Nanjing University  | <502024330002@smail.nju.edu.cn> | [Big-TRex](https://github.com/Big-TRex)      |
+| Hao Chen      | SandAI, Xiamen University   | <haoc80996@gmail.com>           | [cherhh](https://github.com/cherhh)          |
+| Zhiyao Cen    | SandAI, Tsinghua University | <2523403608@qq.com>             | [cennn](https://github.com/cennn)            |
 | Bowen Zeng    | Zhejiang University         | <zbw.cs@zju.edu.cn>             | [KevinZeng08](https://github.com/KevinZeng08)|
 | Yufeng Yang   | Minimax                     | <793626853@qq.com>              | [demonatic](https://github.com/demonatic)    |
-| Zhiyao Cen    | SandAI, Tsinghua University | <2523403608@qq.com>             | [cennn](https://github.com/cennn)            |
 
 
 ### Early-Stage Contributors
@@ -181,6 +179,9 @@ We would like to thank everyone who contributed to the development of MagiAttent
 
 | Member        | Affiliations                | Email                           | GitHub Account                                    |
 | :------------ | :-------------------------- | :------------------------------ | :------------------------------------------------ |
+| Qiangang Wang | Nanjing University          | <522024330081@smail.nju.edu.cn> | [WT1W](https://github.com/WT1W)                   |
+| Tao Bu        | Nanjing University          | <502024330002@smail.nju.edu.cn> | [Big-TRex](https://github.com/Big-TRex)           |
+| Hanwen Sun    | Peking University           | <sunhanwen@stu.pku.edu.cn>      | [hanwen-sun](https://github.com/hanwen-sun)       |
 | WenYang Fang  | Nanjing University          | <fwy@smail.nju.edu.cn>          | [kagami4243](https://github.com/kagami4243)       |
 | Siyuang Yan   | Nanjing University          | <siyuanyan@smail.nju.edu.cn>    | [FibonaccciYan](https://github.com/FibonaccciYan) |
 | Zixu Jiang    | Nanjing University          | <522023330040@smail.nju.edu.cn> | [191220042](https://github.com/191220042)         |
@@ -189,11 +190,15 @@ We would like to thank everyone who contributed to the development of MagiAttent
 | Jingwei Xu    | Nanjing University          | <jingweix@nju.edu.cn>           | [paragonlight](https://github.com/paragonlight)   |
 
 
+### Special Thanks
+
+We sincerely thank the NVIDIA DevTech team—especially Jerry Chen <cjerry@nvidia.com>, Jiayu Sun <jiayus@nvidia.com>, and Jemiry Guo <jemiryg@nvidia.com>—for their continuous technical support.
+
 ## Star History ⭐
 
 <div align="center">
-  <a href="https://star-history.com/#SandAI-org/MagiAttention&Date">
-    <img src="https://api.star-history.com/svg?repos=SandAI-org/MagiAttention&type=Date" alt="Star History Chart" style="max-width: 60%; height: auto;"/>
+  <a href="https://star-history.dera.page/#SandAI-org/MagiAttention&Date">
+    <img src="https://star-history.dera.page/svg?repos=SandAI-org/MagiAttention&type=Date" alt="Star History Chart" style="max-width: 60%; height: auto;"/>
   </a>
 </div>
 

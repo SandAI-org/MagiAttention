@@ -26,6 +26,7 @@ __all__ = [
     "is_fwd_high_precision_reduce_enable",
     "is_bwd_high_precision_reduce_enable",
     "is_native_grpcoll_enable",
+    "is_zero_cta_comm_enable",
     "dsink_all_reduce_op",
 ]
 
@@ -134,6 +135,18 @@ def is_native_grpcoll_enable() -> bool:
     thus please do NOT enable it unless you know exactly what you are doing
     """
     return os.environ.get("MAGI_ATTENTION_NATIVE_GRPCOLL", "0") == "1"
+
+
+def is_zero_cta_comm_enable() -> bool:
+    """Return whether group-cast/reduce uses the NCCL zero-CTA backend.
+
+    Enabled by default. Set ``MAGI_ATTENTION_ZERO_CTA_COMM=0`` to disable.
+    The backend requires a ZERO-policy ProcessGroupNCCL and NCCL >= 2.30.
+    Metadata must be prepared with ``ZeroCTACollectiveArg`` before entering
+    the collective hot path.
+    """
+
+    return os.environ.get("MAGI_ATTENTION_ZERO_CTA_COMM", "1") == "1"
 
 
 def dsink_all_reduce_op() -> str:

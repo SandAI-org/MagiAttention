@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from magi_attention import env
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
 from magi_attention.meta.solver.dispatch_solver import (
+    DEFAULT_DISPATCH_CHUNK_SIZE,
     BSDispatchAlg,
     DispatchAlg,
     DispatchConfig,
@@ -34,6 +35,7 @@ from magi_attention.meta.solver.overlap_solver import (
 )
 
 __all__ = [
+    "DEFAULT_DISPATCH_CHUNK_SIZE",
     "DistAttnConfig",
     "DispatchConfig",
     "DispatchAlg",

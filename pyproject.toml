@@ -58,6 +58,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+"magi_attention.meta.solver" = ["native/*.c"]
 "magi_attention" = [
     # include pyi files
     "*.pyi",
@@ -80,6 +81,11 @@ exclude = [
     "csrc/comm/**/*.cpp",
     "csrc/comm/**/*.cuh",
     "csrc/comm/**/*.cu",
+    # MSA zero-CTA full-chain CUDA extension sources loaded at runtime
+    "comm/primitive/grpcoll/zero_cta/*.cpp",
+    "comm/primitive/grpcoll/zero_cta/*.cu",
+    "comm/primitive/grpcoll/zero_cta/*.h",
+    "comm/primitive/grpcoll/zero_cta/*.hpp",
     # only ship CUTLASS public headers
     "csrc/cutlass/include/**",
     # include instantiations of flexible_flash_attention

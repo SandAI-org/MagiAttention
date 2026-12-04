@@ -111,6 +111,7 @@ class DispatchAlgType(Enum):
     DYNAMIC_PROGRAMMING = "dynamic_programming"
     BINARY_SEARCH = "binary_search"
     MIN_HEAP = "min_heap"
+    HIERARCHICAL = "hierarchical"
     TOPP_HEAP = "topp_heap"
     BACKTRACKING_PRUNING = "backtracing_pruning"
     RANDOM_SELECT = "random_select"
@@ -144,6 +145,7 @@ class MagiAttentionKernelBackend(Enum):
     SDPA = "sdpa"
     SDPA_OL = "sdpa_ol"
     FA4 = "fa4"
+    CUDNN = "cudnn"
 
 
 class MagiAttentionPrecision(Enum):

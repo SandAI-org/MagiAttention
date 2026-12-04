@@ -51,7 +51,7 @@ If you insist on using `CUDA-12` based containers, you can set the environment v
 * git commands:
 
     ```bash
-    git clone https://github.com/SandAI-org/MagiAttention.git
+    git clone --branch magi-sparse https://github.com/SandAI-org/MagiAttention.git
 
     cd MagiAttention
 
@@ -87,8 +87,10 @@ This step needs to be performed on the **BARE-METAL HOST OPERATING SYSTEM**, **N
 
 ### Install flash_attn_cute (optional)
 
+The CuTe DSL backends require `nvidia-cutlass-dsl>=4.8.1` and `quack-kernels==0.6.5`. For CUDA 13, install `nvidia-cutlass-dsl[cu13]>=4.8.1` and keep the DSL runtime wheels at the same version. Update the FlashAttention submodule with `git submodule update --init --recursive` before installing `flash_attn_cute`.
+
 :::{note}
-If you would like to try MagiAttention on Ampere or Blackwell, for now you're required to install `flash_attn_cute` package to enable [FFA_FA backend](https://SandAI-org.github.io/MagiAttention/docs/main/blog/blackwell_ffa_fa4.html) as a temporary workaround.
+Install `flash_attn_cute` to use the [FFA_FA4 backend](https://SandAI-org.github.io/MagiAttention/docs/main/blog/blackwell_ffa_fa4.html).
 :::
 
 * bash script:
@@ -116,6 +118,14 @@ We have several [environment variables](https://SandAI-org.github.io/MagiAttenti
 
     ```bash
     pip install --no-build-isolation .
+    ```
+
+* NVIDIA Flex Attention backend:
+
+    ```bash
+    bash scripts/install_cudnn_flex_attn.sh
+    unset MAGI_ATTENTION_FA4_BACKEND MAGI_ATTENTION_SDPA_BACKEND
+    export MAGI_ATTENTION_KERNEL_BACKEND=cudnn
     ```
 
 * pip install command for Blackwell:

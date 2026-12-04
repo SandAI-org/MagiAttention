@@ -54,11 +54,16 @@ file(GLOB SOURCES
 # (e.g., .cpython-312-x86_64-linux-gnu.so) and removes the 'lib' prefix.
 python3_add_library(magi_attn_ext MODULE ${SOURCES} WITH_SOABI)
 
-# Set Language Standards
+# Set Language Standards (PyTorch >= 2.15 headers require C++20)
+if(Torch_VERSION VERSION_GREATER_EQUAL "2.15")
+    set(MAGI_CXX_STANDARD 20)
+else()
+    set(MAGI_CXX_STANDARD 17)
+endif()
 set_target_properties(magi_attn_ext PROPERTIES
-    CXX_STANDARD 17
+    CXX_STANDARD ${MAGI_CXX_STANDARD}
     CXX_STANDARD_REQUIRED ON
-    CUDA_STANDARD 17
+    CUDA_STANDARD ${MAGI_CXX_STANDARD}
     CUDA_STANDARD_REQUIRED ON
 )
 

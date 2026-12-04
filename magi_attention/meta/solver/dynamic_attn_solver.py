@@ -308,9 +308,9 @@ class DynamicAttnSolver(BaseDistAttnSolver):
         except Exception as e:  # pragma: no cover - debug only
             raise e
 
+    @staticmethod
     @nvtx.instrument_nvtx
     def _calc_intersection_with_index(
-        self,
         rangesA: AttnRanges,
         rangesB: list[tuple[AttnRange, int]],
     ) -> list[list[int]]:
@@ -337,9 +337,9 @@ class DynamicAttnSolver(BaseDistAttnSolver):
                 j += 1
         return intersections
 
+    @staticmethod
     @nvtx.instrument_nvtx
     def _calc_intersection(
-        self,
         rangesA: AttnRanges,
         rangesB: AttnRanges,
     ) -> list[list[int]]:
@@ -367,46 +367,33 @@ class DynamicAttnSolver(BaseDistAttnSolver):
                 j += 1
         return intersections
 
-    def make_split_alignment(self, ranges: AttnRanges, calc_kv: bool) -> AttnRanges:
-        if calc_kv and self.split_alignment_kv > 1:
-            return ranges.merge_with_split_alignment(
-                split_alignment=self.split_alignment_kv
-            )
-        elif not calc_kv and self.split_alignment_qo > 1:
-            return ranges.merge_with_split_alignment(
-                split_alignment=self.split_alignment_qo
-            )
-        return ranges
-
-    @nvtx.instrument_nvtx
-    def _calc_group_collective_arg(
-        self,
-        calc_kv: bool = True,
-        calc_local_range: bool = True,
+    @staticmethod
+    def _calc_group_collective_arg_from_ranges(
+        *,
+        host_ranges: list[AttnRanges],
+        calc_ranges_per_rank: list[AttnRanges],
+        cp_rank: int,
+        cp_size: int,
+        cp_group: dist.ProcessGroup | None,
+        cp_mesh: DeviceMesh | None,
+        deterministic: bool,
+        split_alignment: int,
+        calc_local_range: bool,
     ) -> GroupCollectiveArg:
-        host_ranges = self.host_ranges_k if calc_kv else self.host_ranges_q
         # =========== process local-calc-remote-hold message ===========
         indexed_remote_hold_ranges = []
         for idx, intervals in enumerate(host_ranges):
             # if calc_local_range == True, host range needs send to itself
-            if (idx != self.cp_rank) or calc_local_range:
+            if (idx != cp_rank) or calc_local_range:
                 indexed_remote_hold_ranges.extend(
                     [(interval, idx) for interval in intervals]
                 )
         # sort with range start
         indexed_remote_hold_ranges.sort(key=lambda x: x[0].start)
 
-        local_calc_ranges: AttnRanges = (
-            self.remote_bucket_this_rank.get_kv_ranges_union()
-            if calc_kv
-            else self.remote_bucket_this_rank.get_qo_ranges_union()
-        )
-
-        # make split_alignment for group collective optimization
-        local_calc_ranges = self.make_split_alignment(local_calc_ranges, calc_kv)
-
+        local_calc_ranges = calc_ranges_per_rank[cp_rank]
         # local_calc_ranges is sorted and merged
-        intersections = self._calc_intersection_with_index(
+        intersections = DynamicAttnSolver._calc_intersection_with_index(
             local_calc_ranges, indexed_remote_hold_ranges
         )
 
@@ -415,33 +402,18 @@ class DynamicAttnSolver(BaseDistAttnSolver):
         src_index_list = [x[2] for x in intersections]
 
         # =========== process local-hold-remote-calc message ===========
-        host_ranges_this_rank: AttnRanges = host_ranges[self.cp_rank]
+        host_ranges_this_rank: AttnRanges = host_ranges[cp_rank]
         # host_ranges is sorted and merged
 
         # Obtain the sending ranges and ranks using the scan line method
         scanning_line_event = []
-        for remote_rank in range(self.cp_size):
+        for remote_rank in range(cp_size):
             # calc global range do not need host range communicate to itself
-            if (not calc_local_range) and remote_rank == self.cp_rank:
+            if (not calc_local_range) and remote_rank == cp_rank:
                 continue
-            # calc local range need host range communicate to itself when have calc job
-            if calc_local_range and remote_rank == self.cp_rank:
-                remote_calc_ranges = (
-                    self.remote_bucket_this_rank.get_kv_ranges_union()
-                    if calc_kv
-                    else self.remote_bucket_this_rank.get_qo_ranges_union()
-                )
-            else:
-                remote_calc_ranges = (
-                    self.bucket_per_rank[remote_rank].get_kv_ranges_union()
-                    if calc_kv
-                    else self.bucket_per_rank[remote_rank].get_qo_ranges_union()
-                )
+            remote_calc_ranges = calc_ranges_per_rank[remote_rank]
 
-            # make split_alignment for group collective optimization
-            remote_calc_ranges = self.make_split_alignment(remote_calc_ranges, calc_kv)
-
-            intersections = self._calc_intersection(
+            intersections = DynamicAttnSolver._calc_intersection(
                 host_ranges_this_rank, remote_calc_ranges
             )
             for interval in intersections:
@@ -485,16 +457,67 @@ class DynamicAttnSolver(BaseDistAttnSolver):
             output_split_size_list=output_split_size_list,
             dst_indices_list=dst_indices_list,
             src_index_list=src_index_list,
-            rank=self.cp_rank,
-            world_size=self.cp_size,
-            group=self.cp_group,
-            device_mesh=self.cp_mesh,
-            deterministic=self.deterministic,
-            split_alignment=self.split_alignment_kv
-            if calc_kv
-            else self.split_alignment_qo,
+            rank=cp_rank,
+            world_size=cp_size,
+            group=cp_group,
+            device_mesh=cp_mesh,
+            deterministic=deterministic,
+            split_alignment=split_alignment,
         )
         return group_collective_arg
+
+    def make_split_alignment(self, ranges: AttnRanges, calc_kv: bool) -> AttnRanges:
+        if calc_kv and self.split_alignment_kv > 1:
+            return ranges.merge_with_split_alignment(
+                split_alignment=self.split_alignment_kv
+            )
+        elif not calc_kv and self.split_alignment_qo > 1:
+            return ranges.merge_with_split_alignment(
+                split_alignment=self.split_alignment_qo
+            )
+        return ranges
+
+    @nvtx.instrument_nvtx
+    def _calc_group_collective_arg(
+        self,
+        calc_kv: bool = True,
+        calc_local_range: bool = True,
+    ) -> GroupCollectiveArg:
+        host_ranges = self.host_ranges_k if calc_kv else self.host_ranges_q
+        calc_ranges_per_rank = []
+        for remote_rank in range(self.cp_size):
+            # local output ranges always come from this rank's remote bucket;
+            # calc_local_range only controls whether self routes are emitted.
+            if remote_rank == self.cp_rank:
+                remote_calc_ranges = (
+                    self.remote_bucket_this_rank.get_kv_ranges_union()
+                    if calc_kv
+                    else self.remote_bucket_this_rank.get_qo_ranges_union()
+                )
+            else:
+                remote_calc_ranges = (
+                    self.bucket_per_rank[remote_rank].get_kv_ranges_union()
+                    if calc_kv
+                    else self.bucket_per_rank[remote_rank].get_qo_ranges_union()
+                )
+
+            # make split_alignment for group collective optimization
+            remote_calc_ranges = self.make_split_alignment(remote_calc_ranges, calc_kv)
+            calc_ranges_per_rank.append(remote_calc_ranges)
+
+        return self._calc_group_collective_arg_from_ranges(
+            host_ranges=host_ranges,
+            calc_ranges_per_rank=calc_ranges_per_rank,
+            cp_rank=self.cp_rank,
+            cp_size=self.cp_size,
+            cp_group=self.cp_group,
+            cp_mesh=self.cp_mesh,
+            deterministic=self.deterministic,
+            split_alignment=(
+                self.split_alignment_kv if calc_kv else self.split_alignment_qo
+            ),
+            calc_local_range=calc_local_range,
+        )
 
     @nvtx.instrument_nvtx
     def make_comm_meta(self) -> CommMeta:

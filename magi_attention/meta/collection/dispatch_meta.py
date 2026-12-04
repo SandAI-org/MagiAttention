@@ -111,6 +111,9 @@ class DispatchMeta:
         return position_ids
 
     def __post_init__(self) -> None:
+        # Runtime-only MSA cache; keep device state out of host metadata fields.
+        self.device_partitions_unperm_idxs: torch.Tensor | None = None
+
         # sanity check
         assert len(self.partitions) == self.cp_size
         assert (

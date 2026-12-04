@@ -48,6 +48,7 @@ setup(
     long_description_content_type="text/markdown",
     install_requires=[
         "magi_attention",
+        "minimax-msa[msa-v2] @ git+https://github.com/MiniMax-AI/MSA.git@ebe84f7b6035aba35afd52c1be788c4271bbcd6b",
     ],
     classifiers=[
         "Programming Language :: Python :: 3",

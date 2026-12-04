@@ -680,7 +680,7 @@ class TestRefAttnFunc(DistTestBase):
 
     @parameterize("seqlen", [1024, 2049, 4090])
     @parameterize("num_heads", [1, 3, 8])
-    @parameterize("head_dim", [64, 128])
+    @parameterize("head_dim", [64, 80, 96, 112, 128])
     @parameterize("inplace", [False, True])
     @parameterize("contiguous", [True, False])
     def test_correct_attn_out_lse(
@@ -717,6 +717,13 @@ class TestRefAttnFunc(DistTestBase):
             lse_to_correct = lse_to_correct.contiguous()
             corrected_out = corrected_out.contiguous()
             corrected_lse = corrected_lse.contiguous()
+        else:
+            # Keep the logical values and shape while exercising the
+            # arbitrary strides accepted by the Triton kernel.
+            out_to_correct = out_to_correct.transpose(0, 1)
+            lse_to_correct = lse_to_correct.transpose(0, 1)
+            corrected_out = corrected_out.transpose(0, 1)
+            corrected_lse = corrected_lse.transpose(0, 1)
 
         out_to_correct_ref = out_to_correct.clone()
         lse_to_correct_ref = lse_to_correct.clone()

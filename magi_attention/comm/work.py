@@ -51,6 +51,12 @@ class GeneralWork:
                     work.current_stream_wait()
                 case None:
                     pass
+                case _ if callable(getattr(work, "wait", None)):
+                    # TorchBind custom classes returned by extension ops are
+                    # represented as torch.ScriptObject rather than the
+                    # Python ``torch.distributed.Work`` wrapper.  They still
+                    # implement the same stream-ordering ``wait`` contract.
+                    work.wait()
                 case _:
                     raise TypeError(f"Unsupported type: {type(work)=}")
 

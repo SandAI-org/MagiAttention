@@ -14,11 +14,13 @@
 
 import heapq
 import math
+import os
 import random
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from functools import cmp_to_key
+from numbers import Integral
 from typing import Callable, TypeVar
 
 import torch.nn as nn
@@ -356,6 +358,96 @@ class SortedSequentialSelectAlg(DispatchAlg):
 
 
 @dataclass(frozen=True)
+class HierarchicalCostConfig:
+    """KV transfer weights for placement; bandwidths are in GB/s (10**9 B/s)."""
+
+    intra_domain_bandwidth_gbps: float = 720.0
+    cross_domain_bandwidth_gbps: float = 42.5
+    kv_bytes_per_token: int = 4096
+
+    def __post_init__(self) -> None:
+        if type(self.kv_bytes_per_token) is not int or self.kv_bytes_per_token < 1:
+            raise ValueError("kv_bytes_per_token must be a positive integer")
+        for bandwidth in (
+            self.intra_domain_bandwidth_gbps,
+            self.cross_domain_bandwidth_gbps,
+        ):
+            if not math.isfinite(bandwidth) or bandwidth <= 0:
+                raise ValueError("bandwidths must be finite and positive")
+
+
+@dataclass(frozen=True)
+class HierarchicalDispatchAlg(DispatchAlg):
+    """Whole-group placement with capacity-limited shards and two-phase tail repair.
+
+    ``repair_threshold`` gates both repair phases: ratios at or below it skip
+    all repair. Above it, compute repair runs until reaching the threshold or
+    exhausting its search, followed by communication repair. Each phase permits
+    at most ``max_refinement_steps`` exchanges; zero disables both.
+
+    Set ``domain_size=None`` to derive the domain width from the CP size and
+    ``NVL_DOMAIN_SIZE`` (default 8). An explicit positive width is used as given.
+
+    Placement and repair run in a C11 shared library, compiled at package build time.
+    Placement runs serially because rank candidates share global traffic state.
+    """
+
+    domain_size: int | None = 8
+    cost_model: HierarchicalCostConfig = field(default_factory=HierarchicalCostConfig)
+    max_refinement_steps: int = 32
+    repair_threshold: float = 1.04
+
+    def __post_init__(self) -> None:
+        if self.domain_size is not None and (
+            type(self.domain_size) is not int or self.domain_size < 1
+        ):
+            raise ValueError("domain_size must be a positive integer")
+        if not isinstance(self.cost_model, HierarchicalCostConfig):
+            raise TypeError("cost_model must be a HierarchicalCostConfig")
+        if type(self.max_refinement_steps) is not int or self.max_refinement_steps < 0:
+            raise ValueError("max_refinement_steps must be a non-negative integer")
+        if (
+            not isinstance(self.repair_threshold, (int, float))
+            or isinstance(self.repair_threshold, bool)
+            or not math.isfinite(self.repair_threshold)
+            or self.repair_threshold < 1.0
+        ):
+            raise ValueError("repair_threshold must be finite and at least 1")
+
+    def for_cp_size(self, cp_size: int) -> "HierarchicalDispatchAlg":
+        """Resolve an automatic domain width without crossing NVLink boundaries."""
+        if self.domain_size is not None:
+            return self
+        nvl_size = int(os.environ.get("NVL_DOMAIN_SIZE", "8"))
+        if nvl_size < 1 or cp_size < 1:
+            raise ValueError("NVL_DOMAIN_SIZE and CP size must be positive")
+        return replace(self, domain_size=math.gcd(cp_size, min(cp_size, nvl_size)))
+
+    @property
+    def type(self) -> DispatchAlgType:
+        return DispatchAlgType.HIERARCHICAL
+
+    @property
+    def is_optimal(self) -> bool:
+        return False
+
+    @property
+    def is_partitions_returned(self) -> bool:
+        return True
+
+    @property
+    def is_equal_num_workloads(self) -> bool:
+        return False
+
+    @property
+    def is_affinity_considered(self) -> bool:
+        return True
+
+
+DEFAULT_DISPATCH_CHUNK_SIZE = 2048
+
+
+@dataclass(frozen=True)
 class DispatchConfig:
     """The config dataclass for load-balanced dispatching"""
 
@@ -591,6 +683,7 @@ class DispatchSolver(nn.Module):
         self.alg = alg
 
         self.solve_func = {
+            DispatchAlgType.HIERARCHICAL: self._solve_with_hierarchical,
             DispatchAlgType.LOWER_BOUND: self._solve_with_lb,
             DispatchAlgType.DYNAMIC_PROGRAMMING: self._solve_with_dp,
             DispatchAlgType.BINARY_SEARCH: self._solve_with_bs,
@@ -642,6 +735,23 @@ class DispatchSolver(nn.Module):
         )
 
         return self.solution
+
+    def _solve_with_hierarchical(self, dispatch_data: DispatchData, **kwargs) -> None:
+        from .hierarchical import solve_hierarchical
+
+        assert isinstance(self.alg, HierarchicalDispatchAlg)
+        result = solve_hierarchical(dispatch_data, self.alg)
+        self.minimax_workload = result.minimax_workload
+        self.bucket_partitions = result.bucket_partitions
+        self.bucket_workloads = [
+            sum(
+                int(dispatch_data.jobs[j].workload)
+                if isinstance(dispatch_data.jobs[j].workload, Integral)
+                else dispatch_data.jobs[j].workload
+                for j in part
+            )
+            for part in result.bucket_partitions
+        ]
 
     def _solve_with_lb(
         self,

@@ -28,6 +28,10 @@ from ._group_collective_hier import (
     hier_group_reduce_impl_with_a2av,
 )
 from ._native_grpcoll_impl import native_group_cast_impl, native_group_reduce_impl
+from ._zero_cta_rma_grpcoll_impl import (
+    zero_cta_group_cast_impl,
+    zero_cta_group_reduce_impl,
+)
 
 __all__ = [
     "group_cast",
@@ -153,6 +157,19 @@ def group_cast(
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
     """
+
+    # Only MSA supplies zero-CTA metadata; dense attention keeps its usual backend.
+    if env.comm.is_zero_cta_comm_enable() and kwargs.get("zero_cta_arg") is not None:
+        return zero_cta_group_cast_impl(
+            input=input,
+            output=output,
+            collective_arg=kwargs.pop("zero_cta_arg", None),
+            group=group,
+            async_op=async_op,
+            cast_lse=cast_lse,
+            input_lse=input_lse,
+            output_lse=output_lse,
+        )
 
     if env.comm.is_hierarchical_comm_enable():
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group-cast
@@ -348,6 +365,21 @@ def group_reduce(
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
     """
+
+    # Only MSA supplies zero-CTA metadata; dense attention keeps its usual backend.
+    if env.comm.is_zero_cta_comm_enable() and kwargs.get("zero_cta_arg") is not None:
+        return zero_cta_group_reduce_impl(
+            input=input,
+            output=output,
+            collective_arg=kwargs.pop("zero_cta_arg", None),
+            group=group,
+            async_op=async_op,
+            reduce_op=reduce_op,
+            acc_reduce=acc_reduce,
+            comm_dtype=comm_dtype,
+            input_lse=input_lse,
+            output_lse=output_lse,
+        )
 
     if env.comm.is_hierarchical_comm_enable():
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group collective

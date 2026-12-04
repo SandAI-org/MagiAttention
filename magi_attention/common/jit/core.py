@@ -35,6 +35,7 @@ import warnings
 from pathlib import Path
 from typing import Callable, List, Optional
 
+import torch
 from filelock import FileLock
 from torch.utils.cpp_extension import _import_module_from_library
 
@@ -263,10 +264,17 @@ def gen_jit_spec(
         needs_device_linking,
     )
 
-    cflags = ["-O3", "-std=c++17", "-Wno-switch-bool"]
+    aten_header = Path(torch.__file__).resolve().parent / "include" / "ATen" / "ATen.h"
+    cxx_std = (
+        "-std=c++20"
+        if aten_header.is_file()
+        and "C++20 or later" in aten_header.read_text(errors="ignore")
+        else "-std=c++17"
+    )
+    cflags = ["-O3", cxx_std, "-Wno-switch-bool"]
     cuda_cflags = [
         "-O3",
-        "-std=c++17",
+        cxx_std,
         "-use_fast_math",
         "-DCUTLASS_ENABLE_GDC_FOR_SM90",  # For PDL
         "-DCUTE_SM90_EXTENDED_MMA_SHAPES_ENABLED",  # Necessary for the WGMMA shapes that we use

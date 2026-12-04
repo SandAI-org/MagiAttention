@@ -23,6 +23,7 @@ from magi_attention.config import DispatchConfig, MinHeapDispatchAlg
 from magi_attention.functional.dispatch import dispatch_func, undispatch_func
 from magi_attention.meta import make_dispatch_meta_from_qk_ranges
 from magi_attention.testing.dist_common import DistTestBase, with_comms
+from magi_attention.utils.general import _make_device_tensor
 
 WORLD_SIZE = 4
 SEED = 42
@@ -68,6 +69,11 @@ class TestDispatch(DistTestBase):
             is_k_permutable=True,
             uneven_shard=uneven_shard,
         )
+        if meta_q.chunk_actual_sizes is None:
+            meta_q.device_partitions_unperm_idxs = _make_device_tensor(
+                meta_q.partitions_unperm_idxs,
+                dtype=torch.int64,
+            )
         return meta_q
 
     # ------------------------------------------------------------------

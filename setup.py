@@ -16,6 +16,7 @@ import importlib
 import importlib.resources
 import itertools
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from typing import Any
 import torch
 from packaging.version import Version, parse
 from setuptools import Extension, find_namespace_packages, setup
+from setuptools.command.build_ext import build_ext as SetuptoolsBuildExt
 from torch.utils.cpp_extension import CUDA_HOME, BuildExtension, CUDAExtension
 from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
 
@@ -508,13 +510,21 @@ def build_magi_attn_comm_module(
         # "-ftime-report",  # Uncomment for profiling compilation time
     ]
 
+    aten_header = Path(torch.__file__).resolve().parent / "include" / "ATen" / "ATen.h"
+    cxx_std = (
+        "-std=c++20"
+        if aten_header.is_file()
+        and "C++20 or later" in aten_header.read_text(errors="ignore")
+        else "-std=c++17"
+    )
+
     # Flags for the NVIDIA CUDA Compiler (nvcc)
     nvcc_flags = [
         "-O3",
         "-Xptxas",  # Pass arguments to ptxas (PTX assembler)
         "-v",  # Verbose output
         "-Xcompiler",  # Pass arguments to the host compiler
-        "-std=c++17",  # Use C++17 standard
+        cxx_std,  # C++17 (or C++20 on PyTorch >= 2.15)
         "-lineinfo",  # Generate line-number information for profiling
         # "-Xcompiler",  # Uncomment for profiling compilation time
         # "-ftime-report",  # Uncomment for profiling compilation time
@@ -884,7 +894,16 @@ def prebuild_ffa_kernels() -> None:
 
 
 # build ext modules
-ext_modules = []
+hierarchical_compile_args = ["-O3", "-std=c11", "-fno-fast-math", "-ffp-contract=off"]
+if platform.machine() in ("x86_64", "AMD64"):
+    hierarchical_compile_args.extend(["-mpopcnt", "-mbmi"])
+hierarchical_extension = Extension(
+    "magi_attention.meta.solver._hierarchical",
+    sources=["magi_attention/meta/solver/native/hierarchical.c"],
+    extra_compile_args=hierarchical_compile_args,
+    libraries=["m"],
+)
+ext_modules = [hierarchical_extension]
 if not SKIP_CUDA_BUILD:
     # define some paths for the ext modules below
     repo_dir = Path(project_root)
@@ -933,6 +952,23 @@ class MagiAttnBuildExtension(BuildExtension):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+
+    extensions: list[Extension]
+
+    def build_extensions(self) -> None:
+        # Build C11 before PyTorch patches the compiler for C++/CUDA.
+        if sys.platform != "linux" or sys.byteorder != "little":
+            raise RuntimeError("hierarchical dispatch requires little-endian Linux")
+        SetuptoolsBuildExt.build_extension(self, hierarchical_extension)
+        extensions = self.extensions
+        self.extensions = [
+            ext for ext in extensions if ext is not hierarchical_extension
+        ]
+        try:
+            if self.extensions:
+                super().build_extensions()
+        finally:
+            self.extensions = extensions
 
     def initialize_options(self) -> None:
         super().initialize_options()
