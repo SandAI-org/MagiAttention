@@ -26,7 +26,11 @@ from packaging import version
 from magi_attention.common.enum import AttnSinkLayout
 from magi_attention.common.range_merge import merge_ranges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
-from magi_attention.kernel.triton.attn_correction import correct_out_lse_kernel
+from magi_attention.kernel.triton.attn_correction import (
+    PackedAttnLayout,
+    correct_out_lse_kernel,
+    correct_packed_out_lse_,
+)
 from magi_attention.meta.collection.calc_meta import check_fa4_installation
 from magi_attention.utils import nvtx
 from magi_attention.utils.dtype import max_fp_dtype, to_higher_fp_dtype, to_triton_dtype
@@ -396,6 +400,9 @@ def correct_attn_out_lse(
     out2: torch.Tensor,
     lse2: torch.Tensor,
     inplace: bool = False,
+    *,
+    packed_layout: PackedAttnLayout | None = None,
+    logit_bias: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Corrects the attention result given all of the partial out and lse
@@ -408,6 +415,13 @@ def correct_attn_out_lse(
         inplace (bool, optional):
             whether to reduce the corrected results to ``out1`` and ``lse1`` inplace.
             Defaults to ``False``.
+        packed_layout (PackedAttnLayout, optional):
+            maps a prefix of ``out1`` to the packed query rows of ``out2``.
+            Unmapped rows and the suffix keep their first partial. Packed
+            correction returns FP32 LSE and leaves backward to the caller.
+            In-place packed correction requires FP32 ``lse1``.
+        logit_bias (torch.Tensor, optional):
+            per-query-head bias for the packed partial's logits.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: the corrected out and lse
@@ -416,6 +430,31 @@ def correct_attn_out_lse(
         out: [seqlen_q, num_heads_q, head_dim]
         lse: [seqlen_q, num_heads_q]
     """
+
+    if packed_layout is not None:
+        if inplace and lse1.dtype != torch.float32:
+            raise ValueError("In-place packed attention correction requires FP32 lse1")
+        output = out1 if inplace else out1.detach().clone()
+        output_lse = (
+            lse1
+            if inplace
+            else lse1.detach().to(
+                dtype=torch.float32, memory_format=torch.contiguous_format, copy=True
+            )
+        )
+        correct_packed_out_lse_(
+            output,
+            output_lse,
+            out2,
+            lse2,
+            packed_layout,
+            logit_bias.detach().float().contiguous()
+            if logit_bias is not None
+            else None,
+        )
+        return output, output_lse
+    if logit_bias is not None:
+        raise ValueError("logit_bias requires a packed attention layout")
 
     # ---   calculate meta   --- #
 

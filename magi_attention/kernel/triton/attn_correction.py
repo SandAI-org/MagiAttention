@@ -12,6 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Triton kernels for LSE correction and packed attention outputs."""
+
+from dataclasses import dataclass
+
+import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -117,3 +122,239 @@ def correct_out_lse_kernel(
 
     # store reduced output lse
     tl.store(curr_out_lse_ptr + out_lse_offs, out_lse, mask=row_mask)
+
+
+# ---------------------------------------------------------------------------
+# Packed query layout
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PackedAttnLayout:
+    """Map a sequence prefix to a packed attention partial.
+
+    Attributes:
+        row_indices: Base packed row for each token in the prefix. A negative
+            value leaves that token unchanged. The KV group adds to this row.
+        tile_offsets: First query-head slot within the tile for each token.
+        num_tokens: Number of sequence tokens covered by the mapping.
+        heads_per_group: Number of query heads for each packed KV group.
+    """
+
+    row_indices: torch.Tensor
+    tile_offsets: torch.Tensor
+    num_tokens: int
+    heads_per_group: int
+
+
+_PACKED_ROW_BLOCK = 16
+
+
+@triton.jit
+def _correct_packed_out_lse_kernel(
+    out_ptr,  # [S, H, D] sequence-layout output
+    lse_ptr,
+    out_flat_ptr,
+    lse_flat_ptr,
+    qrow0_ptr,
+    t0_ptr,
+    bias_ptr,
+    n_rows,  # V * H
+    H,
+    hpk,
+    s_o_s,
+    s_o_h,
+    s_lw_s,
+    s_lw_h,
+    s_of_q,
+    s_of_t,
+    s_lf_q,
+    s_lf_t,
+    D: tl.constexpr,
+    BR: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    UPDATE_LSE: tl.constexpr,
+):
+    r = tl.program_id(0) * BR + tl.arange(0, BR)
+    mr = r < n_rows
+    s = (r // H).to(tl.int64)
+    h = r % H
+    g = h // hpk
+    j = h % hpk
+    qrow0 = tl.load(qrow0_ptr + s, mask=mr, other=-1)
+    t0 = tl.load(t0_ptr + s, mask=mr, other=0)
+    ok = mr & (qrow0 >= 0)
+    qrow = (qrow0 + g).to(tl.int64)
+    t = (t0 + j).to(tl.int64)
+    d = tl.arange(0, D)
+    lw = tl.load(lse_ptr + s * s_lw_s + h * s_lw_h, mask=ok, other=0.0)
+    ls = tl.load(lse_flat_ptr + qrow * s_lf_q + t * s_lf_t, mask=ok, other=0.0)
+    if HAS_BIAS:
+        ls = ls + tl.load(bias_ptr + h, mask=ok, other=0.0)
+    # torch.logsumexp over the two: m = max (0 if +-inf), log(sum exp(x - m)) + m
+    m = tl.maximum(lw, ls)
+    m = tl.where(tl.abs(m) == float("inf"), 0.0, m)
+    ssum = libdevice.exp(lw - m) + libdevice.exp(ls - m)
+    lse = libdevice.log(ssum) + m
+    w0 = libdevice.exp(lw - lse)
+    w1 = libdevice.exp(ls - lse)
+    fin = (lse == lse) & (tl.abs(lse) != float("inf"))
+    w0 = tl.where(fin, w0, 0.0)
+    w1 = tl.where(fin, w1, 0.0)
+    po = s[:, None] * s_o_s + h.to(tl.int64)[:, None] * s_o_h + d[None, :]
+    ow = tl.load(out_ptr + po, mask=ok[:, None], other=0.0).to(tl.float32)
+    osp = tl.load(
+        out_flat_ptr + (qrow * s_of_q + t * s_of_t)[:, None] + d[None, :],
+        mask=ok[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    acc = libdevice.mul_rn(
+        tl.broadcast_to(w0[:, None], [BR, D]), ow
+    ) + libdevice.mul_rn(tl.broadcast_to(w1[:, None], [BR, D]), osp)
+    tl.store(out_ptr + po, acc.to(out_ptr.dtype.element_ty), mask=ok[:, None])
+    if UPDATE_LSE:
+        tl.store(lse_ptr + s * s_lw_s + h * s_lw_h, lse, mask=ok)
+
+
+def correct_packed_out_lse_(
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    packed_out: torch.Tensor,
+    packed_lse: torch.Tensor,
+    layout: PackedAttnLayout,
+    logit_bias: torch.Tensor | None = None,
+    *,
+    update_lse: bool = True,
+) -> None:
+    """Merge packed rows into the sequence prefix without materializing a gather."""
+    _, heads, head_dim = out.shape
+    if out.stride(-1) != 1 or packed_out.stride(-1) != 1:
+        raise ValueError("Packed attention correction requires unit-stride head_dim")
+    if head_dim & (head_dim - 1):
+        raise ValueError("Packed attention correction requires a power-of-two head_dim")
+    n_rows = layout.num_tokens * heads
+    if n_rows == 0:
+        return
+
+    _correct_packed_out_lse_kernel[(triton.cdiv(n_rows, _PACKED_ROW_BLOCK),)](
+        out,
+        lse,
+        packed_out,
+        packed_lse,
+        layout.row_indices,
+        layout.tile_offsets,
+        logit_bias if logit_bias is not None else packed_lse,
+        n_rows,
+        heads,
+        layout.heads_per_group,
+        out.stride(0),
+        out.stride(1),
+        lse.stride(0),
+        lse.stride(1),
+        packed_out.stride(0),
+        packed_out.stride(1),
+        packed_lse.stride(0),
+        packed_lse.stride(1),
+        D=head_dim,
+        BR=_PACKED_ROW_BLOCK,
+        HAS_BIAS=logit_bias is not None,
+        UPDATE_LSE=update_lse,
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _pack_output_gradients_kernel(
+    out_ptr,  # [V, H, D] final out
+    lse_ptr,  # [V, H] fp32 final lse
+    dout_ptr,  # [V, H, D]
+    qrow0_ptr,
+    t0_ptr,
+    out_p_ptr,  # [R, T, D] contiguous (pre-zeroed)
+    lse_p_ptr,  # [R, T] contiguous fp32 (pre-filled +inf)
+    dout_p_ptr,  # [R, T, D] contiguous (pre-zeroed)
+    n_rows,  # V * H
+    H,
+    hpk,
+    T,
+    s_o_s,
+    s_o_h,
+    s_l_s,
+    s_l_h,
+    s_do_s,
+    s_do_h,
+    D: tl.constexpr,
+    BR: tl.constexpr,
+):
+    r = tl.program_id(0) * BR + tl.arange(0, BR)
+    mr = r < n_rows
+    s = (r // H).to(tl.int64)
+    h = r % H
+    g = h // hpk
+    j = h % hpk
+    qrow0 = tl.load(qrow0_ptr + s, mask=mr, other=-1)
+    t0 = tl.load(t0_ptr + s, mask=mr, other=0)
+    ok = mr & (qrow0 >= 0)
+    p = (qrow0 + g).to(tl.int64) * T + (t0 + j).to(tl.int64)
+    d = tl.arange(0, D)
+    hh = h.to(tl.int64)[:, None]
+    o = tl.load(
+        out_ptr + s[:, None] * s_o_s + hh * s_o_h + d[None, :], mask=ok[:, None]
+    )
+    do = tl.load(
+        dout_ptr + s[:, None] * s_do_s + hh * s_do_h + d[None, :], mask=ok[:, None]
+    )
+    lse = tl.load(lse_ptr + s * s_l_s + h * s_l_h, mask=ok)
+    tl.store(out_p_ptr + p[:, None] * D + d[None, :], o, mask=ok[:, None])
+    tl.store(dout_p_ptr + p[:, None] * D + d[None, :], do, mask=ok[:, None])
+    tl.store(lse_p_ptr + p, lse, mask=ok)
+
+
+def pack_output_gradients(
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor,
+    row_indices: torch.Tensor,
+    tile_offsets: torch.Tensor,
+    heads_per_group: int,
+    shape: tuple[int, int],
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Scatter final output, LSE and output gradients into packed tiles.
+
+    Each input query uses the same row and tile mapping as packed attention
+    correction. Unmapped tile entries get zero output and gradient and
+    positive-infinity LSE.
+    """
+    R, T = shape
+    H, D = out.shape[1], out.shape[2]
+    if D & (D - 1):
+        raise ValueError(f"pack_output_gradients: head_dim {D} must be a power of two")
+    out_p = out.new_zeros(R, T, D)
+    dout_p = dout.new_zeros(R, T, D)
+    lse_p = lse.new_full((R, T), float("inf"))
+    n_rows = out.shape[0] * H
+    if n_rows:
+        _pack_output_gradients_kernel[(triton.cdiv(n_rows, _PACKED_ROW_BLOCK),)](
+            out,
+            lse,
+            dout,
+            row_indices,
+            tile_offsets,
+            out_p,
+            lse_p,
+            dout_p,
+            n_rows,
+            H,
+            heads_per_group,
+            T,
+            out.stride(0),
+            out.stride(1),
+            lse.stride(0),
+            lse.stride(1),
+            dout.stride(0),
+            dout.stride(1),
+            D=D,
+            BR=_PACKED_ROW_BLOCK,
+            num_warps=4,
+        )
+    return out_p, lse_p, dout_p
