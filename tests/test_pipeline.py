@@ -44,6 +44,7 @@ from magi_attention.config import (
     UniformOverlapAlg,
 )
 from magi_attention.dist_attn_runtime_mgr import DistAttnRuntimeMgr
+from magi_attention.kernel.ffa import resolve_ffa_backend
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.dist_common import (
     NAME,
@@ -81,6 +82,7 @@ from magi_attention.utils import (
     str2seed,
     sync_rng,
 )
+from magi_attention.utils.arch import is_blackwell, is_hopper, is_sm
 from magi_attention.utils.dtype import max_fp_dtype
 from magi_attention.utils.general import find_factors_in_range, get_factors
 
@@ -444,14 +446,15 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         ``overlap_config`` and ``random_type_mapping`` live inside
         ``flag_comb`` (not ``test_config``).  ``test_config`` carries
-        ``attn_config`` fields and ``backend``.
+        ``attn_config`` fields, the kernel ``backend``, and its resolved
+        ``ffa_backend`` when applicable.
         """
         overlap_cfg = flag_comb.get("overlap_config", {})
         overlap_name = overlap_cfg.get(NAME, "")
         is_no_overlap = overlap_cfg.get("degree") == 0
 
         has_sink = test_config.get("total_seqlen_sink", 0) > 0
-        backend = test_config.get("backend", FFABackend.CUTLASS)
+        backend = test_config.get("backend", MagiAttentionKernelBackend.FFA)
 
         qo_comm = flag_comb.get("enable_qo_comm", False)
         hier_comm = flag_comb.get("enable_hier_comm", False)
@@ -524,10 +527,13 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             if deterministic or fwd_hp or bwd_hp or qo_comm:
                 return False
 
-        if backend == FFABackend.CUTEDSL:
-            # CuteDSL backend: deterministic+ranges is NotImplementedError.
-            if deterministic:
-                return False
+        if (
+            backend == MagiAttentionKernelBackend.FFA
+            and test_config.get("ffa_backend") == FFABackend.CUTEDSL
+            and deterministic
+        ):
+            # CuTeDSL true-range kernels do not support deterministic mode.
+            return False
 
         if backend in (
             MagiAttentionKernelBackend.SDPA,
@@ -549,10 +555,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 NAME: "full_attn_14k",
                 SKIP_WORLD_SIZE: [3, 5, 6, 8],
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    FFABackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges([[0, 14336]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 14336]]),
@@ -597,10 +602,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 NAME: "varlen_block_causal_15k",
                 SKIP_WORLD_SIZE: [4, 7, 8],
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    FFABackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [
@@ -665,10 +669,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 NAME: "bi_causal_12k_with_q_overlap",
                 SKIP_WORLD_SIZE: [5, 7],
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    FFABackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [
@@ -806,9 +809,8 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             {
                 PROFILE_ONLY: True,
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.FA4,
-                    FFABackend.CUTEDSL,
                 },
                 NAME: "full_attn_144k",
                 SKIP_WORLD_SIZE: [],
@@ -832,9 +834,8 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             {
                 PROFILE_ONLY: True,
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.FA4,
-                    FFABackend.CUTEDSL,
                 },
                 NAME: "varlen_block_causal_144k",
                 SKIP_WORLD_SIZE: [],
@@ -870,10 +871,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 NAME: "sdpa_full_attn_1k",
                 SKIP_WORLD_SIZE: [3, 5, 6, 7],
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    FFABackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges([[0, 1024]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 1024]]),
@@ -949,10 +949,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 NAME: "sdpa_varlen_block_causal_840_with_sink",
                 SKIP_WORLD_SIZE: [4, 8],
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    FFABackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [
@@ -988,10 +987,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 NAME: "sdpa_share_question_1k_with_q_overlap",
                 SKIP_WORLD_SIZE: [3, 5, 6, 7],
                 BACKENDS: {
-                    FFABackend.CUTLASS,
+                    MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    FFABackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [[0, 1024], [128, 256], [256, 512], [512, 1024]]
@@ -1160,18 +1158,17 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
     @parameterize(
         "backend",
         [
-            FFABackend.CUTLASS,
+            MagiAttentionKernelBackend.FFA,
             MagiAttentionKernelBackend.SDPA,
             MagiAttentionKernelBackend.SDPA_OL,
             MagiAttentionKernelBackend.FA4,
-            FFABackend.CUTEDSL,
         ],
     )
     def test_pipeline(
         self,
         attn_config: dict[str, Any],
         shape_cfg: dict[str, Any],
-        backend: MagiAttentionKernelBackend | FFABackend,
+        backend: MagiAttentionKernelBackend,
         run_bwd: bool = True,
     ):
         num_heads: tuple[int, int] = shape_cfg["num_heads"]  # (nhq, nhkv)
@@ -1179,19 +1176,19 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         dtype: torch.dtype = shape_cfg["dtype"]
         head_dim, head_dim_v = head_dims
 
-        if backend == FFABackend.CUTLASS and (
-            torch.cuda.get_device_capability() != (9, 0)
-        ):
-            return
+        ffa_backend = None
+        if backend == MagiAttentionKernelBackend.FFA:
+            # Distributed FFA also supports SM110, outside the Blackwell alias.
+            if not (
+                is_hopper(self.device)
+                or is_blackwell(self.device)
+                or is_sm(110, device=self.device)
+            ):
+                return
+            ffa_backend = resolve_ffa_backend(self.device, layout="distributed")
 
         # Extended head dimensions are covered by FFA_FA4 only.
         if head_dim > 128 and backend != MagiAttentionKernelBackend.FA4:
-            return
-
-        # CUTEDSL True-range kernels are SM100/SM110 only.
-        if backend == FFABackend.CUTEDSL and (
-            torch.cuda.get_device_capability()[0] not in (10, 11)
-        ):
             return
 
         # -----    skip if this attn_config is not for the current backend   ---- #
@@ -1207,18 +1204,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             and attn_config["total_seqlen_q"] > _SDPA_OFFLINE_MAX_SEQLEN
         ):
             return
-
-        # -----    set kernel backend env var   ---- #
-
-        old_backend_env = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND")
-        old_sdpa_env = os.environ.pop("MAGI_ATTENTION_SDPA_BACKEND", None)
-        old_fa4_env = os.environ.pop("MAGI_ATTENTION_FA4_BACKEND", None)
-        old_ffa_env = os.environ.get("MAGI_ATTENTION_FFA_BACKEND")
-        os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = (
-            "ffa" if isinstance(backend, FFABackend) else backend.value
-        )
-        if isinstance(backend, FFABackend):
-            os.environ["MAGI_ATTENTION_FFA_BACKEND"] = backend.value
 
         # for sdpa / sdpa_ol, always use fp64 for high-precision testing
         if backend in (
@@ -1268,6 +1253,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             test_config = {
                 **attn_config,
                 "backend": backend,
+                "ffa_backend": ffa_backend,
                 "num_heads": num_heads,
                 "head_dim": head_dim,
                 "head_dim_v": head_dim_v,
@@ -1280,6 +1266,24 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             flag_comb = FlagCombGenerator.sync_group(flag_comb, self.nccl_group)
             flag_comb_test_case = FlagCombGenerator.to_test_case(flag_comb)
 
+        else:
+            flag_comb = {
+                "overlap_config": self.overlap_configs_profile[0],
+                "random_type_mapping": False,
+            }
+
+        overlap_config: dict[str, Any] = flag_comb["overlap_config"]
+        random_type_mapping: bool = flag_comb["random_type_mapping"]
+
+        if self.profile_mode ^ overlap_config.get(PROFILE_ONLY, False):
+            return
+
+        old_backend_env = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND")
+        old_sdpa_env = os.environ.pop("MAGI_ATTENTION_SDPA_BACKEND", None)
+        old_fa4_env = os.environ.pop("MAGI_ATTENTION_FA4_BACKEND", None)
+        os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = backend.value
+
+        if not self.profile_mode:
             switch_back = switch_envvars(
                 envvar_name_list=list(self.flag_to_envvar.values()),
                 enable_dict={
@@ -1294,17 +1298,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     if not isinstance(flag_comb[flag], bool)
                 },
             )
-        else:
-            flag_comb = {
-                "overlap_config": self.overlap_configs_profile[0],
-                "random_type_mapping": False,
-            }
-
-        overlap_config: dict[str, Any] = flag_comb["overlap_config"]
-        random_type_mapping: bool = flag_comb["random_type_mapping"]
-
-        if self.profile_mode ^ overlap_config.get(PROFILE_ONLY, False):
-            return
 
         # -----    construct test case name   ---- #
 
@@ -1312,9 +1305,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             NAME in attn_config and NAME in overlap_config
         ), f"{attn_config=} | \n\n{overlap_config=}"
 
+        ffa_case = f"ffa_backend=[{ffa_backend.value}] x " if ffa_backend else ""
         test_case = (
             f"world_size=[{self.world_size}] x "
-            f"backend=[{backend.value}] x "
+            f"backend=[{backend.value}] x {ffa_case}"
             f"attn_config=[{attn_config[NAME]}] x "
             f"dtype=[{dtype}] x (nh,hd,hdv)=[({num_heads},{head_dim},{head_dim_v})] x "
             f"has_sink=[{attn_config.get('total_seqlen_sink', 0) > 0}] x "
@@ -1607,10 +1601,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         # -----    restore kernel backend env var   ---- #
 
-        if old_ffa_env is not None:
-            os.environ["MAGI_ATTENTION_FFA_BACKEND"] = old_ffa_env
-        else:
-            os.environ.pop("MAGI_ATTENTION_FFA_BACKEND", None)
         if old_backend_env is not None:
             os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = old_backend_env
         else:
@@ -1647,7 +1637,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         run_bwd: bool,
         test_case: str = "",
         err_ratio_dict: dict[str, float] = {},
-        backend: MagiAttentionKernelBackend | FFABackend = FFABackend.CUTLASS,
+        backend: MagiAttentionKernelBackend = MagiAttentionKernelBackend.FFA,
     ) -> None:
         is_exact_backend = backend in (
             MagiAttentionKernelBackend.SDPA,
