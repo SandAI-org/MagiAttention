@@ -149,10 +149,6 @@ void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, si
   }
 }
 
-void stream_wait_value64_batch(CUstream stream, const std::vector<uint64_t*>& local_addrs, uint64_t target) {
-  stream_wait_value64_batch(stream, local_addrs.data(), local_addrs.size(), target);
-}
-
 void stream_write_value64(CUstream stream, uint64_t* local_addr, uint64_t value) {
   SYMM_HOST_ASSERT(
       local_addr != nullptr && reinterpret_cast<uintptr_t>(local_addr) % alignof(uint64_t) == 0, "stream_write_value64 requires a non-null 8-byte-aligned local_addr");

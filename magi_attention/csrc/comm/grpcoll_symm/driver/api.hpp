@@ -45,8 +45,6 @@ void release_signal_push(cudaStream_t stream, const uint64_t* local_release_stag
 // (<= 255 ops per cuStreamBatchMemOp call). No-op when count == 0.
 void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, size_t count, uint64_t target);
 
-void stream_wait_value64_batch(CUstream stream, const std::vector<uint64_t*>& local_addrs, uint64_t target);
-
 // Enqueues a single CU_STREAM_MEM_OP_WRITE_VALUE_64 (CU_STREAM_WRITE_VALUE_DEFAULT) on stream.
 void stream_write_value64(CUstream stream, uint64_t* local_addr, uint64_t value);
 
