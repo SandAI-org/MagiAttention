@@ -29,7 +29,7 @@ from magi_attention.functional.dist_attn_runtime import DistAttnRuntime
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.testing import assert_equal, parameterize
 from magi_attention.testing.utils import switch_env
-from magi_attention.utils.arch import is_blackwell, is_sm
+from magi_attention.utils.arch import is_blackwell
 
 
 class TestRuntimeForwardChecks(TestCase):
@@ -278,9 +278,8 @@ class TestCheckFlagComb(unittest.TestCase):
             ):
                 check_flag_comb()
 
+    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
     def test_bwd_pack_factor_rejects_cat_gqa(self):
-        if not torch.cuda.is_available() or not (is_blackwell() or is_sm(110)):
-            self.skipTest("Distributed range CuTeDSL requires SM100/SM103/SM110")
         flags = {
             **self._BASE_FLAGS,
             "MAGI_ATTENTION_KERNEL_BACKEND": "ffa",

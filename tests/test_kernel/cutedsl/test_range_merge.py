@@ -27,12 +27,10 @@ from magi_attention.testing import parameterize
 from magi_attention.testing.cutedsl_utils import (
     MHA_HD64,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     AttnTensors,
     CuteDSLDistTestBase,
     HeadConfig,
     assert_close_to_torch_ref,
-    is_sm100_family,
     make_qkv,
     mask_types_arg,
     ranges_from_lengths,
@@ -40,6 +38,7 @@ from magi_attention.testing.cutedsl_utils import (
     to_ranges_tensor,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+from magi_attention.utils.arch import is_blackwell
 
 # Unique-writer dK/dV, which the backward merge requires, is MHA-only.
 DTYPE = torch.bfloat16
@@ -74,7 +73,7 @@ MASK_PATTERNS = {
 }
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestRangeMerge(CuteDSLDistTestBase):
     @with_run_in_mp
     @parameterize("case", RANGE_MERGE_CASES)

@@ -82,7 +82,7 @@ from magi_attention.utils import (
     str2seed,
     sync_rng,
 )
-from magi_attention.utils.arch import is_blackwell, is_hopper, is_sm
+from magi_attention.utils.arch import is_blackwell, is_hopper
 from magi_attention.utils.dtype import max_fp_dtype
 from magi_attention.utils.general import find_factors_in_range, get_factors
 
@@ -1178,12 +1178,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         ffa_backend = None
         if backend == MagiAttentionKernelBackend.FFA:
-            # Distributed FFA also supports SM110, outside the Blackwell alias.
-            if not (
-                is_hopper(self.device)
-                or is_blackwell(self.device)
-                or is_sm(110, device=self.device)
-            ):
+            if not (is_hopper(self.device) or is_blackwell(self.device)):
                 return
             ffa_backend = resolve_ffa_backend(self.device, layout="distributed")
 

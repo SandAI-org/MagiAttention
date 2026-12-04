@@ -23,8 +23,7 @@ from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.functional import flex_flash_attn_func as native_ffa
 from magi_attention.functional._flex_flash_attn_jit import get_ffa_uri
 from magi_attention.testing import assert_close
-from magi_attention.testing.cutedsl_utils import is_sm100_family
-from magi_attention.utils.arch import is_hopper
+from magi_attention.utils.arch import is_blackwell, is_hopper
 
 cutedsl_ffa = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
@@ -119,9 +118,7 @@ class _LSEGradientChecks(unittest.TestCase):
             assert_close(got.grad.float(), grad, atol=4e-3, rtol=2e-2)
 
 
-@unittest.skipUnless(
-    is_sm100_family(), "requires the SM100-family CuTeDSL range backend"
-)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestCuTeDSLLSEGrad(_LSEGradientChecks):
     def test_lse_only_with_sink(self) -> None:
         self.check_lse_gradient(cutedsl_ffa, use_sink=True, include_out_gradient=False)

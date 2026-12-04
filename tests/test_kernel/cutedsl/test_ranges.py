@@ -32,14 +32,12 @@ from magi_attention.testing.cutedsl_utils import (
     GQA_HD128,
     MHA_HD64,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     AttnTensors,
     CuteDSLDistTestBase,
     HeadConfig,
     Ranges,
     assert_close_to_torch_ref,
     cycle_mask_types,
-    is_sm100_family,
     make_qkv,
     mask_types_arg,
     ranges_from_lengths,
@@ -48,6 +46,7 @@ from magi_attention.testing.cutedsl_utils import (
     torch_reference_out_lse,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+from magi_attention.utils.arch import is_blackwell
 
 flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
@@ -114,7 +113,7 @@ OVERLAP_CASES = [
 ]
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestRanges(CuteDSLDistTestBase):
     def _run_and_check(
         self,
@@ -205,7 +204,7 @@ class TestRanges(CuteDSLDistTestBase):
         )
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestRangeAccumulation(TestCase):
     """Atomic-merge forward calls accumulating into caller-owned O/LSE."""
 
@@ -297,7 +296,7 @@ class TestRangeAccumulation(TestCase):
         torch.testing.assert_close(lse, lse_prev, atol=0, rtol=0)
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestDirectStoreHoleFill(TestCase):
     """The direct store writes rows outside every q range only with ``fill_uncovered_rows``.
 
@@ -458,7 +457,7 @@ def _compiled_entries(kernel: object) -> int:
     return len(getattr(kernel, "compile_cache").cache)
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestPersistentSmMargin(CuteDSLDistTestBase):
     """``sm_margin`` caps the persistent grid without changing the result.
 

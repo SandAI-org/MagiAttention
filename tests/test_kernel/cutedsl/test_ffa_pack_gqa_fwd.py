@@ -14,7 +14,7 @@
 
 import math
 from functools import partial
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 
 import torch
 from torch.testing._internal.common_utils import run_tests
@@ -23,11 +23,12 @@ from magi_attention.common import AttnRanges
 from magi_attention.common.enum import FFABackend
 from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.functional.flex_flash_attn import _flex_flash_attn_forward
-from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
+from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_fwd
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.cutedsl_utils import record_fwd_kernels
 from magi_attention.utils import make_attn_mask_from_ffa_args
+from magi_attention.utils.arch import is_blackwell
 
 flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
@@ -143,10 +144,9 @@ def _range_args(relations: Relations, device="cuda") -> dict:
     )
 
 
+@skipUnless(is_blackwell(), "requires Blackwell")
 class TestFFAPackGqaFwd(TestCase):
     def setUp(self) -> None:
-        if get_device_arch()[1] not in (10, 11):
-            self.skipTest("the range atomic fwd requires SM100/SM110")
         torch.manual_seed(42)
 
     def _log_ran(self, test_case: str) -> None:
@@ -187,8 +187,6 @@ class TestFFAPackGqaFwd(TestCase):
         """The unpacked GQA range kernel's q_stage and the configs derived
         from it; without sm_margin a range launch is persistent iff fp32 O
         borrows K/V smem."""
-        if get_device_arch()[1] != 10:
-            self.skipTest("the q_stage rule is SM100-specific")
         atomic, len_q, out_dtype, q_stage, two_cta, borrow_kv = case
         device, dtype, head_dim = "cuda", torch.bfloat16, 128
         num_head, num_head_kv, num_rel, len_k = 16, 4, 8, 256
@@ -249,14 +247,11 @@ class TestFFAPackGqaFwd(TestCase):
         mask types: packed matches the reference and the unpacked kernel."""
         t = _TILE_M // group
         mask_types = [MT_MAP.full, MT_MAP.causal, MT_MAP.inv_causal, MT_MAP.bi_causal]
-        # Only SM10x runs two Q stages; elsewhere the long case still spans
-        # several work tiles of one stage.
-        two_stages = get_device_arch()[1] == 10
         for len_qs, q_stage in (
             # Up to one stage tile of packed rows: a single stage.
             ([1, t - 1, t] if t > 1 else [1], 1),
             # Second stage, second work tile and a long unaligned range.
-            ([t + 1, 2 * t + 1, 1000], 2 if two_stages else 1),
+            ([t + 1, 2 * t + 1, 1000], 2),
         ):
             relations, total_q, total_k = _overlapping_relations(
                 len_qs, coverage=3, mask_types=mask_types

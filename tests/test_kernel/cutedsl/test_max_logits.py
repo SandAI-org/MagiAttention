@@ -26,15 +26,14 @@ from magi_attention.testing import parameterize
 from magi_attention.testing.cutedsl_utils import (
     MHA_HD64,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     HeadConfig,
-    is_sm100_family,
     make_qkv,
     ranges_from_lengths,
     seed_test_case,
     to_ranges_tensor,
 )
 from magi_attention.testing.precision import assert_close
+from magi_attention.utils.arch import is_blackwell
 
 flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
@@ -72,7 +71,7 @@ def _reference_max_logits(
     return out
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestMaxLogits(TestCase):
     """``return_max_logits`` on the softcap and range-merge paths."""
 

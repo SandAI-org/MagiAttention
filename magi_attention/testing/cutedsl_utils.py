@@ -24,7 +24,7 @@ from magi_attention.common import AttnRanges
 from magi_attention.kernel.cutedsl.cache_utils import JITCache
 from magi_attention.kernel.cutedsl.ffa_bwd_sm100 import FFABwdSm100
 from magi_attention.kernel.cutedsl.ffa_fwd_sm100 import FFAFwdSm100
-from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
+from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
     _flex_flash_attn_fwd,
@@ -46,18 +46,6 @@ from magi_attention.utils import make_attn_mask_from_ffa_args
 from magi_attention.utils.general import set_random_seed, str2seed
 
 Ranges = list[list[int]]
-
-# Major arches whose kernels consume q/k ranges natively: overlapping q ranges
-# (atomic O merge), per-range mask types, RangeMerge, sink, non-input out dtype.
-SM100_FAMILY_MAJOR_ARCHS = (10, 11)
-SM100_FAMILY_REQUIRED = "requires the SM100/SM110 CuTeDSL kernels"
-
-
-def is_sm100_family() -> bool:
-    return (
-        torch.cuda.is_available() and get_device_arch()[1] in SM100_FAMILY_MAJOR_ARCHS
-    )
-
 
 # A cold run JIT-compiles every kernel variant of the sweep.
 DIST_TEST_TIMEOUT_SECONDS = 3600

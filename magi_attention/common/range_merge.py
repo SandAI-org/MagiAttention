@@ -113,7 +113,7 @@ def merge_ranges(
         sorted_outer_ranges,
         sorted_inner_ranges,
         sorted_mask_types,
-    ) = magi_attn_ext.reorder_ranges_and_attn_type_maps(
+    ) = magi_attn_ext.reorder_ranges_and_mask_types(
         outer_ranges, inner_ranges, mask_types, sorted_idx, is_sorted
     )
 

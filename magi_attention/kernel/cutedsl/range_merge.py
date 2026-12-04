@@ -103,7 +103,7 @@ def merge_qk_ranges(
     assert q_ranges.shape == k_ranges.shape and q_ranges.shape[1] == 2
 
     sorted_idx, is_sorted = magi_attn_ext.argsort_ranges(q_ranges)
-    sorted_q, sorted_k, sorted_mask = magi_attn_ext.reorder_ranges_and_attn_type_maps(
+    sorted_q, sorted_k, sorted_mask = magi_attn_ext.reorder_ranges_and_mask_types(
         q_ranges, k_ranges, mask_types, sorted_idx, is_sorted
     )
     # unique_consecutive_pairs's second return is already the CSR row pointer:

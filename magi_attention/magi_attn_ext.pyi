@@ -41,7 +41,7 @@ __all__: list[str] = [
     "expand_attn_ranges",
     "is_valid_cu_seqlens",
     "produce",
-    "reorder_ranges_and_attn_type_maps",
+    "reorder_ranges_and_mask_types",
     "start_event",
     "stop_event",
     "unique_consecutive_pairs",
@@ -753,7 +753,7 @@ def produce(kernel_barrier: KernelBarrier | None) -> None:
     Launch a producer kernel to increment the kernel_barrier count by 1
     """
 
-def reorder_ranges_and_attn_type_maps(
+def reorder_ranges_and_mask_types(
     arg0: torch.Tensor,
     arg1: torch.Tensor,
     arg2: torch.Tensor | None,

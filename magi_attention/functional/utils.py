@@ -16,7 +16,7 @@
 
 import warnings
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -27,6 +27,7 @@ from magi_attention import env
 from magi_attention.common.enum import AttnSinkLayout, FFABackend
 from magi_attention.common.range_merge import merge_ranges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
+from magi_attention.kernel.cutedsl.range_merge import RangeMergePlan
 from magi_attention.kernel.triton.attn_correction import (
     PackedAttnLayout,
     PackedAttnPartition,
@@ -38,9 +39,6 @@ from magi_attention.utils import nvtx
 from magi_attention.utils.arch import get_dev_cap_num
 from magi_attention.utils.dtype import max_fp_dtype, to_higher_fp_dtype, to_triton_dtype
 from magi_attention.utils.sparse_utils import invert_index_sparse_indices
-
-if TYPE_CHECKING:
-    from magi_attention.kernel.cutedsl.range_merge import RangeMergePlan
 
 # ---------------------------------------------------------------------------
 # Softmax and gradient utilities
@@ -864,7 +862,7 @@ def validate_ffa_options(
     ref_block_size: tuple[int, int] | None,
     disable_bwd_dq_atomic_reduction: bool,
     swap_bwd_qk_loop: bool | None,
-    range_merge: "bool | RangeMergePlan",
+    range_merge: bool | RangeMergePlan,
     has_flex_attn_args: bool,
     out_dtype: torch.dtype | None,
     lse_requires_grad: bool,

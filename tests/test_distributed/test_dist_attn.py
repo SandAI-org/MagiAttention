@@ -45,7 +45,7 @@ from magi_attention.testing.utils import (
     switch_envvar_context,
     switch_envvars,
 )
-from magi_attention.utils.arch import is_blackwell, is_hopper, is_sm
+from magi_attention.utils.arch import is_blackwell, is_hopper
 
 FULL_ATTN_CASES = [
     (*args, 0.0, None)
@@ -256,9 +256,7 @@ class TestDistAttn(DistTestBase):
             seqlen_sink,
         ) = case
         if backend == MagiAttentionKernelBackend.FFA and not (
-            is_hopper(self.device)
-            or is_blackwell(self.device)
-            or is_sm(110, device=self.device)
+            is_hopper(self.device) or is_blackwell(self.device)
         ):
             return
         if not should_run_test_case(
@@ -479,9 +477,7 @@ class TestDistAttn(DistTestBase):
         ):
             return
         # Asymmetric Q/K and V head dimensions require the Blackwell-class FFA kernel.
-        if backend == MagiAttentionKernelBackend.FFA and not (
-            is_blackwell(self.device) or is_sm(110, device=self.device)
-        ):
+        if backend == MagiAttentionKernelBackend.FFA and not is_blackwell(self.device):
             return
 
         with switch_env({"MAGI_ATTENTION_KERNEL_BACKEND": backend.value}):
@@ -693,9 +689,7 @@ class TestDistAttnSkippedHostStage(DistTestBase):
         device = torch.cuda.current_device()
         if backend == MagiAttentionKernelBackend.FFA and (
             dtype not in (torch.float16, torch.bfloat16)
-            or not (
-                is_hopper(device) or is_blackwell(device) or is_sm(110, device=device)
-            )
+            or not (is_hopper(device) or is_blackwell(device))
         ):
             return
         if not should_run_test_case(backend=backend, dtype=dtype):

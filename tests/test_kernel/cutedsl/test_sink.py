@@ -35,14 +35,12 @@ from magi_attention.testing.cutedsl_utils import (
     DSINK_RTOL,
     GQA_HD128,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     AttnTensors,
     CuteDSLDistTestBase,
     HeadConfig,
     Ranges,
     assert_close_to_torch_ref,
     dsink_reference,
-    is_sm100_family,
     make_qkv,
     ranges_from_lengths,
     seed_test_case,
@@ -51,6 +49,7 @@ from magi_attention.testing.cutedsl_utils import (
 )
 from magi_attention.testing.dist_common import with_run_in_mp
 from magi_attention.testing.precision import assert_close, assert_equal
+from magi_attention.utils.arch import is_blackwell
 
 flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
@@ -116,7 +115,7 @@ def make_sink(num_sinks: int, num_heads: int, device: int | str) -> torch.Tensor
     return torch.randn(num_sinks, num_heads, device=device, requires_grad=True)
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestSinkFwdBwd(CuteDSLDistTestBase):
     @with_run_in_mp
     @parameterize("case", DENSE_SINK_CASES)
@@ -219,7 +218,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
         )
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestSinkFolding(TestCase):
     """The atomic-merge forward folds the sink into caller-owned O/LSE."""
 

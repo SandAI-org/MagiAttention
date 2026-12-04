@@ -30,19 +30,18 @@ from magi_attention.testing import assert_close, assert_equal, parameterize
 from magi_attention.testing.cutedsl_utils import (
     GQA_HD128,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     AttnTensors,
     CuteDSLDistTestBase,
     HeadConfig,
     Ranges,
     assert_close_to_torch_ref,
-    is_sm100_family,
     make_qkv,
     ranges_from_lengths,
     seed_test_case,
     to_ranges_tensor,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+from magi_attention.utils.arch import is_blackwell
 
 flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
@@ -109,7 +108,7 @@ def _max_len(ranges: Ranges) -> int:
     return max(end - start for start, end in ranges)
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestOutDtype(CuteDSLDistTestBase):
     @with_run_in_mp
     def test_output_without_lse(self):

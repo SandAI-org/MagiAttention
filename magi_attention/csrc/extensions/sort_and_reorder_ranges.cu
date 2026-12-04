@@ -146,7 +146,7 @@ __global__ void reorder_ranges_kernel(
   }
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_attn_type_maps(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_mask_types(
     torch::Tensor outer_ranges,
     torch::Tensor inner_ranges,
     torch::optional<torch::Tensor> mask_types,
