@@ -24,7 +24,7 @@ from cutlass import Float32, Int32
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
 from magi_attention.common import AttnForwardMeta
-from magi_attention.common.enum import AttnSinkLayout
+from magi_attention.common.enum import AttnSinkLayout, MagiAttentionKernelBackend
 from magi_attention.utils.dtype import to_cute_dtype
 
 from .cache_utils import get_jit_cache
@@ -59,7 +59,6 @@ from .ffa_utils import (
     is_ffa_2cta_disabled,
     materialize_mask_types,
     maybe_contiguous,
-    normalize_mask_types,
     normalize_softcap,
     ranges_to_cu_seqlens,
     resolve_output_dtype,
@@ -72,7 +71,7 @@ from .ffa_utils import (
     validate_tensor,
     validate_true_ranges,
 )
-from .range_merge import RangeMergePlan, bwd_range_merge_arg, merge_qk_ranges
+from .range_merge import RangeMergePlan, merge_qk_ranges
 from .sparse_utils import (
     block_sparse_call_tuple,
     get_sparse_q_block_size,
@@ -2032,187 +2031,6 @@ _flex_flash_attn_bwd.compile_cache = get_jit_cache("bwd")
 # ---------------------------------------------------------------------------
 
 
-class FlexFlashAttnFunc(torch.autograd.Function):
-    """Autograd function for FFA (dense / varlen).
-
-    The optional torch FlexAttention-style / block-sparse capabilities
-    (``score_mod`` / ``score_mod_bwd`` / ``mask_mod`` / ``aux_tensors`` /
-    ``block_sparse_tensors[_bwd]``) are bundled into a single
-    :class:`TorchFlexAttnArgs` (``flex_attn_args``) to keep the common
-    signature clean.
-
-    ``softcap`` is a native kernel feature on SM100/SM110 only.
-    """
-
-    @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        q_ranges: torch.Tensor | None = None,
-        k_ranges: torch.Tensor | None = None,
-        mask_types: torch.Tensor | int | None = None,
-        max_seqlen_q: int | None = None,
-        max_seqlen_k: int | None = None,
-        softmax_scale: float | None = None,
-        softcap: float = 0.0,
-        sink: torch.Tensor | None = None,
-        sink_layout: AttnSinkLayout = "sh",
-        pack_gqa: bool | None = None,
-        deterministic: bool = False,
-        flex_attn_args: TorchFlexAttnArgs | None = None,
-        disable_fwd_atomic_reduction: bool = False,
-        disable_bwd_dkv_atomic_reduction: bool = False,
-        range_merge: bool | RangeMergePlan = False,
-        out_dtype: torch.dtype | None = None,
-        sm_margin: int = 0,
-        return_max_logits: bool = False,
-        return_lse: bool = True,
-        cat_gqa: bool = False,
-        bwd_pack_factor: int = 1,
-        lse_requires_grad: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        mask_types = normalize_mask_types(mask_types)
-        flex_attn_args = flex_attn_args or TorchFlexAttnArgs()
-        max_logits = (
-            torch.full(
-                (q.shape[-2],), float("-inf"), dtype=torch.float32, device=q.device
-            )
-            if return_max_logits
-            else None
-        )
-
-        out, lse = _flex_flash_attn_fwd(
-            q=q,
-            k=k,
-            v=v,
-            q_ranges=q_ranges,
-            k_ranges=k_ranges,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            softmax_scale=softmax_scale,
-            mask_types=mask_types,
-            sink=sink,
-            sink_layout=sink_layout,
-            softcap=softcap,
-            pack_gqa=pack_gqa,
-            flex_attn_args=flex_attn_args,
-            disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
-            range_merge=range_merge,
-            out_dtype=out_dtype,
-            sm_margin=sm_margin,
-            max_logits=max_logits,
-            return_lse=return_lse,
-        )
-        # The atomic path defaults O to fp32; hand the caller the input dtype
-        # unless they asked for a specific one.
-        if out_dtype is None and out.dtype != q.dtype:
-            out = out.to(q.dtype)
-
-        aux_tensors = flex_attn_args.aux_tensors if flex_attn_args else None
-        # mask_types needs no grad tracking; keep it on ctx directly.
-        ctx.mask_types = mask_types
-        ctx.save_for_backward(
-            q,
-            k,
-            v,
-            out,
-            lse,
-            q_ranges,
-            k_ranges,
-            sink,
-            *(aux_tensors or ()),
-        )
-        ctx.softmax_scale = softmax_scale
-        ctx.sink_layout = sink_layout
-        ctx.softcap = softcap
-        ctx.deterministic = deterministic
-        ctx.disable_fwd_atomic_reduction = disable_fwd_atomic_reduction
-        ctx.disable_bwd_dkv_atomic_reduction = disable_bwd_dkv_atomic_reduction
-        # Forward merges Q ranges; backward merges the dual K ranges.
-        # Derived from the fwd flag, not a second user flag.
-        ctx.bwd_range_merge = bwd_range_merge_arg(range_merge)
-        ctx.sm_margin = sm_margin
-        ctx.cat_gqa = cat_gqa
-        ctx.bwd_pack_factor = bwd_pack_factor
-        ctx.max_seqlen_q = max_seqlen_q
-        ctx.max_seqlen_k = max_seqlen_k
-        # Drop the direct aux_tensors reference on ctx; the real tensors are
-        # tracked via save_for_backward and restored in backward. Keeping them
-        # here too would bypass autograd's save_for_backward bookkeeping.
-        ctx.flex_attn_args = (
-            flex_attn_args.drop_aux_tensors() if flex_attn_args is not None else None
-        )
-        ctx.set_materialize_grads(False)
-        if lse is not None and not lse_requires_grad:
-            ctx.mark_non_differentiable(lse)
-
-        return out, lse, max_logits
-
-    @staticmethod
-    def backward(ctx, dout, dlse, _dmax_logits):  # pragma: no cover
-        (
-            q,
-            k,
-            v,
-            out,
-            lse,
-            q_ranges,
-            k_ranges,
-            sink,
-            *aux,
-        ) = ctx.saved_tensors
-        if dout is None:
-            dout = torch.zeros_like(out)
-        if out.dtype != q.dtype:
-            # An explicit out_dtype other than the input dtype saves O in that
-            # dtype; the bwd kernels read the input dtype.
-            out = out.to(q.dtype)
-            dout = dout.to(q.dtype)
-
-        # Restore aux_tensors from the saved tail (kept tracked by autograd).
-        flex_attn_args: TorchFlexAttnArgs | None = ctx.flex_attn_args
-        if flex_attn_args is not None:
-            flex_attn_args = flex_attn_args.with_aux_tensors(aux)
-
-        dq, dk, dv, dsink = _flex_flash_attn_bwd(
-            q=q,
-            k=k,
-            v=v,
-            out=out,
-            lse=lse,
-            dout=dout,
-            dlse=dlse,
-            sink=sink,
-            sink_layout=ctx.sink_layout,
-            softmax_scale=ctx.softmax_scale,
-            mask_types=ctx.mask_types,
-            softcap=ctx.softcap,
-            q_ranges=q_ranges,
-            k_ranges=k_ranges,
-            max_seqlen_q=ctx.max_seqlen_q,
-            max_seqlen_k=ctx.max_seqlen_k,
-            deterministic=ctx.deterministic,
-            disable_fwd_atomic_reduction=ctx.disable_fwd_atomic_reduction,
-            disable_bwd_dkv_atomic_reduction=ctx.disable_bwd_dkv_atomic_reduction,
-            flex_attn_args=flex_attn_args,
-            range_merge=ctx.bwd_range_merge,
-            sm_margin=ctx.sm_margin,
-            cat_gqa=ctx.cat_gqa,
-            bwd_pack_factor=ctx.bwd_pack_factor,
-            # Autograd returns gradients in the input dtype.
-            dq_type=q.dtype,
-            dk_type=k.dtype,
-            dv_type=v.dtype,
-        )
-
-        if dsink is not None:
-            dsink = dsink.to(sink.dtype)
-        # NOTE: `sink` is the 11th positional input of `forward`
-        return dq, dk, dv, *((None,) * 7), dsink, *((None,) * 14)
-
-
 def flex_flash_attn_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2360,40 +2178,35 @@ def flex_flash_attn_func(
     lse_requires_grad: differentiate the returned FP32 log-sum-exp.
         Requires return_lse=True.
     """
-    if lse_requires_grad and not return_lse:
-        raise ValueError("lse_requires_grad requires return_lse=True")
-
-    # Backward uses LSE even when the caller only requests the attention output.
-    needs_lse = return_lse or (
-        torch.is_grad_enabled()
-        and any(t is not None and t.requires_grad for t in (q, k, v, sink))
-    )
-    out, lse, max_logits = FlexFlashAttnFunc.apply(
-        q,
-        k,
-        v,
-        q_ranges,
-        k_ranges,
-        mask_types,
-        max_seqlen_q,
-        max_seqlen_k,
-        softmax_scale,
-        softcap,
-        sink,
-        sink_layout,
-        pack_gqa,
-        deterministic,
-        flex_attn_args,
-        disable_fwd_atomic_reduction,
-        disable_bwd_dkv_atomic_reduction,
-        range_merge,
-        out_dtype,
-        sm_margin,
-        return_max_logits,
-        needs_lse,
-        cat_gqa,
-        bwd_pack_factor,
-        lse_requires_grad,
+    from magi_attention.functional.flex_flash_attn import (
+        flex_flash_attn_func as ffa_func,
     )
 
-    return out, AttnForwardMeta(lse=lse if return_lse else None, max_logits=max_logits)
+    return ffa_func(
+        q=q,
+        k=k,
+        v=v,
+        q_ranges=q_ranges,
+        k_ranges=k_ranges,
+        attn_type_map=mask_types,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        softmax_scale=softmax_scale,
+        softcap=softcap,
+        sink=sink,
+        sink_layout=sink_layout,
+        pack_gqa=pack_gqa,
+        deterministic=deterministic,
+        flex_attn_args=flex_attn_args,
+        disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
+        disable_bwd_dkv_atomic_reduction=disable_bwd_dkv_atomic_reduction,
+        range_merge=range_merge,
+        out_dtype=out_dtype,
+        sm_margin=sm_margin,
+        return_max_logits=return_max_logits,
+        return_lse=return_lse,
+        cat_gqa=cat_gqa,
+        bwd_pack_factor=bwd_pack_factor,
+        lse_requires_grad=lse_requires_grad,
+        backend=MagiAttentionKernelBackend.CUTEDSL,
+    )

@@ -15,15 +15,17 @@
 import unittest
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from unittest import TestCase, mock
 
 import torch
 
 from magi_attention.common import AttnRanges
-from magi_attention.functional import cutedsl_ffa
-from magi_attention.kernel.cutedsl.flex_flash_attn import (
-    _flex_flash_attn_bwd,
-    _flex_flash_attn_fwd,
+from magi_attention.common.enum import MagiAttentionKernelBackend
+from magi_attention.functional import dist_ffa
+from magi_attention.functional.flex_flash_attn import (
+    _flex_flash_attn_backward,
+    _flex_flash_attn_forward,
 )
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.testing import parameterize
@@ -32,6 +34,8 @@ from magi_attention.testing.utils import switch_env, switch_envvar_context
 from magi_attention.utils.arch import is_blackwell
 
 require_blackwell = unittest.skipUnless(is_blackwell(), "requires Blackwell")
+cutedsl_fwd = partial(dist_ffa.dist_ffa_fwd, backend=MagiAttentionKernelBackend.CUTEDSL)
+cutedsl_bwd = partial(dist_ffa.dist_ffa_bwd, backend=MagiAttentionKernelBackend.CUTEDSL)
 
 RANGE_MERGE_ENV = "MAGI_ATTENTION_RANGE_MERGE"
 BWD_PACK_FACTOR_ENV = "MAGI_ATTENTION_BWD_PACK_FACTOR"
@@ -235,18 +239,17 @@ class TestCutedslBwdUnderRangeMerge(TestCase):
         )
 
     @staticmethod
-    def _fwd(
-        attn_arg: AttnArg, q, k, v
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    def _fwd(attn_arg: AttnArg, q, k, v) -> tuple[torch.Tensor, torch.Tensor]:
         with switch_envvar_context(RANGE_MERGE_ENV, enable=True):
-            return cutedsl_ffa.cutedsl_fwd(
-                q, k, v, attn_arg, softmax_scale=None, softcap=0.0
-            )
+            out, meta = cutedsl_fwd(q, k, v, attn_arg, softmax_scale=None, softcap=0.0)
+        assert meta.lse is not None
+
+        return out, meta.lse
 
     @staticmethod
     def _bwd(attn_arg: AttnArg, q, k, v, do, out, lse):
         with switch_envvar_context(RANGE_MERGE_ENV, enable=True):
-            return cutedsl_ffa.cutedsl_bwd(
+            return cutedsl_bwd(
                 do, q, k, v, out, lse, attn_arg, softmax_scale=None, softcap=0.0
             )
 
@@ -266,9 +269,11 @@ class TestCutedslBwdUnderRangeMerge(TestCase):
         case = CASES[name]
         attn_arg = _make_attn_arg(case.q_ranges, case.k_ranges)
         q, k, v, do = self._make_inputs(case)
-        out, lse, _ = self._fwd(attn_arg, q, k, v)
+        out, lse = self._fwd(attn_arg, q, k, v)
         with mock.patch.object(
-            cutedsl_ffa, "_flex_flash_attn_bwd", wraps=_flex_flash_attn_bwd
+            dist_ffa,
+            "_flex_flash_attn_backward",
+            wraps=_flex_flash_attn_backward,
         ) as bwd:
             dq, dk, dv, _ = self._bwd(attn_arg, q, k, v, do, out, lse)
 
@@ -306,7 +311,7 @@ class TestCutedslBwdUnderRangeMerge(TestCase):
         q, k, v, do = self._make_inputs(case)
         # Compile the kernels outside the checked region.
         warmup_arg = _make_attn_arg(case.q_ranges, case.k_ranges)
-        out, lse, _ = self._fwd(warmup_arg, q, k, v)
+        out, lse = self._fwd(warmup_arg, q, k, v)
         self._bwd(warmup_arg, q, k, v, do, out, lse)
 
         attn_arg = _make_attn_arg(case.q_ranges, case.k_ranges)
@@ -371,9 +376,11 @@ class TestCutedslFwdStorePath(TestCase):
         attn_arg = _make_attn_arg(case.q_ranges, case.k_ranges, case.range_merge)
         q, k, v, sink = self._make_inputs(case, num_heads_q, num_heads_kv, num_sinks)
         with mock.patch.object(
-            cutedsl_ffa, "_flex_flash_attn_fwd", wraps=_flex_flash_attn_fwd
+            dist_ffa,
+            "_flex_flash_attn_forward",
+            wraps=_flex_flash_attn_forward,
         ) as fwd:
-            out, lse, max_logits = cutedsl_ffa.cutedsl_fwd(
+            out, meta = cutedsl_fwd(
                 q,
                 k,
                 v,
@@ -396,8 +403,8 @@ class TestCutedslFwdStorePath(TestCase):
         ref_out, ref_lse, ref_max_logits = self._reference(case, q, k, v, sink)
         for tensor_name, got, ref in (
             ("out", out, ref_out),
-            ("lse", lse, ref_lse),
-            ("max_logits", max_logits, ref_max_logits),
+            ("lse", meta.lse, ref_lse),
+            ("max_logits", meta.max_logits, ref_max_logits),
         ):
             torch.testing.assert_close(
                 got,
@@ -427,11 +434,9 @@ class TestCutedslSoftcapInput(TestCase):
         x = torch.randn(128, NUM_HEADS, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
         lse = torch.zeros(128, NUM_HEADS, device="cuda", dtype=torch.float32)
         with self.assertRaisesRegex(ValueError, "softcap must be"):
-            cutedsl_ffa.cutedsl_fwd(
-                x, x, x, attn_arg, softmax_scale=None, softcap=softcap
-            )
+            cutedsl_fwd(x, x, x, attn_arg, softmax_scale=None, softcap=softcap)
         with self.assertRaisesRegex(ValueError, "softcap must be"):
-            cutedsl_ffa.cutedsl_bwd(
+            cutedsl_bwd(
                 x, x, x, x, x, lse, attn_arg, softmax_scale=None, softcap=softcap
             )
 
@@ -490,14 +495,22 @@ class TestCutedslBwdPackFactor(TestCase):
                 k_ranges=AttnRanges.from_ranges(rows),
                 attn_type_map=[0] * len(rows),
             )
-            out, lse, _ = cutedsl_ffa.cutedsl_fwd(
-                q, k, v, attn_arg, softmax_scale=None, softcap=0.0
-            )
+            out, meta = cutedsl_fwd(q, k, v, attn_arg, softmax_scale=None, softcap=0.0)
             with record_bwd_kernels() as built, mock.patch.object(
-                cutedsl_ffa, "_flex_flash_attn_bwd", wraps=_flex_flash_attn_bwd
+                dist_ffa,
+                "_flex_flash_attn_backward",
+                wraps=_flex_flash_attn_backward,
             ) as bwd:
-                dq, dk, dv, _ = cutedsl_ffa.cutedsl_bwd(
-                    do, q, k, v, out, lse, attn_arg, softmax_scale=None, softcap=0.0
+                dq, dk, dv, _ = cutedsl_bwd(
+                    do,
+                    q,
+                    k,
+                    v,
+                    out,
+                    meta.lse,
+                    attn_arg,
+                    softmax_scale=None,
+                    softcap=0.0,
                 )
 
         kw = bwd.call_args.kwargs

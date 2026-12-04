@@ -19,7 +19,8 @@ import torch
 from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.common import AttnRanges
-from magi_attention.functional.cutedsl_ffa import cutedsl_fwd
+from magi_attention.common.enum import MagiAttentionKernelBackend
+from magi_attention.functional.dist_ffa import dist_ffa_fwd
 from magi_attention.kernel.cutedsl import flex_flash_attn_func
 from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
 from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_fwd
@@ -532,11 +533,19 @@ class TestFFAPackGqaFwd(TestCase):
         results = {}
         for pack in (None, True):
             with record_fwd_kernels() as built:
-                results[pack] = cutedsl_fwd(
-                    q, k, v, attn_arg, softmax_scale=None, softcap=0.0, pack_gqa=pack
+                out, meta = dist_ffa_fwd(
+                    q,
+                    k,
+                    v,
+                    attn_arg,
+                    softmax_scale=None,
+                    softcap=0.0,
+                    backend=MagiAttentionKernelBackend.CUTEDSL,
+                    pack_gqa=pack,
                 )
+                results[pack] = (out, meta.lse)
             self.assertEqual([b.pack_gqa for b in built], [pack is True])
-        for packed, unpacked in zip(results[True][:2], results[None][:2]):
+        for packed, unpacked in zip(results[True], results[None]):
             torch.testing.assert_close(packed, unpacked, atol=1e-4, rtol=1e-4)
 
 

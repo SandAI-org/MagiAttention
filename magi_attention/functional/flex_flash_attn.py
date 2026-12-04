@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import NamedTuple
+import math
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from torch.autograd.function import FunctionCtx
@@ -47,6 +48,22 @@ from .utils import (
     validate_ffa_mask,
     validate_index_sparse,
 )
+
+if TYPE_CHECKING:
+    from magi_attention.kernel.cutedsl.ffa_utils import TorchFlexAttnArgs
+    from magi_attention.kernel.cutedsl.range_merge import RangeMergePlan
+
+
+def _resolve_ffa_backend(
+    q: torch.Tensor, backend: MagiAttentionKernelBackend | None
+) -> MagiAttentionKernelBackend:
+    if backend is not None:
+        return backend
+    if is_blackwell(q.device):
+        return MagiAttentionKernelBackend.CUTEDSL
+
+    return MagiAttentionKernelBackend.FFA
+
 
 # -------------------       ffa forward   ------------------- #
 
@@ -192,27 +209,27 @@ def _flex_flash_attn_forward(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    sink: torch.Tensor | None,
-    sink_layout: AttnSinkLayout,
-    out: torch.Tensor | None,
-    lse: torch.Tensor | None,
-    q_ranges: torch.Tensor | None,
-    k_ranges: torch.Tensor | None,
-    attn_type_map: torch.Tensor | None,
-    softmax_scale: float,
-    softcap: float,
-    out_type: torch.dtype | None,
-    disable_fwd_atomic_reduction: bool,
-    deterministic: bool,
-    sm_margin: int,
+    sink: torch.Tensor | None = None,
+    sink_layout: AttnSinkLayout = "sh",
+    out: torch.Tensor | None = None,
+    lse: torch.Tensor | None = None,
+    q_ranges: torch.Tensor | None = None,
+    k_ranges: torch.Tensor | None = None,
+    attn_type_map: torch.Tensor | int | None = None,
+    softmax_scale: float | None = None,
+    softcap: float = 0.0,
+    out_type: torch.dtype | None = None,
+    disable_fwd_atomic_reduction: bool = False,
+    deterministic: bool = False,
+    sm_margin: int = 0,
     ref_block_size: tuple[int, int] | None = None,
     max_outer_range_width: int | None = None,
-    range_merge: bool = False,
+    range_merge: "bool | RangeMergePlan" = False,
     merge_q_ranges: torch.Tensor | None = None,
     fwd_qk_map: torch.Tensor | None = None,
     fwd_unique_count: torch.Tensor | None = None,
     swap_ab: bool = False,
-    pack_gqa: bool = False,
+    pack_gqa: bool | None = False,
     block_sparse: bool = False,
     index_sparse: bool = False,
     index_sparse_indices: torch.Tensor | None = None,
@@ -220,7 +237,92 @@ def _flex_flash_attn_forward(
     sparse_k_block_size: int = 1,
     return_max_logits: bool = False,
     max_logits: torch.Tensor | None = None,
+    *,
+    backend: MagiAttentionKernelBackend | None = MagiAttentionKernelBackend.FFA,
+    max_seqlen_k: int | None = None,
+    native_range_merge: bool | None = None,
+    cutedsl_direct_store: bool = False,
+    fill_uncovered_rows: bool = False,
+    return_lse: bool = True,
+    flex_attn_args: "TorchFlexAttnArgs | None" = None,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
+    """Launch FFA and return its output and optional LSE and max logits.
+
+    Pass ``backend=None`` to select CuTeDSL on Blackwell and CUTLASS otherwise.
+    Backend launchers own the initialization of any buffers omitted by the caller.
+    """
+    backend = _resolve_ffa_backend(q, backend)
+    if backend == MagiAttentionKernelBackend.CUTEDSL:
+        from magi_attention.kernel.cutedsl.ffa_utils import normalize_mask_types
+        from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_fwd
+
+        if return_max_logits and max_logits is None:
+            max_logits = torch.full(
+                (q.shape[-2],), float("-inf"), dtype=torch.float32, device=q.device
+            )
+        out, lse = _flex_flash_attn_fwd(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            lse=lse,
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            mask_types=normalize_mask_types(attn_type_map),
+            max_seqlen_q=max_outer_range_width,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            softcap=softcap,
+            sink=sink,
+            sink_layout=sink_layout,
+            pack_gqa=pack_gqa,
+            flex_attn_args=flex_attn_args,
+            disable_fwd_atomic_reduction=(
+                disable_fwd_atomic_reduction or cutedsl_direct_store
+            ),
+            range_merge=range_merge,
+            out_dtype=out_type,
+            sm_margin=sm_margin,
+            max_logits=max_logits,
+            fill_uncovered_rows=fill_uncovered_rows,
+            return_lse=return_lse,
+        )
+
+        return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
+
+    if backend != MagiAttentionKernelBackend.FFA:
+        raise ValueError(f"Unsupported FFA backend: {backend!r}")
+    if native_range_merge is not None:
+        range_merge = native_range_merge
+    if not isinstance(range_merge, bool) or isinstance(attn_type_map, int):
+        raise ValueError(
+            "CUTLASS FFA requires a boolean range merge and a tensor type map"
+        )
+    if (
+        range_merge
+        and merge_q_ranges is None
+        and fwd_qk_map is None
+        and fwd_unique_count is None
+    ):
+        (
+            q_ranges,
+            k_ranges,
+            attn_type_map,
+            merge_q_ranges,
+            fwd_qk_map,
+            fwd_unique_count,
+        ) = prepare_ffa_ranges(
+            q_ranges,
+            k_ranges,
+            attn_type_map,
+            merge=True,
+            outer_q=True,
+            profile_label="fwd_range_merge",
+        )
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    if sink is not None:
+        sink = sink.float()
     start_ffa_prepare_event("fwd_prepare")
 
     q, k, v, sink, q_ranges, k_ranges = contiguous_ffa_inputs(
@@ -269,7 +371,7 @@ def _flex_flash_attn_forward(
         fwd_qk_map=fwd_qk_map,
         fwd_unique_count=fwd_unique_count,
         swap_ab=swap_ab,
-        pack_gqa=pack_gqa,
+        pack_gqa=bool(pack_gqa),
         block_sparse=block_sparse,
         index_sparse=index_sparse,
         index_sparse_indices=index_sparse_indices,
@@ -279,7 +381,7 @@ def _flex_flash_attn_forward(
         sparse_k_block_size=sparse_k_block_size,
     )
 
-    return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
+    return out, AttnForwardMeta(lse=lse if return_lse else None, max_logits=max_logits)
 
 
 # -------------------       ffa backward   ------------------- #
@@ -455,23 +557,23 @@ def _flex_flash_attn_backward(
     sink_layout: AttnSinkLayout,
     out: torch.Tensor,
     lse: torch.Tensor,
-    dq: torch.Tensor | None,
-    dk: torch.Tensor | None,
-    dv: torch.Tensor | None,
-    dsink: torch.Tensor | None,
-    q_ranges: torch.Tensor | None,
-    k_ranges: torch.Tensor | None,
-    attn_type_map: torch.Tensor | None,
-    softmax_scale: float,
-    softcap: float,
-    dq_type: torch.dtype | None,
-    dk_type: torch.dtype | None,
-    dv_type: torch.dtype | None,
-    disable_bwd_dkv_atomic_reduction: bool,
-    disable_bwd_dq_atomic_reduction: bool,
-    deterministic: bool,
+    dq: torch.Tensor | None = None,
+    dk: torch.Tensor | None = None,
+    dv: torch.Tensor | None = None,
+    dsink: torch.Tensor | None = None,
+    q_ranges: torch.Tensor | None = None,
+    k_ranges: torch.Tensor | None = None,
+    attn_type_map: torch.Tensor | int | None = None,
+    softmax_scale: float | None = None,
+    softcap: float = 0.0,
+    dq_type: torch.dtype | None = None,
+    dk_type: torch.dtype | None = None,
+    dv_type: torch.dtype | None = None,
+    disable_bwd_dkv_atomic_reduction: bool = False,
+    disable_bwd_dq_atomic_reduction: bool = False,
+    deterministic: bool = False,
     sm_margin: int = 0,
-    range_merge: bool = False,
+    range_merge: "bool | RangeMergePlan" = False,
     merge_k_ranges: torch.Tensor | None = None,
     bwd_kq_map: torch.Tensor | None = None,
     bwd_unique_count: torch.Tensor | None = None,
@@ -484,7 +586,90 @@ def _flex_flash_attn_backward(
     inner_indices_cnt: int = 0,
     sparse_k_block_size: int = 1,
     dlse: torch.Tensor | None = None,
+    *,
+    backend: MagiAttentionKernelBackend | None = MagiAttentionKernelBackend.FFA,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+    native_range_merge: bool | None = None,
+    tiled_ranges: tuple[torch.Tensor, torch.Tensor, int | None, int | None]
+    | None = None,
+    bwd_pack_factor: int | None = 1,
+    declared_q_full_coverage: bool = False,
+    declared_k_full_coverage: bool = False,
+    disable_fwd_atomic_reduction: bool = False,
+    flex_attn_args: "TorchFlexAttnArgs | None" = None,
+    match_input_grad_dtype: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Backpropagate through FFA using the supplied final output and LSE.
+
+    A CuTeDSL tiled traversal, when supplied, describes the same mask as the
+    base ranges. With no explicit GQA pack factor, choose one that divides the
+    group and a 64-row Q tile. CUTLASS casts returned gradients after reduction
+    when ``match_input_grad_dtype`` is enabled.
+    """
+    backend = _resolve_ffa_backend(q, backend)
+    if backend == MagiAttentionKernelBackend.CUTEDSL:
+        from magi_attention.kernel.cutedsl.ffa_utils import normalize_mask_types
+        from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_bwd
+
+        if tiled_ranges is not None:
+            q_ranges, k_ranges, max_seqlen_q, max_seqlen_k = tiled_ranges
+        if bwd_pack_factor is None:
+            bwd_pack_factor = (
+                math.gcd(q.shape[-2] // k.shape[-2], 64) if softcap <= 0.0 else 1
+            )
+        if out.dtype != q.dtype:
+            out = out.to(q.dtype)
+            dout = dout.to(q.dtype)
+
+        return _flex_flash_attn_bwd(
+            q=q,
+            k=k,
+            v=v,
+            out=out,
+            lse=lse,
+            dout=dout,
+            dlse=dlse,
+            sink=sink,
+            sink_layout=sink_layout,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+            dsink=dsink,
+            dq_type=q.dtype if match_input_grad_dtype else dq_type,
+            dk_type=k.dtype if match_input_grad_dtype else dk_type,
+            dv_type=v.dtype if match_input_grad_dtype else dv_type,
+            q_ranges=q_ranges,
+            k_ranges=k_ranges,
+            mask_types=normalize_mask_types(attn_type_map),
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            softcap=softcap,
+            bwd_pack_factor=bwd_pack_factor,
+            cat_gqa=cat_gqa,
+            deterministic=deterministic,
+            disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
+            disable_bwd_dkv_atomic_reduction=disable_bwd_dkv_atomic_reduction,
+            flex_attn_args=flex_attn_args,
+            range_merge=range_merge,
+            declared_q_full_coverage=declared_q_full_coverage,
+            declared_k_full_coverage=declared_k_full_coverage,
+            sm_margin=sm_margin,
+        )
+
+    if backend != MagiAttentionKernelBackend.FFA:
+        raise ValueError(f"Unsupported FFA backend: {backend!r}")
+    if native_range_merge is not None:
+        range_merge = native_range_merge
+    if not isinstance(range_merge, bool) or isinstance(attn_type_map, int):
+        raise ValueError(
+            "CUTLASS FFA requires a boolean range merge and a tensor type map"
+        )
+    if softmax_scale is None:
+        softmax_scale = q.shape[-1] ** -0.5
+    if sink is not None:
+        sink = sink.float()
     if (
         range_merge
         and merge_k_ranges is None
@@ -541,6 +726,7 @@ def _flex_flash_attn_backward(
         direct_dkv=disable_bwd_dkv_atomic_reduction,
         inverted_indices=index_sparse_indices if index_sparse else None,
     )
+    assert dk is not None and dv is not None
 
     # NOTE: we can not directly compile `_flex_flash_attn_backward`
     # since torch.compile does not allow returning the mutated args (dq, dk, dv, dsink)
@@ -585,166 +771,25 @@ def _flex_flash_attn_backward(
         sparse_k_block_size=sparse_k_block_size,
     )
 
+    if match_input_grad_dtype:
+        dq, dk, dv = dq.to(q.dtype), dk.to(k.dtype), dv.to(v.dtype)
+
     return dq, dk, dv, dsink
-
-
-@torch.no_grad
-def flex_flash_attn_native_range_fwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    q_ranges: torch.Tensor,
-    k_ranges: torch.Tensor,
-    sink: torch.Tensor | None = None,
-    sink_layout: AttnSinkLayout = "sh",
-    softmax_scale: float | None = None,
-    softcap: float = 0.0,
-    max_seqlen_q: int | None = None,
-    range_merge: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Launch native FFA over full ranges and return FP32 output and LSE."""
-    ranges = prepare_ffa_ranges(
-        q_ranges,
-        k_ranges,
-        None,
-        merge=range_merge,
-        outer_q=True,
-        profile_label="fwd_range_merge",
-    )
-    out, meta = _flex_flash_attn_forward(
-        q=q,
-        k=k,
-        v=v,
-        sink=None if sink is None else sink.float(),
-        sink_layout=sink_layout,
-        out=None,
-        lse=None,
-        q_ranges=ranges.q,
-        k_ranges=ranges.k,
-        attn_type_map=ranges.mask,
-        softmax_scale=q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale,
-        softcap=softcap,
-        out_type=torch.float32,
-        disable_fwd_atomic_reduction=False,
-        deterministic=False,
-        sm_margin=0,
-        max_outer_range_width=max_seqlen_q,
-        range_merge=range_merge,
-        merge_q_ranges=ranges.outer,
-        fwd_qk_map=ranges.mapping,
-        fwd_unique_count=ranges.unique_count,
-    )
-    assert meta.lse is not None
-
-    return out, meta.lse
-
-
-@torch.no_grad
-def flex_flash_attn_range_bwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    out: torch.Tensor,
-    lse: torch.Tensor,
-    dout: torch.Tensor,
-    q_ranges: torch.Tensor,
-    k_ranges: torch.Tensor,
-    sink: torch.Tensor | None = None,
-    sink_layout: AttnSinkLayout = "sh",
-    softmax_scale: float | None = None,
-    native_range_merge: bool = True,
-    softcap: float = 0.0,
-    dlse: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Return FP32 gradients for full-attention ranges using the supplied output and LSE.
-
-    Args:
-        q (torch.Tensor): Query tensor of shape ``[Sq, Hq, D]``.
-        k (torch.Tensor): Key tensor of shape ``[Sk, Hkv, D]``.
-        v (torch.Tensor): Value tensor of shape ``[Sk, Hkv, Dv]``.
-        out (torch.Tensor): Final attention output, which may include other KV partials.
-        lse (torch.Tensor): Log-sum-exp of the final attention output.
-        dout (torch.Tensor): Gradient of the final attention output.
-        q_ranges (torch.Tensor): Query intervals of shape ``[N, 2]``.
-        k_ranges (torch.Tensor): Key intervals paired row by row with ``q_ranges``.
-        sink (torch.Tensor, optional): Sink logits in ``sink_layout``.
-        sink_layout (AttnSinkLayout, optional): Layout of the sink logits.
-        softmax_scale (float, optional): Score scale. Defaults to ``1 / sqrt(D)``.
-        native_range_merge (bool, optional): Merge K ranges in native FFA backward.
-        softcap (float, optional): Forward softcap. Defaults to zero.
-        dlse (torch.Tensor, optional): Gradient of the supplied LSE.
-
-    Returns:
-        tuple: Gradients for Q, K, V and the optional sink.
-    """
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** -0.5
-    if is_blackwell(q.device):
-        # CuTeDSL is only needed on this device path.
-        from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_bwd
-
-        return _flex_flash_attn_bwd(
-            q=q,
-            k=k,
-            v=v,
-            out=out,
-            lse=lse,
-            dout=dout,
-            q_ranges=q_ranges,
-            k_ranges=k_ranges,
-            sink=sink,
-            sink_layout=sink_layout,
-            softmax_scale=softmax_scale,
-            softcap=softcap,
-            dlse=dlse,
-            dq_type=torch.float32,
-            dk_type=torch.float32,
-            dv_type=torch.float32,
-        )
-
-    return _flex_flash_attn_backward(
-        q=q,
-        k=k,
-        v=v,
-        out=out,
-        lse=lse,
-        dout=dout,
-        q_ranges=q_ranges,
-        k_ranges=k_ranges,
-        attn_type_map=None,
-        sink=None if sink is None else sink.float(),
-        sink_layout=sink_layout,
-        dq=None,
-        dk=None,
-        dv=None,
-        dsink=None,
-        softmax_scale=softmax_scale,
-        softcap=softcap,
-        dq_type=torch.float32,
-        dk_type=torch.float32,
-        dv_type=torch.float32,
-        disable_bwd_dkv_atomic_reduction=False,
-        disable_bwd_dq_atomic_reduction=False,
-        deterministic=False,
-        range_merge=native_range_merge,
-        dlse=dlse,
-    )
 
 
 # -------------------       ffa autograd   ------------------- #
 
 
-class _NativeFFABwdConfig(NamedTuple):
-    """Non-tensor launch options carried from native FFA forward to backward."""
+class _FFABwdConfig(NamedTuple):
+    """Launch options shared by the autograd forward and backward."""
 
+    backend: MagiAttentionKernelBackend
     sink_layout: AttnSinkLayout
     softmax_scale: float
     softcap: float
     deterministic: bool
     sm_margin: int
-    range_merge: bool
+    range_merge: "bool | RangeMergePlan"
     block_sparse: bool
     index_sparse: bool
     inner_indices_cnt: int
@@ -754,20 +799,27 @@ class _NativeFFABwdConfig(NamedTuple):
     disable_bwd_dq_atomic_reduction: bool
     pack_gqa: bool
     cat_gqa: bool
+    max_seqlen_q: int | None
+    max_seqlen_k: int | None
+    disable_fwd_atomic_reduction: bool
+    bwd_pack_factor: int
+    static_mask_type: int | None
 
 
 class FlexFlashAttnFunc(torch.autograd.Function):
+    """Autograd for local FFA, including CUTLASS, CuTeDSL and FA4."""
+
     @staticmethod
     def forward(
-        ctx,
+        ctx: FunctionCtx,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
         sink: torch.Tensor | None,
         sink_layout: AttnSinkLayout,
-        q_ranges: torch.Tensor,
-        k_ranges: torch.Tensor,
-        attn_type_map: torch.Tensor | None,
+        q_ranges: torch.Tensor | None,
+        k_ranges: torch.Tensor | None,
+        attn_type_map: torch.Tensor | int | None,
         softmax_scale: float | None = None,
         softcap: float = 0.0,
         deterministic: bool = False,
@@ -777,9 +829,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         disable_bwd_dq_atomic_reduction: bool = False,
         ref_block_size: tuple[int, int] | None = None,
         max_outer_range_width: int | None = None,
-        range_merge: bool = False,
+        range_merge: "bool | RangeMergePlan" = False,
         swap_ab: bool = False,
-        pack_gqa: bool = False,
+        pack_gqa: bool | None = False,
         cat_gqa: bool = False,
         block_sparse: bool = False,
         index_sparse: bool = False,
@@ -792,18 +844,22 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         bwd_q_ranges: torch.Tensor | None = None,
         bwd_k_ranges: torch.Tensor | None = None,
         bwd_attn_type_map: torch.Tensor | None = None,
-    ):
+        backend: MagiAttentionKernelBackend = MagiAttentionKernelBackend.FFA,
+        max_seqlen_k: int | None = None,
+        flex_attn_args: "TorchFlexAttnArgs | None" = None,
+        out_dtype: torch.dtype | None = None,
+        return_lse: bool = True,
+        bwd_pack_factor: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         ctx.set_materialize_grads(False)
         softmax_scale = (
             q.shape[-1] ** (-0.5) if softmax_scale is None else softmax_scale
         )
 
         # ---- FA4 backend fast path ---- #
-        if (
-            not lse_requires_grad
-            and bwd_q_ranges is None
-            and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
-        ):
+        if backend == MagiAttentionKernelBackend.FA4:
+            assert q_ranges is not None and k_ranges is not None
+            assert not isinstance(attn_type_map, int)
             q_ranges_list = q_ranges.cpu().tolist()
             k_ranges_list = k_ranges.cpu().tolist()
             attn_type_map_list = (
@@ -836,18 +892,20 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             ctx.save_for_backward(q, k, v, out, lse, q_ranges, k_ranges, attn_type_map)
             ctx.softmax_scale = softmax_scale
             ctx.softcap = softcap
-            ctx.use_fa4_backend = True
+            ctx.backend = backend
             ctx.fa4_attn_arg = fa4_attn_arg
             ctx.mark_non_differentiable(lse)
 
             return out, lse, None
 
-        # ---- FFA (native) backend ---- #
+        mask_tensor = attn_type_map if isinstance(attn_type_map, torch.Tensor) else None
+        forward_ranges = FFARanges(q_ranges, k_ranges, mask_tensor)
+        cutedsl = backend == MagiAttentionKernelBackend.CUTEDSL
         fwd_ranges = prepare_ffa_ranges(
             q_ranges,
             k_ranges,
-            attn_type_map,
-            merge=range_merge,
+            mask_tensor,
+            merge=bool(range_merge) and not cutedsl,
             outer_q=True,
             profile_label="fwd_range_merge",
         )
@@ -862,12 +920,14 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             lse=None,
             q_ranges=fwd_ranges.q,
             k_ranges=fwd_ranges.k,
-            attn_type_map=fwd_ranges.mask,
+            attn_type_map=attn_type_map if cutedsl else fwd_ranges.mask,
             softmax_scale=softmax_scale,
             softcap=softcap,
-            out_type=q.dtype
-            if disable_fwd_atomic_reduction
-            else torch.float32,  # out_type
+            out_type=(
+                out_dtype
+                if cutedsl
+                else (q.dtype if disable_fwd_atomic_reduction else torch.float32)
+            ),
             disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
             deterministic=deterministic,
             sm_margin=sm_margin,
@@ -886,14 +946,24 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             inner_indices_cnt=inner_indices_cnt,
             sparse_k_block_size=sparse_k_block_size,
             return_max_logits=return_max_logits,
-            max_logits=None,
+            backend=backend,
+            max_seqlen_k=max_seqlen_k,
+            flex_attn_args=flex_attn_args,
+            return_lse=return_lse,
         )
         lse = meta.lse
         max_logits = meta.max_logits
 
         # Cast output to the same dtype as q
-        with maybe_profile_ffa_ctx("fwd_cast"):
-            out = out.to(q.dtype)
+        if out_dtype is None:
+            with maybe_profile_ffa_ctx("fwd_cast"):
+                out = out.to(q.dtype)
+
+        bwd_range_merge = range_merge
+        if cutedsl and range_merge:
+            from magi_attention.kernel.cutedsl.range_merge import bwd_range_merge_arg
+
+            bwd_range_merge = bwd_range_merge_arg(range_merge)
 
         FlexFlashAttnFunc._prepare_save_for_bwd(
             ctx,
@@ -904,17 +974,19 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             out=out,
             lse=lse,
             lse_requires_grad=lse_requires_grad,
-            forward_ranges=FFARanges(q_ranges, k_ranges, attn_type_map),
+            forward_ranges=forward_ranges,
             backward_ranges=FFARanges(bwd_q_ranges, bwd_k_ranges, bwd_attn_type_map),
             prepared_forward=fwd_ranges,
             index_sparse_indices=index_sparse_indices,
-            config=_NativeFFABwdConfig(
+            flex_attn_args=flex_attn_args,
+            config=_FFABwdConfig(
+                backend=backend,
                 sink_layout=sink_layout,
                 softmax_scale=softmax_scale,
                 softcap=softcap,
                 deterministic=deterministic,
                 sm_margin=sm_margin,
-                range_merge=range_merge,
+                range_merge=bwd_range_merge,
                 block_sparse=block_sparse,
                 index_sparse=index_sparse,
                 inner_indices_cnt=inner_indices_cnt,
@@ -922,8 +994,15 @@ class FlexFlashAttnFunc(torch.autograd.Function):
                 bwd_inner_loop_k=bwd_inner_loop_k is True,
                 disable_bwd_dkv_atomic_reduction=disable_bwd_dkv_atomic_reduction,
                 disable_bwd_dq_atomic_reduction=disable_bwd_dq_atomic_reduction,
-                pack_gqa=pack_gqa,
+                pack_gqa=bool(pack_gqa),
                 cat_gqa=cat_gqa,
+                max_seqlen_q=max_outer_range_width,
+                max_seqlen_k=max_seqlen_k,
+                disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
+                bwd_pack_factor=bwd_pack_factor,
+                static_mask_type=attn_type_map
+                if isinstance(attn_type_map, int)
+                else None,
             ),
         )
 
@@ -938,15 +1017,16 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         v: torch.Tensor,
         sink: torch.Tensor | None,
         out: torch.Tensor,
-        lse: torch.Tensor,
+        lse: torch.Tensor | None,
         lse_requires_grad: bool,
         forward_ranges: FFARanges,
         backward_ranges: FFARanges,
         prepared_forward: FFARanges,
         index_sparse_indices: torch.Tensor | None,
-        config: _NativeFFABwdConfig,
+        flex_attn_args: "TorchFlexAttnArgs | None",
+        config: _FFABwdConfig,
     ) -> None:
-        """Save the selected range layout and launch state for the native backward."""
+        """Save the selected range layout and launch state for backward."""
         if backward_ranges.q is not None:
             ranges = backward_ranges
         elif config.bwd_inner_loop_k and prepared_forward.outer is not None:
@@ -954,8 +1034,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
         else:
             ranges = forward_ranges
 
-        if not lse_requires_grad:
+        if lse is not None and not lse_requires_grad:
             ctx.mark_non_differentiable(lse)
+        aux_tensors = flex_attn_args.aux_tensors if flex_attn_args is not None else None
         ctx.save_for_backward(
             q,
             k,
@@ -965,19 +1046,23 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             lse,
             *ranges,
             index_sparse_indices if config.index_sparse else None,
+            *(aux_tensors or ()),
         )
-        ctx.use_fa4_backend = False
-        ctx.native_bwd_config = config
+        ctx.backend = config.backend
+        ctx.bwd_config = config
+        ctx.flex_attn_args = (
+            flex_attn_args.drop_aux_tensors() if flex_attn_args is not None else None
+        )
 
     @staticmethod
     def backward(
-        ctx,
+        ctx: FunctionCtx,
         dout: torch.Tensor | None,
         dlse: torch.Tensor | None,
         _dmax_logits: torch.Tensor | None,
-    ):  # pragma: no cover
+    ) -> tuple[torch.Tensor | None, ...]:  # pragma: no cover
         # ---- FA4 backend backward ---- #
-        if ctx.use_fa4_backend:
+        if ctx.backend == MagiAttentionKernelBackend.FA4:
             q, k, v, out, lse, q_ranges, k_ranges, attn_type_map = ctx.saved_tensors
             if dout is None:
                 dout = torch.zeros_like(out)
@@ -998,8 +1083,6 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dv = dv.to(v.dtype)
             return (dq, dk, dv) + (None,) * (len(ctx.needs_input_grad) - 3)
 
-        # ---- FFA (native) backend backward ---- #
-
         (
             # 1. Base Tensors
             q,
@@ -1017,9 +1100,13 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             fwd_unique_count,
             # 3. IndexSparse Tensors
             index_sparse_indices,
+            *aux,
         ) = ctx.saved_tensors
 
-        config: _NativeFFABwdConfig = ctx.native_bwd_config
+        config: _FFABwdConfig = ctx.bwd_config
+        flex_attn_args: "TorchFlexAttnArgs | None" = ctx.flex_attn_args
+        if flex_attn_args is not None:
+            flex_attn_args = flex_attn_args.with_aux_tensors(aux)
 
         if dout is None:
             dout = torch.zeros_like(out)
@@ -1051,7 +1138,9 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             dsink=None,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            attn_type_map=(
+                config.static_mask_type if attn_type_map is None else attn_type_map
+            ),
             softmax_scale=config.softmax_scale,
             softcap=config.softcap,
             dq_type=q.dtype
@@ -1067,7 +1156,7 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             disable_bwd_dq_atomic_reduction=config.disable_bwd_dq_atomic_reduction,
             deterministic=config.deterministic,
             sm_margin=config.sm_margin,
-            range_merge=config.range_merge and not config.index_sparse,
+            range_merge=False if config.index_sparse else config.range_merge,
             merge_k_ranges=merge_q_ranges,
             bwd_kq_map=fwd_qk_map,
             bwd_unique_count=fwd_unique_count,
@@ -1080,6 +1169,13 @@ class FlexFlashAttnFunc(torch.autograd.Function):
             inner_indices_cnt=inner_indices_cnt,
             sparse_k_block_size=config.sparse_k_block_size,
             dlse=dlse,
+            backend=config.backend,
+            max_seqlen_q=config.max_seqlen_q,
+            max_seqlen_k=config.max_seqlen_k,
+            bwd_pack_factor=config.bwd_pack_factor,
+            disable_fwd_atomic_reduction=config.disable_fwd_atomic_reduction,
+            flex_attn_args=flex_attn_args,
+            match_input_grad_dtype=config.backend == MagiAttentionKernelBackend.CUTEDSL,
         )
 
         # Cast gradients to the same dtype as inputs
@@ -1103,7 +1199,7 @@ def flex_flash_attn_func(
     v: torch.Tensor,
     q_ranges: torch.Tensor | None = None,
     k_ranges: torch.Tensor | None = None,
-    attn_type_map: torch.Tensor | None = None,
+    attn_type_map: torch.Tensor | int | None = None,
     *,
     index_sparse_indices: torch.Tensor | None = None,
     q_block_size: int = 1,
@@ -1119,9 +1215,9 @@ def flex_flash_attn_func(
     disable_bwd_dq_atomic_reduction: bool = False,
     ref_block_size: tuple[int, int] | None = None,
     max_seqlen_q: int | None = None,
-    range_merge: bool = False,
+    range_merge: "bool | RangeMergePlan" = False,
     swap_ab: bool = False,
-    pack_gqa: bool = False,
+    pack_gqa: bool | None = False,
     cat_gqa: bool = False,
     block_sparse: bool = False,
     index_sparse: bool = False,
@@ -1131,6 +1227,12 @@ def flex_flash_attn_func(
     bwd_q_ranges: torch.Tensor | None = None,
     bwd_k_ranges: torch.Tensor | None = None,
     bwd_attn_type_map: torch.Tensor | None = None,
+    backend: MagiAttentionKernelBackend | None = None,
+    max_seqlen_k: int | None = None,
+    flex_attn_args: "TorchFlexAttnArgs | None" = None,
+    out_dtype: torch.dtype | None = None,
+    return_lse: bool = True,
+    bwd_pack_factor: int = 1,
 ) -> tuple[torch.Tensor, AttnForwardMeta]:
     """
     Compute attention over local Q, K and V with a range mask or indexed keys.
@@ -1149,7 +1251,7 @@ def flex_flash_attn_func(
         k_ranges (torch.Tensor, optional): Key ranges tensor to represent the attn mask.
             Must be provided together with ``q_ranges``.
 
-        attn_type_map (torch.Tensor, optional): One int32 mask type per range pair.
+        attn_type_map (torch.Tensor or int, optional): One int32 mask type per range pair.
             Defaults to ``None`` to apply full attention for all ranges:
 
                 - 0: full attention
@@ -1158,6 +1260,7 @@ def flex_flash_attn_func(
                 - 3: bidirectional causal attention
 
             More information about the attention type map can be found in the ``Note`` below.
+            CuTeDSL also accepts a scalar 0 or 1 for a uniform mask.
 
         index_sparse_indices (torch.Tensor, optional): IndexSparse token indices.
             Shape: ``(total_q, num_kv_heads, max_topk)``, dtype=int32.
@@ -1237,8 +1340,9 @@ def flex_flash_attn_func(
             If provided, enables optimization for forward tile_scheduler,
             especially for block sparse attention scenarios.
 
-        range_merge (bool, optional):
+        range_merge (bool or RangeMergePlan, optional):
             Whether to automatically merge k_ranges for the same q_range. Defaults to ``False``.
+            CuTeDSL also accepts a precomputed merge plan.
             **Note:** This flag is useful for sparse attention scenarios but still under development.
 
         swap_ab (bool, optional): Whether to swap the order of A and B operands for the matmul operation
@@ -1285,12 +1389,12 @@ def flex_flash_attn_func(
             Defaults to ``False``.
 
         lse_requires_grad (bool): Differentiate the FP32 log-sum-exp output.
-            Defaults to False. Enabling it selects native FFA.
+            Defaults to False. Supported by CUTLASS and CuTeDSL.
 
         bwd_q_ranges (torch.Tensor, optional):
             Query ranges for a separate backward traversal. Together with
             ``bwd_k_ranges`` and ``bwd_attn_type_map``, these must describe the
-            same mask as the forward ranges. A separate layout selects native FFA.
+            same mask as the forward ranges. Supported by CUTLASS and CuTeDSL.
 
         bwd_k_ranges (torch.Tensor, optional):
             Key ranges paired with ``bwd_q_ranges``.
@@ -1298,10 +1402,26 @@ def flex_flash_attn_func(
         bwd_attn_type_map (torch.Tensor, optional):
             Mask type per backward range. Required if the forward type map is set.
 
+        backend (MagiAttentionKernelBackend, optional):
+            Local FFA backend. Defaults to CUTLASS, or FA4 when configured
+            and the requested features are compatible.
+
+        max_seqlen_k (int, optional): CuTeDSL key range width bound.
+
+        flex_attn_args (TorchFlexAttnArgs, optional):
+            CuTeDSL score and mask modifiers and block-sparse metadata.
+
+        out_dtype (torch.dtype, optional): Explicit CuTeDSL output dtype.
+            Defaults to the query dtype.
+
+        return_lse (bool, optional): Include the LSE in the returned metadata.
+
+        bwd_pack_factor (int, optional): CuTeDSL backward GQA pack factor.
+
     Returns:
         tuple[torch.Tensor, AttnForwardMeta]:
             - out (torch.Tensor): Attention output in the query dtype.
-            - meta (AttnForwardMeta): FP32 log-sum-exp and optional FP32 maximum logits.
+            - meta (AttnForwardMeta): Optional FP32 log-sum-exp and maximum logits.
                 Maximum logits are returned when ``return_max_logits`` is ``True``.
 
     Shape:
@@ -1414,32 +1534,66 @@ def flex_flash_attn_func(
                 0 0 0 0 1
     """
 
+    if lse_requires_grad and not return_lse:
+        raise ValueError("lse_requires_grad requires return_lse=True")
     index_sparse = index_sparse or index_sparse_indices is not None
-    validate_ffa_mask(
-        q_ranges,
-        k_ranges,
-        attn_type_map,
-        index_sparse_indices,
-        block_sparse=block_sparse,
-        index_sparse=index_sparse,
-        swap_ab=swap_ab,
-    )
+    if backend is None:
+        if (
+            not lse_requires_grad
+            and bwd_q_ranges is None
+            and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
+        ):
+            backend = MagiAttentionKernelBackend.FA4
+        else:
+            backend = MagiAttentionKernelBackend.FFA
+
+    cutedsl = backend == MagiAttentionKernelBackend.CUTEDSL
+    mask_tensor = attn_type_map if isinstance(attn_type_map, torch.Tensor) else None
+    if cutedsl:
+        if (
+            index_sparse
+            or block_sparse
+            or swap_ab
+            or ref_block_size is not None
+            or disable_bwd_dq_atomic_reduction
+            or swap_bwd_qk_loop is not None
+        ):
+            raise ValueError("The requested FFA launch options require CUTLASS")
+    else:
+        if backend not in (
+            MagiAttentionKernelBackend.FFA,
+            MagiAttentionKernelBackend.FA4,
+        ):
+            raise ValueError(f"Unsupported local attention backend: {backend!r}")
+        if isinstance(attn_type_map, int) or not isinstance(range_merge, bool):
+            raise ValueError("Scalar masks and precomputed range plans require CuTeDSL")
+        if flex_attn_args is not None or out_dtype is not None:
+            raise ValueError("flex_attn_args and out_dtype require CuTeDSL")
+        validate_ffa_mask(
+            q_ranges,
+            k_ranges,
+            mask_tensor,
+            index_sparse_indices,
+            block_sparse=block_sparse,
+            index_sparse=index_sparse,
+            swap_ab=swap_ab,
+        )
     validate_bwd_layout(
         bwd_q_ranges,
         bwd_k_ranges,
         bwd_attn_type_map,
-        attn_type_map=attn_type_map,
+        attn_type_map=mask_tensor,
         index_sparse=index_sparse,
     )
     max_outer_range_width = max_seqlen_q
     bwd_inner_loop_k = swap_bwd_qk_loop
     inner_indices_cnt = 0
 
-    if (
-        not lse_requires_grad
-        and bwd_q_ranges is None
-        and env.general.kernel_backend() == MagiAttentionKernelBackend.FA4
-    ):
+    if backend == MagiAttentionKernelBackend.FA4:
+        if lse_requires_grad or bwd_q_ranges is not None:
+            raise ValueError(
+                "FA4 does not support LSE gradients or separate backward ranges"
+            )
         validate_fa4_options(
             sink=sink is not None,
             deterministic=deterministic,
@@ -1448,9 +1602,9 @@ def flex_flash_attn_func(
             disable_bwd_dkv_atomic_reduction=disable_bwd_dkv_atomic_reduction,
             ref_block_size=ref_block_size is not None,
             max_seqlen_q=max_seqlen_q is not None,
-            range_merge=range_merge,
+            range_merge=bool(range_merge),
             swap_ab=swap_ab,
-            pack_gqa=pack_gqa,
+            pack_gqa=bool(pack_gqa),
             cat_gqa=cat_gqa,
             block_sparse=block_sparse,
             index_sparse=index_sparse,
@@ -1486,7 +1640,7 @@ def flex_flash_attn_func(
             num_q_heads=q.size(1),
             num_kv_heads=k.size(1),
             block_sparse=block_sparse,
-            pack_gqa=pack_gqa,
+            pack_gqa=bool(pack_gqa),
             cat_gqa=cat_gqa,
             inner_loop_k=bwd_inner_loop_k,
             sparse_k_block_size=sparse_k_block_size,
@@ -1503,6 +1657,10 @@ def flex_flash_attn_func(
         inner_loop_k=bwd_inner_loop_k,
         deterministic=deterministic,
         disable_dkv_atomic=disable_bwd_dkv_atomic_reduction,
+    )
+    needs_lse = return_lse or (
+        torch.is_grad_enabled()
+        and any(t is not None and t.requires_grad for t in (q, k, v, sink))
     )
     out, lse, max_logits = FlexFlashAttnFunc.apply(
         q,
@@ -1538,6 +1696,12 @@ def flex_flash_attn_func(
         bwd_q_ranges,
         bwd_k_ranges,
         bwd_attn_type_map,
+        backend,
+        max_seqlen_k,
+        flex_attn_args,
+        out_dtype,
+        needs_lse,
+        bwd_pack_factor,
     )
 
-    return out, AttnForwardMeta(lse=lse, max_logits=max_logits)
+    return out, AttnForwardMeta(lse=lse if return_lse else None, max_logits=max_logits)

@@ -36,10 +36,9 @@ from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.utils import is_same_process_group, nvtx
 from magi_attention.utils.dtype import max_fp_dtype
 
-from .cutedsl_ffa import cutedsl_bwd, cutedsl_fwd
 from .dist_attn_utils import create_kernel_barrier
+from .dist_ffa import dist_ffa_bwd, dist_ffa_fwd
 from .fa4 import fa4_bwd, fa4_fwd
-from .flex_flash_attn import _flex_flash_attn_backward, _flex_flash_attn_forward
 from .sdpa import sdpa_bwd, sdpa_fwd
 from .sdpa_online import sdpa_online_bwd, sdpa_online_fwd
 from .utils import calc_lse_sink_compiled, correct_attn_out_lse, sink_bwd_compiled
@@ -1226,56 +1225,23 @@ class DistAttnRuntime:
                     sink_layout="sh",
                 )
                 meta = AttnForwardMeta(lse=partial_lse, max_logits=None)
-            case MagiAttentionKernelBackend.CUTEDSL:
-                partial_out, partial_lse, partial_max_logits = cutedsl_fwd(
+            case MagiAttentionKernelBackend.FFA | MagiAttentionKernelBackend.CUTEDSL:
+                partial_out, meta = dist_ffa_fwd(
                     q=q,
                     k=k,
                     v=v,
                     attn_arg=attn_arg,
                     softmax_scale=softmax_scale,
                     softcap=softcap,
-                    # NOTE: sink token needs to be applied only once
-                    # thus we only apply it at the host stage if not skipped
+                    backend=backend,
+                    # Apply the sink once, in the host stage.
                     sink=sink if is_host_stage else None,
                     sm_margin=self.fwd_sm_margin,
                     return_max_logits=return_max_logits,
-                    max_logits=max_logits_acc,  # directly reduce to max_logits_acc
-                )
-                meta = AttnForwardMeta(lse=partial_lse, max_logits=partial_max_logits)
-            case MagiAttentionKernelBackend.FFA:
-                partial_out, meta = _flex_flash_attn_forward(
-                    q=q,
-                    k=k,
-                    v=v,
-                    # NOTE: sink token needs to be applied only once
-                    # thus we only apply it at the host stage if not skipped
-                    sink=sink if is_host_stage else None,
-                    sink_layout="sh",
-                    out=out_acc,  # directly reduce to out_acc
-                    lse=lse_acc,  # directly reduce to lse_acc
-                    **attn_arg.to_ffa_args(is_bwd=False),
-                    softmax_scale=softmax_scale,
-                    softcap=softcap,
-                    # NOTE: always use high-precision for the partial out,
-                    # to reduce the error caused by the out/lse correction
-                    out_type=self.hp_dtype,
-                    # NOTE: when using accumulative buffer, we need to always enable atomic reduction
-                    # unless it is the first call when accumulative buffer is still None
-                    disable_fwd_atomic_reduction=(
-                        attn_arg.disable_fwd_atomic_reduction and out_acc is None
-                    ),
+                    max_logits=max_logits_acc,
+                    out_acc=out_acc,
+                    lse_acc=lse_acc,
                     deterministic=self.deterministic,
-                    sm_margin=self.fwd_sm_margin,
-                    # optional args below mainly for sparse attn
-                    ref_block_size=None,
-                    max_outer_range_width=None,
-                    range_merge=env.general.is_range_merge_enable(),
-                    swap_ab=False,
-                    pack_gqa=False,
-                    block_sparse=False,
-                    index_sparse=False,
-                    return_max_logits=return_max_logits,
-                    max_logits=max_logits_acc,  # directly reduce to max_logits_acc
                 )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
@@ -1355,8 +1321,23 @@ class DistAttnRuntime:
                 partial_dkv = self._maybe_concat(
                     partial_dk, partial_dv, need_concat=self.concat_dkv
                 )
-            case MagiAttentionKernelBackend.CUTEDSL:
-                partial_dq, partial_dk, partial_dv, partial_dsink = cutedsl_bwd(
+            case MagiAttentionKernelBackend.FFA | MagiAttentionKernelBackend.CUTEDSL:
+                partial_dk = partial_dv = None
+                if backend == MagiAttentionKernelBackend.FFA:
+                    assert k.shape == v.shape, (
+                        "The fused dKV buffer requires symmetric K/V shapes, "
+                        f"but got {k.shape=} and {v.shape=}."
+                    )
+                    # CUTLASS accumulates into views of a single dKV buffer.
+                    partial_dkv = torch.zeros(
+                        (k.shape[0] * 2, *k.shape[1:]),
+                        dtype=self.hp_dtype,
+                        device=k.device,
+                    )
+                    partial_dk, partial_dv = self._maybe_chunk(
+                        partial_dkv, num_chunks=2
+                    )
+                partial_dq, partial_dk, partial_dv, partial_dsink = dist_ffa_bwd(
                     do=do,
                     q=q,
                     k=k,
@@ -1366,67 +1347,18 @@ class DistAttnRuntime:
                     attn_arg=attn_arg,
                     softmax_scale=softmax_scale,
                     softcap=softcap,
-                    dq_acc=dq_acc,  # directly reduce to dq_acc
-                    # NOTE: dsink should be computed only once
-                    # thus we only compute it at the host stage if not skipped
-                    sink=sink if is_host_stage else None,
-                    sm_margin=self.bwd_sm_margin,
-                )
-                partial_dkv = self._maybe_concat(
-                    partial_dk, partial_dv, need_concat=self.concat_dkv
-                )
-            case MagiAttentionKernelBackend.FFA:
-                assert k.shape == v.shape, (
-                    "The fused dKV buffer requires symmetric K/V shapes, "
-                    f"but got {k.shape=} and {v.shape=}."
-                )
-                dkv_shape = (k.shape[0] * 2, *k.shape[1:])
-                # init partial_dkv buffer
-                # NOTE: we initial partial dkv and chunk to dk, dv to avoid concat them back before return
-                # and we need to zero-initialize partial_dkv since it needs to be reduced
-                partial_dkv = torch.zeros(
-                    dkv_shape,
-                    dtype=self.hp_dtype,
-                    device=k.device,
-                )
-                partial_dk, partial_dv = self._maybe_chunk(partial_dkv, num_chunks=2)
-                (
-                    partial_dq,
-                    partial_dk,
-                    partial_dv,
-                    partial_dsink,
-                ) = _flex_flash_attn_backward(
-                    dout=do,
-                    q=q,
-                    k=k,
-                    v=v,
-                    # NOTE: dsink should be computed only once
-                    # thus we only compute it at the host stage if not skipped
-                    sink=sink if is_host_stage else None,
-                    sink_layout="sh",
-                    out=o,
-                    lse=lse,
-                    dq=dq_acc,  # directly reduce to dq_acc
+                    backend=backend,
+                    dq_acc=dq_acc,
                     dk=partial_dk,
                     dv=partial_dv,
-                    dsink=None,  # let kernel initialize dsink if required
-                    **attn_arg.to_ffa_args(is_bwd=True),
-                    softmax_scale=softmax_scale,
-                    softcap=softcap,
-                    # NOTE: always use high precision for the partial dq, dkv
-                    # to reduce the error caused by the atomic reduction inside the kernel
-                    dq_type=self.hp_dtype,
-                    dk_type=self.hp_dtype,
-                    dv_type=self.hp_dtype,
-                    disable_bwd_dkv_atomic_reduction=attn_arg.disable_bwd_dkv_atomic_reduction,
-                    disable_bwd_dq_atomic_reduction=False,
-                    deterministic=self.deterministic,
+                    sink=sink if is_host_stage else None,
                     sm_margin=self.bwd_sm_margin,
-                    # optional args below mainly for sparse attn
-                    range_merge=env.general.is_range_merge_enable(),
-                    bwd_inner_loop_k=False,
-                    cat_gqa=env.general.is_cat_gqa_enable(),
+                    deterministic=self.deterministic,
                 )
+                if backend == MagiAttentionKernelBackend.CUTEDSL:
+                    partial_dkv = self._maybe_concat(
+                        partial_dk, partial_dv, need_concat=self.concat_dkv
+                    )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
         if not self.concat_dkv:  # make partial_dkv tupled tensors

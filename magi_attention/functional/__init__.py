@@ -16,7 +16,7 @@
 from .dispatch import dispatch_func, undispatch_func
 from .dist_attn import dist_attn_func
 from .fa4 import ffa_fa4_func
-from .flex_flash_attn import flex_flash_attn_func, flex_flash_attn_range_bwd
+from .flex_flash_attn import flex_flash_attn_func
 from .roll import roll_p2p as roll_func
 from .roll import roll_simple_p2p as roll_simple_func
 from .utils import (
@@ -30,7 +30,6 @@ from .utils import (
 
 __all__ = [
     "flex_flash_attn_func",
-    "flex_flash_attn_range_bwd",
     "ffa_fa4_func",
     "dist_attn_func",
     "dispatch_func",
