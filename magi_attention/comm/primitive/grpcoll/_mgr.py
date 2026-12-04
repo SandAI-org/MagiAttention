@@ -83,7 +83,20 @@ def _ensure_v1_comm_extension_loaded() -> None:
 
 
 def _ensure_symm_comm_extension_loaded() -> None:
-    load_symm_comm_extension()
+    symm_ext = load_symm_comm_extension()
+    num_buffers = int(symm_ext.kNumBuffers)
+    max_slots = int(symm_ext.kMaxSlots)
+    for spec_key, (_, buf_idx, num_slots) in _SYMM_BUFFER_SPECS.items():
+        if not (0 <= buf_idx < num_buffers):
+            raise RuntimeError(
+                f"_SYMM_BUFFER_SPECS[{spec_key!r}] buf_idx={buf_idx} "
+                f"out of range [0, {num_buffers})"
+            )
+        if not (1 <= num_slots <= max_slots):
+            raise RuntimeError(
+                f"_SYMM_BUFFER_SPECS[{spec_key!r}] num_slots={num_slots} "
+                f"out of range [1, {max_slots}]"
+            )
 
 
 class GrpCollBufferMgr(metaclass=SingletonMeta):

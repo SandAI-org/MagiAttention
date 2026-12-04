@@ -93,11 +93,13 @@ class GrpCollSymmCastResult(WorkWithPostProcessFn):
         slot_idx: int,
         epoch: int,
         zero_copy: bool,
+        device_id: int,
     ) -> None:
         self._symm_buffer: symm.SymmBuffer | None = symm_buffer
         self._slot_idx: int = int(slot_idx)
         self._epoch: int = int(epoch)
         self._zero_copy: bool = bool(zero_copy)
+        self._device_id: int = int(device_id)
         self._released: bool = False
         super().__init__(
             work=work,
@@ -138,7 +140,7 @@ class GrpCollSymmCastResult(WorkWithPostProcessFn):
             )
 
         target_stream = torch.cuda.current_stream() if stream is None else stream
-        expected_dev = int(self._symm_buffer.context.device_id)
+        expected_dev = self._device_id
         if target_stream.device_index != expected_dev:
             raise RuntimeError(
                 f"release stream device_index ({target_stream.device_index}) "
@@ -213,10 +215,6 @@ class SymmGrpCollBuffer:
     @property
     def slot_stride_bytes(self) -> int:
         return int(self._buffer.slot_stride_bytes)
-
-    @property
-    def is_destroyed(self) -> bool:
-        return bool(self._buffer.is_destroyed)
 
     def ensure_window_capacity(self, min_slot_bytes: int) -> int:
         """Ensure each slot in this buffer's symmetric window can hold ``min_slot_bytes`` bytes."""
@@ -474,6 +472,7 @@ class SymmGrpCollBuffer:
             slot_idx=slot_idx,
             epoch=epoch_val,
             zero_copy=zero_copy,
+            device_id=expected_dev,
         )
 
     def group_reduce(

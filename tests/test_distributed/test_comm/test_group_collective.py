@@ -2636,7 +2636,7 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
         got_big = w_ep5.wait_post_process()
         self.assertEqual(w_ep5.epoch, 5)
         self.assertEqual(w_ep5.slot_idx, 1)
-        self.assertGreaterEqual(qo_buf.context.data_window_size(2), 6 * 1024 * 1024)
+        self.assertGreaterEqual(qo_buf.ensure_window_capacity(0), 6 * 1024 * 1024)
         self._assert_bitwise_match(
             got_big, None, big_ref_outs, None, big_tokens, "qo_big_growth_epoch_5"
         )
@@ -2686,13 +2686,18 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
         w_held.wait_post_process()
         expected_retired_ep = ep_before_hold + 1
         self.assertEqual(qo_buf.epoch, expected_retired_ep)
-        self.assertEqual(qo_buf.context.active_slot_leases(2), 1)
+        self.assertEqual(
+            sum(
+                qo_buf.native_buffer.is_slot_in_use(s) for s in range(qo_buf.num_slots)
+            ),
+            1,
+        )
 
         with self.assertRaisesRegex(RuntimeError, "while zero-copy slot"):
             grpcoll_buffer_mgr.release_buffer(
                 self.process_group, GrpCollBufferName.GroupCastQO
             )
-        self.assertFalse(qo_buf.is_destroyed)
+        self.assertTrue(qo_buf.native_buffer.is_slot_in_use(w_held.slot_idx))
         self.assertIs(
             grpcoll_buffer_mgr.get_symm_buffer(
                 self.process_group, GrpCollBufferName.GroupCastQO
@@ -2703,29 +2708,31 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
         with self.assertRaisesRegex(RuntimeError, "while zero-copy slot"):
             grpcoll_buffer_mgr.release_group(self.process_group)
         self.assertIsNotNone(grpcoll_buffer_mgr.get_config(self.process_group))
-        self.assertFalse(qo_buf.is_destroyed)
+        self.assertTrue(qo_buf.native_buffer.is_slot_in_use(w_held.slot_idx))
 
-        with self.assertRaisesRegex(RuntimeError, "zero-copy slot lease"):
-            qo_buf.context.deregister_data_window(2)
         with self.assertRaisesRegex(RuntimeError, "zero-copy slot lease"):
             qo_buf.context.close()
 
         w_held.release()
-        self.assertEqual(qo_buf.context.active_slot_leases(2), 0)
+        self.assertEqual(
+            sum(
+                qo_buf.native_buffer.is_slot_in_use(s) for s in range(qo_buf.num_slots)
+            ),
+            0,
+        )
 
         ctx_ref = qo_buf.context
+        cast_handle = hdict["group_cast"]
+        assert isinstance(cast_handle, GrpCollSymmHandle)
         grpcoll_buffer_mgr.release_buffer(
             self.process_group, GrpCollBufferName.GroupCastQO
         )
-        self.assertTrue(qo_buf.is_destroyed)
-        self.assertFalse(ctx_ref.is_buffer_attached(2))
-        self.assertEqual(ctx_ref.retired_epoch(2), expected_retired_ep)
-        self.assertEqual(ctx_ref.retired_num_slots(2), 3)
+        with self.assertRaisesRegex(RuntimeError, "destroyed"):
+            qo_buf.group_cast(inputs=[x_hold], handle=cast_handle)
 
         # Re-attaching with a mismatched num_slots after retiring at epoch > 0 must fail cleanly.
         with self.assertRaisesRegex(RuntimeError, "num_slots"):
             symm.SymmBuffer(ctx_ref, 2, 1)
-        self.assertFalse(ctx_ref.is_buffer_attached(2))
 
         recreated_qo = grpcoll_buffer_mgr.get_symm_buffer(
             self.process_group, GrpCollBufferName.GroupCastQO
@@ -2858,7 +2865,13 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
             self.assertTrue(
                 recreated_qo.native_buffer.is_slot_in_use(w_verify.slot_idx)
             )
-            self.assertEqual(recreated_qo.context.active_slot_leases(2), 1)
+            self.assertEqual(
+                sum(
+                    recreated_qo.native_buffer.is_slot_in_use(s)
+                    for s in range(recreated_qo.num_slots)
+                ),
+                1,
+            )
 
             # With foreign_dev active: stream=None rejects foreign current_stream, whereas
             # wait_post_process() and explicit release(stream=own_default_stream) succeed cleanly.
@@ -2895,7 +2908,13 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
                 "immediate_release_followup",
             )
             w_verify.release()
-        self.assertEqual(recreated_qo.context.active_slot_leases(2), 0)
+        self.assertEqual(
+            sum(
+                recreated_qo.native_buffer.is_slot_in_use(s)
+                for s in range(recreated_qo.num_slots)
+            ),
+            0,
+        )
 
         # 3. [P1-3] split_alignment=2, cached-handle route mismatch rejection, and debug_wait overflow guard.
         sa2_rc = SymmCastRouteCase(
@@ -5001,15 +5020,12 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             self.process_group, GrpCollBufferName.GroupReduceQO
         )
         self.assertEqual(gr_qo_buf.num_slots, 2)
-        ext_reduce_stream = torch.cuda.ExternalStream(
-            gr_qo_buf.context.reduce_stream_ptr(), device=self.device
-        )
 
         # Run asym_case (8 epochs where rank ws-1 owns 0 output tokens and has reduce_splits.empty())
         # immediately BEFORE mixed_case (16 epochs across N_B=2 slots) in one continuous async burst:
-        # delaying rank ws-1's reduce_stream on the final 2 asym_case epochs forces peers sending to
-        # rank ws-1 in the opening 2 mixed_case epochs to wait in Phase D on rank ws-1's 0-owner
-        # released_from credit under the 5000ms hardware debug_wait watchdog.
+        # staggering rank ws-1 on the caller stream before the final 2 asym_case epochs propagates
+        # into comm/reduce streams via ev_in_, forcing peers sending to rank ws-1 in the opening
+        # mixed_case epochs to wait in Phase D on rank ws-1's 0-owner released_from credit.
         case_specs: list[tuple[SymmReduceRouteCase, int]] = [
             (asym_case, 8),
             (mixed_case, 16),
@@ -5145,11 +5161,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
 
                 for ep in range(num_epochs):
                     if rc is asym_case and ep >= num_epochs - 2 and rank == ws - 1:
-                        with torch.cuda.stream(ext_reduce_stream):
-                            torch.cuda._sleep(15_000_000)
+                        torch.cuda._sleep(15_000_000)
                     elif rank == (ep % ws) and ep % 2 == 0:
-                        with torch.cuda.stream(ext_reduce_stream):
-                            torch.cuda._sleep(5_000_000)
+                        torch.cuda._sleep(5_000_000)
 
                     c_dtype = torch.bfloat16 if ep % 3 == 1 else torch.float32
                     out_ep = ep_init_outs[ep].clone()
@@ -5516,7 +5530,6 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
         buf_b = grpcoll_buffer_mgr.get_symm_buffer(
             self.process_group, GrpCollBufferName.GroupCastQO
         ).native_buffer
-        self.assertNotEqual(buf_a.buffer_instance_id, buf_b.buffer_instance_id)
 
         self_in_per_rank = [[4] for _ in range(ws)]
         self_out_per_rank = [[4] for _ in range(ws)]
@@ -5547,11 +5560,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             comm_tb=tb_512,
             output_tb=tb_512,
         )
-        self.assertNotEqual(red_plan_1.plan_id, red_plan_2.plan_id)
 
         staged_red_a1 = buf_a.upload_plan_descriptors(red_plan_1)
         staged_red_a2 = buf_a.upload_plan_descriptors(red_plan_2)
-        self.assertEqual(staged_red_a1.total_bytes, staged_red_a2.total_bytes)
 
         ep_a_before = buf_a.epoch
         ep_b_before = buf_b.epoch

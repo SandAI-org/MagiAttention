@@ -62,25 +62,9 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             )
 
         self.assertEqual(dev, rank)
-        self.assertTrue(symm.can_use_64_bit_stream_mem_ops(dev))
 
-        # 1. Verify copy_engine_push rejects legacy NULL stream (stream == 0) unconditionally.
-        default_stream_ptr = int(torch.cuda.default_stream(dev).cuda_stream)
-        self.assertEqual(default_stream_ptr, 0)
-        src_probe = torch.ones(8, dtype=torch.int64, device=dev)
-        dst_probe = torch.zeros(8, dtype=torch.int64, device=dev)
-        with self.assertRaisesRegex(RuntimeError, "non-NULL CUDA stream"):
-            symm.copy_engine_push(0, [], [], [])
-        with self.assertRaisesRegex(RuntimeError, "non-NULL CUDA stream"):
-            symm.copy_engine_push(
-                0,
-                [int(dst_probe.data_ptr())],
-                [int(src_probe.data_ptr())],
-                [64],
-            )
-
-        # 2. Verify CUDA_DEVICE_MAX_CONNECTIONS=1 and invalid values are rejected cleanly
-        # before binding DeviceStreamPool state so subsequent valid initialization succeeds.
+        # 1. Verify CUDA_DEVICE_MAX_CONNECTIONS validation and null-comm rejection before
+        # binding DeviceStreamPool state so subsequent valid initialization succeeds.
         comm_ptr = extract_nccl_comm_ptr(self.process_group)
         group_ranks = dist.get_process_group_ranks(self.process_group)
         self.assertEqual(group_ranks, list(range(ws)))
@@ -102,227 +86,115 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
         with self.assertRaisesRegex(RuntimeError, "non-null NCCL communicator"):
             symm.SymmContext(0, rank, ws, group_ranks, dev)
 
-        # 3. Construct primary SymmContext and verify SymmWorkspace alignment & zero-init.
+        cast_plan = symm.compile_group_cast_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=[[4]] * ws,
+            output_split_sizes_per_rank=[[4]] * ws,
+            dst_indices_per_rank=[[[(r + 1) % ws]] for r in range(ws)],
+            src_index_per_rank=[[(r - 1) % ws] for r in range(ws)],
+            input_tb=[128],
+        )
+        reduce_plan = symm.compile_group_reduce_plan(
+            rank=rank,
+            world_size=ws,
+            input_split_sizes_per_rank=[[4]] * ws,
+            output_split_sizes_per_rank=[[4]] * ws,
+            dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
+            src_indices_per_rank=[[[(r - 1) % ws]] for r in range(ws)],
+            input_tb=[128],
+        )
+
+        def _verify_ring_cast(buf: Any, buf_idx: int, tag: int) -> None:
+            src_val = float((rank + 1) * 1000 + buf_idx * 17 + tag)
+            exp_val = float(((rank - 1) % ws + 1) * 1000 + buf_idx * 17 + tag)
+            x = torch.full((4, 32), src_val, dtype=torch.float32, device=dev)
+            recv_outs, _, _, _, done_ev = buf.group_cast(
+                inputs=[x], plan=cast_plan, zero_copy=False, async_op=False
+            )
+            done_ev.release()
+            expected = torch.full((4, 32), exp_val, dtype=torch.float32, device=dev)
+            self.assertTrue(torch.equal(recv_outs[0], expected))
+
+        def _verify_ring_reduce(buf: Any, buf_idx: int, tag: int) -> None:
+            src_val = float((rank + 1) * 2000 + buf_idx * 19 + tag)
+            exp_val = float(((rank - 1) % ws + 1) * 2000 + buf_idx * 19 + tag)
+            x = torch.full((4, 32), src_val, dtype=torch.float32, device=dev)
+            red_outs, _, done_ev = buf.group_reduce(
+                inputs=[x],
+                plan=reduce_plan,
+                reduce_op="sum",
+                acc_reduce=False,
+                async_op=False,
+            )
+            done_ev.release()
+            expected = torch.full((4, 32), exp_val, dtype=torch.float32, device=dev)
+            self.assertTrue(torch.equal(red_outs[0], expected))
+
+        # 2. Construct primary SymmContext, exercise SymmBuffer.ensure_capacity overflow/no-op/growth,
+        # and verify DeviceStreamPool headroom plus 32-slot high-priority stream pool wrap-around.
         ctx = symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
         try:
             self.assertFalse(ctx.is_closed)
             self.assertEqual(ctx.device_id, dev)
             self.assertEqual(ctx.group_rank, rank)
             self.assertEqual(ctx.group_size, ws)
-            self.assertEqual(ctx.group_ranks, group_ranks)
-            self.assertEqual(ctx.bound_group_ranks(), group_ranks)
-            self.assertEqual(ctx.workspace_size(), symm.kSymmWorkspaceBytes)
-            self.assertEqual(ctx.workspace_size(), 4 * symm.kSlotAlignBytes)
-            self.assertEqual(ctx.local_workspace_ptr() % symm.kSlotAlignBytes, 0)
 
-            peer_ws_addrs = ctx.peer_workspace_addrs()
-            self.assertEqual(len(peer_ws_addrs), ws)
-            for peer_r, addr in enumerate(peer_ws_addrs):
-                self.assertGreater(addr, 0)
-                self.assertEqual(addr % symm.kSlotAlignBytes, 0)
-                self.assertEqual(addr, ctx.peer_workspace_ptr(peer_r))
-
-            for b in range(symm.kNumBuffers):
-                self.assertEqual(
-                    ctx.local_cta_done_counter_addr(b) % symm.kSymmWorkspaceCellBytes,
-                    0,
-                )
-                for s in range(symm.kMaxSlots):
-                    self.assertEqual(
-                        ctx.local_epoch_staging_addr(b, s)
-                        % symm.kSymmWorkspaceCellBytes,
-                        0,
-                    )
-                    self.assertEqual(
-                        ctx.local_release_staging_addr(b, s)
-                        % symm.kSymmWorkspaceCellBytes,
-                        0,
-                    )
-                    for r in range(ws):
-                        self.assertEqual(
-                            ctx.local_data_ready_addr(b, s, r)
-                            % symm.kSymmWorkspaceCellBytes,
-                            0,
-                        )
-                        self.assertEqual(
-                            ctx.local_released_from_addr(b, s, r)
-                            % symm.kSymmWorkspaceCellBytes,
-                            0,
-                        )
-
-            ws_tensor = ctx.workspace_tensor()
-            self.assertEqual(int((ws_tensor != 0).sum().item()), 0)
-
-            # 4. Verify DeviceStreamPool lazy stream creation, connection headroom, and 32-entry pool wrap-around.
-            stream_ptrs = [ctx.comm_stream_ptr(b) for b in range(3)]
-            self.assertEqual(ctx.active_symm_streams(), 3)
-            with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "5"):
-                # Next stream would make next_active=4, requiring max_connections > 5 (fails at 5).
-                with self.assertRaisesRegex(
-                    RuntimeError, "CUDA_DEVICE_MAX_CONNECTIONS"
-                ):
-                    ctx.comm_stream_ptr(3)
-            highest_prio = torch.cuda.Stream.priority_range()[1]
-            _external_hp_streams = [
-                torch.cuda.Stream(device=dev, priority=highest_prio) for _ in range(31)
+            bufs = [
+                symm.SymmBuffer(ctx, 0, symm.kMaxSlots),
+                symm.SymmBuffer(ctx, 1, 2),
+                symm.SymmBuffer(ctx, 2, symm.kMaxSlots),
+                symm.SymmBuffer(ctx, 3, 2),
             ]
-            self.assertTrue(
-                {stream_ptrs[0], stream_ptrs[1]}.issubset(
-                    {int(s.cuda_stream) for s in _external_hp_streams}
-                )
-            )
-            stream_ptrs.append(ctx.comm_stream_ptr(3))
-            reduce_ptr = ctx.reduce_stream_ptr()
-            del _external_hp_streams
-            self.assertEqual(ctx.active_symm_streams(), 5)
-            all_streams = stream_ptrs + [reduce_ptr]
-            self.assertTrue(all(ptr != 0 for ptr in all_streams))
-            self.assertEqual(len(set(all_streams)), 5)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "min_slot_bytes overflows"):
+                    bufs[0].ensure_capacity((1 << 64) - 100)
+                init_win = bufs[0].ensure_capacity(64 * 1024)
+                self.assertGreaterEqual(init_win, 2 * 1024 * 1024)
+                self.assertGreaterEqual(bufs[0].slot_stride_bytes, 64 * 1024)
+                # Smaller request is a monotonic no-op returning the same window size.
+                self.assertEqual(bufs[0].ensure_capacity(16 * 1024), init_win)
+                # Larger request grows the window and increases slot_stride_bytes.
+                grown_win = bufs[0].ensure_capacity(1024 * 1024)
+                self.assertGreater(grown_win, init_win)
+                self.assertGreaterEqual(bufs[0].slot_stride_bytes, 1024 * 1024)
 
-            # 5. Verify EventPool acquisition, unrecorded no-op semantics across leases, and recycling.
-            ev = ctx.acquire_event()
-            self.assertTrue(ev.valid)
-            self.assertFalse(ev.is_recorded)
-            self.assertTrue(ev.query())
-            ev.wait(0)
-            ev.synchronize()
-            self.assertEqual(ev.device_id, dev)
-            ev.record(stream_ptrs[0])
-            self.assertTrue(ev.is_recorded)
-            ev.wait(0)
-            ev.synchronize()
-            self.assertTrue(ev.query())
-            free_before = ctx.event_pool_free_count()
-            ev.release()
-            self.assertFalse(ev.valid)
-            self.assertFalse(ev.is_recorded)
-            self.assertEqual(ctx.event_pool_free_count(), free_before + 1)
+                # Allocate comm streams for buf_idx 0..2 (active_streams == 3).
+                for b in range(3):
+                    _verify_ring_cast(bufs[b], b, tag=1)
 
-            sync_ev = ctx.acquire_event()
-            self.assertFalse(sync_ev.is_recorded)
-            self.assertTrue(sync_ev.query())
-            sync_ev.wait(0)
-            sync_ev.synchronize()
+                # Allocating the 4th comm stream would make active_streams == 4, requiring
+                # CUDA_DEVICE_MAX_CONNECTIONS > 5 (rejected at 5).
+                with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "5"):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        r"must exceed active_device_symm_streams \+ 1 \(5\)",
+                    ):
+                        bufs[3].upload_plan_descriptors(cast_plan)
 
-            # 6. Verify chunked stream_wait_value64_batch across 0, 1, 254, 255, 508, 509 cells.
-            comm0 = stream_ptrs[0]
-            wait_buf = torch.zeros(600, dtype=torch.int64, device=dev)
-            sync_ev.record(0)
-            sync_ev.wait(comm0)
-            base_addr = int(wait_buf.data_ptr())
-            symm.stream_wait_value64_batch(comm0, [], 1)
-            for count, target in [(1, 3), (254, 5), (255, 7), (508, 9), (509, 11)]:
-                addrs = [base_addr + i * 8 for i in range(count)]
-                for addr in addrs:
-                    symm.stream_write_value64(comm0, addr, target)
-                symm.stream_wait_value64_batch(comm0, addrs, target)
-            torch.cuda.synchronize(dev)
-            self.assertTrue(torch.all(wait_buf[:509] == 11))
+                # Exhaust 31 entries of PyTorch's 32-entry high-priority stream pool before
+                # acquiring comm_stream(3) and reduce_stream() (active_streams == 5).
+                highest_prio = torch.cuda.Stream.priority_range()[1]
+                external_hp_streams = [
+                    torch.cuda.Stream(device=dev, priority=highest_prio)
+                    for _ in range(31)
+                ]
+                _verify_ring_cast(bufs[3], 3, tag=1)
+                _verify_ring_reduce(bufs[3], 3, tag=2)
+                torch.cuda.synchronize(dev)
+                dist.barrier(self.process_group, device_ids=[dev])
+            finally:
+                for buf in bufs:
+                    buf.destroy()
 
-            # 7. Verify data SymmWindow allocation, size-overflow guard, CE write, monotonic growth, and deregister.
-            self.assertFalse(ctx.has_data_window(0))
-            with self.assertRaisesRegex(RuntimeError, "ensure_data_window"):
-                ctx.ensure_data_window(0, (1 << 64) - 100)
-            init_bytes = 64 * 1024
-            alloc_bytes = ctx.ensure_data_window(0, init_bytes)
-            self.assertEqual(alloc_bytes, init_bytes)
-            self.assertTrue(ctx.has_data_window(0))
-            self.assertEqual(ctx.data_window_size(0), init_bytes)
-
-            win_view: torch.Tensor | None = ctx.data_window_tensor(0)
-            assert win_view is not None
-            self.assertEqual(int((win_view != 0).sum().item()), 0)
-            dist.barrier(self.process_group, device_ids=[dev])
-
-            words_per_rank = 64
-            chunk_bytes = words_per_rank * 8
-            src_words = torch.full(
-                (words_per_rank,),
-                fill_value=(rank + 1) * 100003,
-                dtype=torch.int64,
-                device=dev,
-            )
-            sync_ev.record(0)
-            sync_ev.wait(comm0)
-            dsts = [
-                ctx.peer_data_ptr(0, dst_r) + rank * chunk_bytes for dst_r in range(ws)
-            ]
-            srcs = [int(src_words.data_ptr())] * ws
-            sizes = [chunk_bytes] * ws
-            symm.copy_engine_push(comm0, dsts, srcs, sizes)
-            torch.cuda.synchronize(dev)
-            dist.barrier(self.process_group, device_ids=[dev])
-
-            for src_r in range(ws):
-                seg = win_view[src_r * words_per_rank : (src_r + 1) * words_per_rank]
-                expected_val = (src_r + 1) * 100003
-                self.assertTrue(torch.all(seg == expected_val))
-
-            # Smaller request must be a monotonic no-op preserving pointers and existing contents.
-            old_local_ptr = ctx.local_data_ptr(0)
-            old_peer_addrs = ctx.peer_data_addrs(0)
-            old_ws_ptr = ctx.local_workspace_ptr()
-            kept_bytes = ctx.ensure_data_window(0, 16 * 1024)
-            self.assertEqual(kept_bytes, init_bytes)
-            self.assertEqual(ctx.local_data_ptr(0), old_local_ptr)
-            self.assertEqual(ctx.peer_data_addrs(0), old_peer_addrs)
-            for src_r in range(ws):
-                seg = win_view[src_r * words_per_rank : (src_r + 1) * words_per_rank]
-                self.assertTrue(torch.all(seg == (src_r + 1) * 100003))
-            win_view = None
-            dist.barrier(self.process_group, device_ids=[dev])
-
-            # Larger request must grow the data window, preserve SymmWorkspace, and zero the new window.
-            grown_target = 512 * 1024
-            grown_bytes = ctx.ensure_data_window(0, grown_target)
-            self.assertEqual(grown_bytes, grown_target)
-            self.assertEqual(ctx.data_window_size(0), grown_target)
-            self.assertEqual(ctx.local_workspace_ptr(), old_ws_ptr)
-
-            grown_view = ctx.data_window_tensor(0)
-            self.assertEqual(int((grown_view != 0).sum().item()), 0)
-            dist.barrier(self.process_group, device_ids=[dev])
-
-            tail_offset_words = (grown_target // 8) - (ws * words_per_rank)
-            tail_offset_bytes = tail_offset_words * 8
-            src_words_grown = torch.full(
-                (words_per_rank,),
-                fill_value=(rank + 1) * 700001,
-                dtype=torch.int64,
-                device=dev,
-            )
-            sync_ev.record(0)
-            sync_ev.wait(comm0)
-            dsts_grown = [
-                ctx.peer_data_ptr(0, dst_r) + tail_offset_bytes + rank * chunk_bytes
-                for dst_r in range(ws)
-            ]
-            symm.copy_engine_push(
-                comm0, dsts_grown, [int(src_words_grown.data_ptr())] * ws, sizes
-            )
-            torch.cuda.synchronize(dev)
-            dist.barrier(self.process_group, device_ids=[dev])
-
-            for src_r in range(ws):
-                start = tail_offset_words + src_r * words_per_rank
-                seg = grown_view[start : start + words_per_rank]
-                self.assertTrue(torch.all(seg == (src_r + 1) * 700001))
-
-            ctx.deregister_data_window(0)
-            self.assertFalse(ctx.has_data_window(0))
-            self.assertEqual(ctx.data_window_size(0), 0)
-            sync_ev.release()
-
-            # 8. Verify a second ProcessGroup (configured with nonblocking NCCL config.blocking=0)
-            # having identical global rank membership on the same device succeeds, whereas any
-            # subgroup or reordered-rank ProcessGroup sharing the device stream pool is rejected.
+            # 3. Verify a second ProcessGroup (configured with nonblocking NCCL config.blocking=0)
+            # having identical global rank membership succeeds under headroom > 6 and runs
+            # collectives on all 4 buffers while the 31 external high-priority streams remain live.
             nb_opts = dist.ProcessGroupNCCL.Options()
             nb_opts.config.blocking = 0
             dup_pg = dist.new_group(ranks=list(range(ws)), pg_options=nb_opts)
             assert dup_pg is not None
             dup_comm_ptr = extract_nccl_comm_ptr(dup_pg)
-            # All 5 device pool streams are already allocated (active_streams == 5);
-            # max_connections=6 must be rejected while max_connections=7 must succeed.
             with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "6"):
                 with self.assertRaisesRegex(
                     RuntimeError, r"must exceed active_device_symm_streams \+ 1 \(6\)"
@@ -330,12 +202,27 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                     symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
             with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "7"):
                 ctx_dup = symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
-            self.assertEqual(ctx_dup.bound_group_ranks(), group_ranks)
-            self.assertEqual(ctx_dup.ensure_data_window(0, 32 * 1024), 32 * 1024)
-            ctx_dup.close()
+            try:
+                dup_bufs = [
+                    symm.SymmBuffer(ctx_dup, b, symm.kMaxSlots if b % 2 == 0 else 2)
+                    for b in range(symm.kNumBuffers)
+                ]
+                try:
+                    for b, dup_buf in enumerate(dup_bufs):
+                        _verify_ring_cast(dup_buf, b, tag=10)
+                    _verify_ring_reduce(dup_bufs[3], 3, tag=11)
+                    torch.cuda.synchronize(dev)
+                    dist.barrier(dup_pg, device_ids=[dev])
+                finally:
+                    for dup_buf in dup_bufs:
+                        dup_buf.destroy()
+            finally:
+                del external_hp_streams
+                ctx_dup.close()
             self.assertTrue(ctx_dup.is_closed)
             dist.destroy_process_group(dup_pg)
 
+            # 4. Reject subgroup and reversed-rank ProcessGroups while the device pool is bound.
             if ws >= 2:
                 sub_pg = dist.new_group(ranks=[0])
                 if rank == 0:
@@ -370,8 +257,9 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
 
         self.assertTrue(ctx.is_closed)
         with self.assertRaisesRegex(RuntimeError, "closed"):
-            ctx.local_workspace_ptr()
+            symm.SymmBuffer(ctx, 0, symm.kMaxSlots)
 
+        # 5. Closing the last SymmContext unbinds DeviceStreamPool so a different group can bind.
         if ws >= 2:
             rebind_pg = dist.new_group(ranks=[0])
             if rank == 0:
@@ -379,7 +267,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 rebind_ctx = symm.SymmContext(
                     extract_nccl_comm_ptr(rebind_pg), 0, 1, [0], dev
                 )
-                self.assertEqual(rebind_ctx.bound_group_ranks(), [0])
+                self.assertEqual(rebind_ctx.group_size, 1)
                 rebind_ctx.close()
             dist.barrier(self.process_group, device_ids=[dev])
             if (
