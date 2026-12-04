@@ -82,7 +82,6 @@ from magi_attention.utils import (
     str2seed,
     sync_rng,
 )
-from magi_attention.utils.arch import is_blackwell, is_hopper
 from magi_attention.utils.dtype import max_fp_dtype
 from magi_attention.utils.general import find_factors_in_range, get_factors
 
@@ -1176,12 +1175,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         dtype: torch.dtype = shape_cfg["dtype"]
         head_dim, head_dim_v = head_dims
 
-        ffa_backend = None
-        if backend == MagiAttentionKernelBackend.FFA:
-            if not (is_hopper(self.device) or is_blackwell(self.device)):
-                return
-            ffa_backend = resolve_ffa_backend(self.device, layout="distributed")
-
         # Extended head dimensions are covered by FFA_FA4 only.
         if head_dim > 128 and backend != MagiAttentionKernelBackend.FA4:
             return
@@ -1240,6 +1233,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             backend=backend,
         ):
             return
+
+        ffa_backend = None
+        if backend == MagiAttentionKernelBackend.FFA:
+            ffa_backend = resolve_ffa_backend(self.device, layout="distributed")
 
         # -----    get flag combo (includes overlap_config & random_type_mapping)   ---- #
 
