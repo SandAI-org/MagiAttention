@@ -12,14 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import overload
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 import torch.distributed as dist
 
 from magi_attention import env
 from magi_attention.comm.work import WorkWithPostProcessFn
-from magi_attention.common.enum import GroupReduceOp
+from magi_attention.common.enum import (
+    GroupReduceOp,
+    GrpCollBufferName,
+    NativeGrpCollImpl,
+)
 from magi_attention.utils import nvtx
 
 from ._a2av_grpcoll_impl import a2av_group_cast_impl, a2av_group_reduce_impl
@@ -28,6 +34,10 @@ from ._group_collective_hier import (
     hier_group_reduce_impl_with_a2av,
 )
 from ._native_grpcoll_impl import native_group_cast_impl, native_group_reduce_impl
+from ._symm_grpcoll_impl import symm_group_cast_impl, symm_group_reduce_impl
+
+if TYPE_CHECKING:
+    from magi_attention.magi_attn_ext import KernelBarrier
 
 __all__ = [
     "group_cast",
@@ -52,7 +62,11 @@ def group_cast(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -71,7 +85,11 @@ def group_cast(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -90,7 +108,11 @@ def group_cast(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Group cast interface
 
@@ -140,21 +162,44 @@ def group_cast(
         input_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the input tensor,
             only required and used when ``cast_lse`` is ``True``,
         output_lse (torch.Tensor | None): the log-sum-exp tensor w.r.t. the output tensor,
-            only required and used when ``cast_lse`` is ``True``
+            only used when ``cast_lse`` is ``True``: required by the ``all2all_v`` backend,
+            must be ``None`` in ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` ``zero_copy=True`` mode,
+            and is otherwise optional on ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` and ``symm`` copy mode
+            (``zero_copy=False``), where it is allocated automatically when ``None``
 
             NOTE:
-                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors,
-                and for now we only support ``float32`` dtype for lse tensors.
-                2. the shapes of input/output lse tensors must be 3D shape as ``[seqlen, num_heads, head_dim]``,
-                which are also supposed to be aligned with the ones of input/output tensors semantically
+                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
+                ``float32`` and ``float64`` are supported by the ``all2all_v`` backend and
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, while ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` supports ``float32``.
+                2. the shapes of input/output lse tensors must be 2D ``[seqlen, num_heads]`` under
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` (or 3D ``[seqlen, num_heads, head_dim]`` / 2D ``[seqlen, num_heads]``
+                depending on backend), aligned with the token dimension of input/output tensors.
+                3. when ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and ``zero_copy=True``, the returned
+                ``GrpCollSymmCastResult`` holds a lease on a symmetric receive slot whose tensor views remain valid
+                until ``work.release(stream=...)`` is called after all consumer stream reads complete.
 
+        zero_copy (bool): when ``True`` (supported exclusively by ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``),
+            returns zero-copy tensor views directly into the symmetric receive slot rather than copying
+            into an output buffer. Defaults to ``False``.
+        buffer_name (str | GrpCollBufferName | None): named communication buffer selector. Under
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, ``None`` maps to ``GrpCollBufferName.GroupCastDefault``.
+            Defaults to ``None``.
+        kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
+            communication launch. Defaults to ``None``.
         kwargs: additional keyword arguments, varying from different implementations
+            (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
+            on ``async_op=True`` hot paths)
 
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
     """
 
     if env.comm.is_hierarchical_comm_enable():
+        if zero_copy:
+            raise ValueError(
+                "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+            )
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group-cast
         return hier_group_cast_impl_with_a2av(
             input_tensor=input,
@@ -168,24 +213,65 @@ def group_cast(
             cast_lse=cast_lse,
             input_lse=input_lse,
             output_lse=output_lse,
+            buffer_name=buffer_name,
+            kernel_barrier=kernel_barrier,
             **kwargs,
         )
 
-    if env.comm.is_native_grpcoll_enable():
-        # NOTE: a feature under early development
-        return native_group_cast_impl(
-            input=input,
-            output=output,
-            input_split_sizes=input_split_sizes,
-            output_split_sizes=output_split_sizes,
-            dst_indices=dst_indices,
-            src_index=src_index,
-            group=group,
-            async_op=async_op,
-            cast_lse=cast_lse,
-            input_lse=input_lse,
-            output_lse=output_lse,
-            **kwargs,
+    match env.comm.native_grpcoll_impl():
+        case NativeGrpCollImpl.SYMM:
+            symm_buffer_name: str | GrpCollBufferName = (
+                GrpCollBufferName.GroupCastDefault
+                if buffer_name is None
+                else buffer_name
+            )
+            return symm_group_cast_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_indices=dst_indices,
+                src_index=src_index,
+                group=group,
+                async_op=async_op,
+                cast_lse=cast_lse,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                zero_copy=zero_copy,
+                buffer_name=symm_buffer_name,
+                kernel_barrier=kernel_barrier,
+                **kwargs,
+            )
+        case NativeGrpCollImpl.V1:
+            if zero_copy:
+                raise ValueError(
+                    "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+                )
+            v1_buffer_name: str | GrpCollBufferName = (
+                "default" if buffer_name is None else buffer_name
+            )
+            return native_group_cast_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_indices=dst_indices,
+                src_index=src_index,
+                group=group,
+                async_op=async_op,
+                cast_lse=cast_lse,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                buffer_name=v1_buffer_name,
+                kernel_barrier=kernel_barrier,
+                **kwargs,
+            )
+        case None:
+            pass
+
+    if zero_copy:
+        raise ValueError(
+            "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
         )
 
     # fall back to the a2a-v implementation
@@ -201,6 +287,8 @@ def group_cast(
         cast_lse=cast_lse,
         input_lse=input_lse,
         output_lse=output_lse,
+        buffer_name=buffer_name,
+        kernel_barrier=kernel_barrier,
         **kwargs,
     )
 
@@ -224,7 +312,11 @@ def group_reduce(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -245,7 +337,11 @@ def group_reduce(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
 
@@ -266,7 +362,11 @@ def group_reduce(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
-    **kwargs,
+    *,
+    zero_copy: bool = False,
+    buffer_name: str | GrpCollBufferName | None = None,
+    kernel_barrier: KernelBarrier | None = None,
+    **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Group reduce interface
 
@@ -285,7 +385,9 @@ def group_reduce(
 
         output_split_sizes (list[int] | torch.Tensor):
             the 1D size list / tensor to split the output tensor,
-            where sum(output_split_sizes) == output_seqlen
+            where sum(output_split_sizes) == output_seqlen (or ``sum(output_split_sizes) <= output_seqlen``
+            under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, where right-padded trailing rows in ``output`` or
+            ``output_seqlen`` are left untouched to avoid GPU-CPU sync)
 
         dst_index (list[int] | torch.Tensor):
             the 1D destination rank index list / tensor for each input split to send to,
@@ -319,9 +421,12 @@ def group_reduce(
             - "lse": log-sum-exp weighted average reduction, with lse correction
 
             NOTE:
-                if reduce_op is "lse", the user is required to pass "input_lse" and "output_lse",
-                and we only support input/output with shape [seqlen, num_heads, head_dim]
-                while input_lse/output_lse with shape [seqlen, num_heads] for now
+                if reduce_op is "lse", the user is required to pass ``input_lse`` (and ``output_lse`` when
+                ``acc_reduce=True``, which ``all2all_v`` always requires; when ``acc_reduce=False``,
+                ``output_lse`` is optional on ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` and
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and allocated automatically if omitted), with
+                input/output shaped ``[seqlen, num_heads, head_dim]`` and input_lse/output_lse shaped
+                ``[seqlen, num_heads]``
 
         acc_reduce (bool): whether to accumulate the reduction to the given output buffer. Defaults to ``True``.
 
@@ -335,19 +440,37 @@ def group_reduce(
         input_lse (torch.Tensor | None): the log-sum-exp tensor for the input tensor,
             only required and used if reduce_op is "lse"
         output_lse (torch.Tensor | None): the log-sum-exp tensor for the output tensor,
-            only required and used if reduce_op is "lse"
+            only used when ``reduce_op`` is ``"lse"``: required when ``acc_reduce=True`` (which
+            ``all2all_v`` always requires), and optional when ``acc_reduce=False`` on
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` and ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` (allocated
+            automatically if omitted)
 
             NOTE:
-                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors,
-                and for now we only support ``float32`` dtype for lse tensors.
-                2. the shapes of input/output lse tensors must be 3D shape as ``[seqlen, num_heads, head_dim]``,
-                which are also supposed to be aligned with the ones of input/output tensors semantically
+                1. the input/output lse tensors can have different dtypes from the ones of input/output tensors:
+                ``float32`` and ``float64`` are supported by the ``all2all_v`` backend and
+                ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, while ``MAGI_ATTENTION_NATIVE_GRPCOLL=1`` supports ``float32``.
+                2. the shapes of input/output lse tensors must be 2D ``[seqlen, num_heads]`` aligned with the token
+                and head dimensions of input/output tensors (with right-padded ``seqlen`` allowed when matching
+                right-padded ``input`` / ``output`` buffers under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
 
+        zero_copy (bool): not supported by ``group_reduce``; passing ``True`` raises ``ValueError``.
+            Defaults to ``False``.
+        buffer_name (str | GrpCollBufferName | None): named communication buffer selector. Under
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, ``None`` maps to ``GrpCollBufferName.GroupReduceDefault``.
+            Defaults to ``None``.
+        kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
+            communication launch. Defaults to ``None``.
         kwargs: additional keyword arguments, varying from different implementations
+            (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
+            on ``async_op=True`` hot paths)
 
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
     """
+
+    if zero_copy:
+        raise ValueError("zero_copy=True is not supported by group_reduce")
 
     if env.comm.is_hierarchical_comm_enable():
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group collective
@@ -366,28 +489,60 @@ def group_reduce(
             comm_dtype=comm_dtype,
             input_lse=input_lse,
             output_lse=output_lse,
+            buffer_name=buffer_name,
+            kernel_barrier=kernel_barrier,
             **kwargs,
         )
 
-    if env.comm.is_native_grpcoll_enable():
-        # NOTE: the new feature under development
-        # which might be the default implementation in the future
-        return native_group_reduce_impl(
-            input=input,
-            output=output,
-            input_split_sizes=input_split_sizes,
-            output_split_sizes=output_split_sizes,
-            dst_index=dst_index,
-            src_indices=src_indices,
-            group=group,
-            async_op=async_op,
-            reduce_op=reduce_op,
-            acc_reduce=acc_reduce,
-            comm_dtype=comm_dtype,
-            input_lse=input_lse,
-            output_lse=output_lse,
-            **kwargs,
-        )
+    match env.comm.native_grpcoll_impl():
+        case NativeGrpCollImpl.SYMM:
+            symm_buffer_name: str | GrpCollBufferName = (
+                GrpCollBufferName.GroupReduceDefault
+                if buffer_name is None
+                else buffer_name
+            )
+            return symm_group_reduce_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_index=dst_index,
+                src_indices=src_indices,
+                group=group,
+                async_op=async_op,
+                reduce_op=reduce_op,
+                acc_reduce=acc_reduce,
+                comm_dtype=comm_dtype,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                buffer_name=symm_buffer_name,
+                kernel_barrier=kernel_barrier,
+                **kwargs,
+            )
+        case NativeGrpCollImpl.V1:
+            v1_buffer_name: str | GrpCollBufferName = (
+                "default" if buffer_name is None else buffer_name
+            )
+            return native_group_reduce_impl(
+                input=input,
+                output=output,
+                input_split_sizes=input_split_sizes,
+                output_split_sizes=output_split_sizes,
+                dst_index=dst_index,
+                src_indices=src_indices,
+                group=group,
+                async_op=async_op,
+                reduce_op=reduce_op,
+                acc_reduce=acc_reduce,
+                comm_dtype=comm_dtype,
+                input_lse=input_lse,
+                output_lse=output_lse,
+                buffer_name=v1_buffer_name,
+                kernel_barrier=kernel_barrier,
+                **kwargs,
+            )
+        case None:
+            pass
 
     # fall back to the original a2a-v implementation
     return a2av_group_reduce_impl(
@@ -404,5 +559,7 @@ def group_reduce(
         comm_dtype=comm_dtype,
         input_lse=input_lse,
         output_lse=output_lse,
+        buffer_name=buffer_name,
+        kernel_barrier=kernel_barrier,
         **kwargs,
     )

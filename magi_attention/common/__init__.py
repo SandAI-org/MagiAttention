@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from magi_attention.env.general import is_cpp_backend_enable
 
 from . import enum, jit
+from .enum import NativeGrpCollImpl
 from .forward_meta import AttnForwardMeta
 from .mask import AttnMask
 from .range import RangeError
@@ -77,6 +78,7 @@ __all__ = [
     "AttnForwardMeta",
     "AttnRectangle",
     "AttnRectangles",
+    "NativeGrpCollImpl",
     "USE_CPP_BACKEND",
     "is_cpp_backend_enable",
 ]

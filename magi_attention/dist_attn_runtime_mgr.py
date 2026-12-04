@@ -30,6 +30,7 @@ from magi_attention.common.enum import (
     AttnRole,
     MagiAttentionKernelBackend,
     MagiAttentionPrecision,
+    NativeGrpCollImpl,
 )
 from magi_attention.config import (
     DispatchConfig,
@@ -81,7 +82,7 @@ class DistAttnRuntimeKey:
     is_deterministic_mode_enable: bool
     is_hierarchical_comm_enable: bool
     is_qo_comm_enable: bool
-    is_native_grpcoll_enable: bool
+    native_grpcoll_impl: NativeGrpCollImpl | None
     is_flatten_head_groups_enable: bool
     kernel_backend: MagiAttentionKernelBackend
     precision: MagiAttentionPrecision | None
@@ -113,7 +114,7 @@ class DistAttnRuntimeKey:
                     self.is_deterministic_mode_enable,
                     self.is_hierarchical_comm_enable,
                     self.is_qo_comm_enable,
-                    self.is_native_grpcoll_enable,
+                    self.native_grpcoll_impl,
                     self.is_flatten_head_groups_enable,
                     self.kernel_backend,
                     self.precision,
@@ -468,10 +469,17 @@ def check_flag_comb() -> None:
             not env.comm.is_native_grpcoll_enable()
         ), "Hierarchical comm is not compatible with native grpcoll for now"
 
-    if env.comm.is_native_grpcoll_enable():
+    native_grpcoll_impl = env.comm.native_grpcoll_impl()
+    if native_grpcoll_impl == NativeGrpCollImpl.V1:
         assert (  # FIXME
             not env.general.is_deterministic_mode_enable()
-        ), "Native grpcoll is not compatible with deterministic mode for now"
+        ), "Native grpcoll V1 is not compatible with deterministic mode for now"
+    elif native_grpcoll_impl == NativeGrpCollImpl.SYMM:
+        assert env.general.cuda_device_max_connections() > 1, (
+            "MAGI_ATTENTION_NATIVE_GRPCOLL=symm requires CUDA_DEVICE_MAX_CONNECTIONS > 1 "
+            "because CUDA_DEVICE_MAX_CONNECTIONS=1 serializes streams and deadlocks "
+            "stream memory-operation waits"
+        )
 
     if env.general.kernel_backend() == MagiAttentionKernelBackend.FA4:
         assert (  # TODO
@@ -556,7 +564,7 @@ def init_dist_attn_runtime_key(
         is_deterministic_mode_enable=env.general.is_deterministic_mode_enable(),
         is_hierarchical_comm_enable=env.comm.is_hierarchical_comm_enable(),
         is_qo_comm_enable=env.comm.is_qo_comm_enable(),
-        is_native_grpcoll_enable=env.comm.is_native_grpcoll_enable(),
+        native_grpcoll_impl=env.comm.native_grpcoll_impl(),
         is_flatten_head_groups_enable=env.general.is_flatten_head_groups_enable(),
         kernel_backend=env.general.kernel_backend(),
         precision=env.general.precision(),
@@ -757,7 +765,7 @@ def init_dist_attn_runtime_mgr(
         env.general.is_deterministic_mode_enable(),
         env.comm.is_hierarchical_comm_enable(),
         env.comm.is_qo_comm_enable(),
-        env.comm.is_native_grpcoll_enable(),
+        env.comm.native_grpcoll_impl(),
         env.general.is_flatten_head_groups_enable(),
         env.general.kernel_backend(),
         env.general.precision(),
@@ -970,8 +978,8 @@ def init_dist_attn_runtime_mgr(
     # Init grpcoll buffer manager for native grpcoll
     grpcoll_config: GrpCollConfig = dist_attn_config.grpcoll_config
     logger.info(
-        "[GrpColl] native_grpcoll_enabled=%s, grpcoll_config=%r",
-        env.comm.is_native_grpcoll_enable(),
+        "[GrpColl] native_grpcoll_impl=%s, grpcoll_config=%r",
+        env.comm.native_grpcoll_impl(),
         grpcoll_config,
     )
     init_grpcoll_buffer_mgr(

@@ -45,6 +45,7 @@ class DistAttnFunc(torch.autograd.Function):
         softmax_scale: float | None = None,
         softcap: float = 0.0,
         return_max_logits: bool = False,
+        need_bwd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """
         Distributed Attention forward function
@@ -79,6 +80,14 @@ class DistAttnFunc(torch.autograd.Function):
             local_max_logits: [num_heads_q] when return_max_logits is True
         """
         dist_attn_runtime._check_forward_args(global_sink, return_max_logits)
+        if dist_attn_runtime.use_symm_grpcoll and not dist_attn_runtime.skip_comm:
+            dist_attn_runtime.ensure_symm_window_capacity(
+                local_q=local_q,
+                local_k=local_k,
+                local_v=local_v,
+                global_sink=global_sink,
+                need_bwd=need_bwd,
+            )
 
         if dist_attn_runtime.no_overlap and not dist_attn_runtime.skip_comm:
             return DistAttnFunc._no_overlap_forward(
@@ -184,6 +193,8 @@ class DistAttnFunc(torch.autograd.Function):
             )
             if return_max_logits and partial_remote_meta is not None:
                 partial_local_max_logits = partial_remote_meta.max_logits
+
+            dist_attn_runtime.release_consumed_remote_tensors()
 
             # reset kernel barrier for next stage
             kernel_barrier_reduce.reset()
@@ -512,10 +523,13 @@ class DistAttnFunc(torch.autograd.Function):
             None,  # softmax_scale
             None,  # softcap
             None,  # return_max_logits
+            None,  # need_bwd
         )
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor, *args):  # pragma: no cover
+        if not grad_output.is_contiguous():
+            grad_output = grad_output.contiguous()
         dist_attn_runtime: DistAttnRuntime = ctx.dist_attn_runtime
         if dist_attn_runtime.no_overlap and not dist_attn_runtime.skip_comm:
             return DistAttnFunc._no_overlap_backward(ctx, grad_output, *args)
@@ -628,6 +642,8 @@ class DistAttnFunc(torch.autograd.Function):
                 sink=global_sink,
             )
 
+            dist_attn_runtime.release_consumed_remote_tensors()
+
             # reduce ith partial dq,dkv
             # overlapped with (i+1)th bwd partial attn and maybe (i+2)th pre-fetch
             dist_attn_runtime.reduce_partial_dq_dkv(
@@ -665,6 +681,7 @@ class DistAttnFunc(torch.autograd.Function):
             None,  # softmax_scale
             None,  # softcap
             None,  # return_max_logits
+            None,  # need_bwd
         )
 
 
@@ -715,6 +732,10 @@ def dist_attn_func(
         q, k, v, dist_attn_runtime.kernel_backend, env.general.precision()
     )
 
+    need_bwd = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (q, k, v, sink)
+    )
+
     out, lse, max_logits = DistAttnFunc.apply(
         q,
         k,
@@ -724,6 +745,7 @@ def dist_attn_func(
         softmax_scale,
         softcap,
         return_max_logits,
+        need_bwd,
     )
 
     out = restore_attn_output(out, output_dtype)

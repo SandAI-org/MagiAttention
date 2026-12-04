@@ -14,9 +14,16 @@
 
 """Communication-related environment variables for magi_attention."""
 
+from __future__ import annotations
+
 import os
+from typing import TYPE_CHECKING
 
 from magi_attention.env import ffa as ffa_env
+from magi_attention.env import general as general_env
+
+if TYPE_CHECKING:
+    from magi_attention.common.enum import NativeGrpCollImpl
 
 __all__ = [
     "is_hierarchical_comm_enable",
@@ -26,7 +33,9 @@ __all__ = [
     "is_qo_comm_enable",
     "is_fwd_high_precision_reduce_enable",
     "is_bwd_high_precision_reduce_enable",
+    "native_grpcoll_impl",
     "is_native_grpcoll_enable",
+    "grpcoll_symm_debug_wait_timeout_ms",
     "dsink_all_reduce_op",
 ]
 
@@ -65,7 +74,7 @@ def ffa_fwd_sm_margin_save_for_comm() -> int:
     """
     sm_margin = os.environ.get(ffa_env.FORWARD_SM_MARGIN, None)
     if sm_margin is None:
-        max_connections = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+        max_connections = general_env.cuda_device_max_connections()
         sm_margin = "4" if max_connections > 1 else "0"
     return int(sm_margin)
 
@@ -79,7 +88,7 @@ def ffa_bwd_sm_margin_save_for_comm() -> int:
     """
     sm_margin = os.environ.get(ffa_env.BACKWARD_SM_MARGIN, None)
     if sm_margin is None:
-        max_connections = int(os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS", "8"))
+        max_connections = general_env.cuda_device_max_connections()
         sm_margin = "4" if max_connections > 1 else "0"
     return int(sm_margin)
 
@@ -136,17 +145,70 @@ def is_bwd_high_precision_reduce_enable() -> bool:
     return os.environ.get("MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE", "0") == "1"
 
 
+def native_grpcoll_impl() -> NativeGrpCollImpl | None:
+    """Resolve the active native group-collective implementation from ``MAGI_ATTENTION_NATIVE_GRPCOLL``.
+
+    Valid values:
+    - ``"0"`` or ``""`` (default when unset): disabled (returns ``None``).
+    - ``"1"``: ``NativeGrpCollImpl.V1``.
+    - ``"symm"``: ``NativeGrpCollImpl.SYMM``.
+
+    Raises:
+        ValueError: If ``MAGI_ATTENTION_NATIVE_GRPCOLL`` is set to an unknown value.
+    """
+    from magi_attention.common.enum import NativeGrpCollImpl
+
+    impl_map: dict[str, NativeGrpCollImpl | None] = {
+        "": None,
+        "0": None,
+        NativeGrpCollImpl.V1.value: NativeGrpCollImpl.V1,
+        NativeGrpCollImpl.SYMM.value: NativeGrpCollImpl.SYMM,
+    }
+    raw = os.environ.get("MAGI_ATTENTION_NATIVE_GRPCOLL", "0")
+    if raw not in impl_map:
+        raise ValueError(
+            f"Invalid MAGI_ATTENTION_NATIVE_GRPCOLL={raw!r}; "
+            "expected one of '', '0', '1', or 'symm'."
+        )
+    return impl_map[raw]
+
+
 def is_native_grpcoll_enable() -> bool:
-    """
-    Toggle this env variable to ``1`` to enable native kernel implementation for group collective comm
+    """Return whether any native group-collective implementation (``"1"`` or ``"symm"``) is enabled."""
+    return native_grpcoll_impl() is not None
 
-    Default value is ``0``
 
-    NOTE: this feature is experimental and under active development for now
-    and not compatible with many other features,
-    thus please do NOT enable it unless you know exactly what you are doing
+_MAX_DEBUG_WAIT_TIMEOUT_MS = ((1 << 64) - 1) // 1_000_000
+
+
+def grpcoll_symm_debug_wait_timeout_ms() -> int:
+    """Return the watchdog timeout in milliseconds from ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS``.
+
+    Defaults to ``0`` (disabled). Must be a base-10 integer string in ``[0, 18446744073709]``
+    with no surrounding whitespace.
+
+    Raises:
+        ValueError: If ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS`` is out of range or not a clean integer.
     """
-    return os.environ.get("MAGI_ATTENTION_NATIVE_GRPCOLL", "0") == "1"
+    raw = os.environ.get("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "0")
+    if not raw or raw != raw.strip():
+        raise ValueError(
+            "Invalid MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS="
+            f"{raw!r}; expected a non-negative integer."
+        )
+    try:
+        timeout_ms = int(raw, 10)
+    except ValueError as exc:
+        raise ValueError(
+            "Invalid MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS="
+            f"{raw!r}; expected a non-negative integer."
+        ) from exc
+    if timeout_ms < 0 or timeout_ms > _MAX_DEBUG_WAIT_TIMEOUT_MS:
+        raise ValueError(
+            "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS must be within "
+            f"[0, {_MAX_DEBUG_WAIT_TIMEOUT_MS}], got {timeout_ms}."
+        )
+    return timeout_ms
 
 
 def dsink_all_reduce_op() -> str:

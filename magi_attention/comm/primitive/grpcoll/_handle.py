@@ -12,11 +12,56 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 import torch
 
-__all__ = ["GrpCollHandle", "GrpCollIntraHandle", "GrpCollInterHandle"]
+__all__ = [
+    "GrpCollHandle",
+    "GrpCollIntraHandle",
+    "GrpCollInterHandle",
+    "GrpCollSymmHandle",
+]
+
+
+def _canonicalize_indexed_splits(
+    splits: Sequence[int],
+    indices: Sequence[int],
+    world_size: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]] | None:
+    """Validate and strip right-tail ``(0, world_size)`` padding entries."""
+    if len(splits) != len(indices):
+        return None
+    seen_pad = False
+    unpadded_len = len(splits)
+    for pos, (sz, idx) in enumerate(zip(splits, indices)):
+        if idx == world_size:
+            if sz != 0:
+                return None
+            if not seen_pad:
+                seen_pad = True
+                unpadded_len = pos
+        else:
+            if seen_pad or idx < 0 or idx >= world_size or sz < 0:
+                return None
+    return tuple(splits[:unpadded_len]), tuple(indices[:unpadded_len])
+
+
+def _canonicalize_peer_sets(
+    peer_lists: Sequence[Sequence[int]],
+    world_size: int,
+) -> tuple[tuple[int, ...], ...] | None:
+    """Validate distinct peer ranks in ``[0, world_size)`` per split and sort ascending."""
+    out: list[tuple[int, ...]] = []
+    for peers in peer_lists:
+        seen: set[int] = set()
+        for r in peers:
+            if r < 0 or r >= world_size or r in seen:
+                return None
+            seen.add(r)
+        out.append(tuple(sorted(seen)))
+    return tuple(out)
 
 
 @dataclass
@@ -150,3 +195,274 @@ class GrpCollInterHandle(GrpCollHandle):
     @property
     def num_rdma_recv_tokens(self) -> int:
         return self.send_nvl_head.size(0)
+
+
+@dataclass
+class GrpCollSymmHandle(GrpCollHandle):
+    """Host routing metadata handle for symmetric-memory group collective
+    that is passed from symmetric group-cast to symmetric group-reduce
+    or to cached group-cast so all-gathered per-rank split and peer routing
+    tables are reused without repeating host metadata collection.
+
+    num_tokens:
+        input token count on this rank for group-cast (or output token count
+        on this rank for the symmetric group-reduce).
+    num_recv_tokens:
+        output buffer token count on this rank for group-cast (or input buffer
+        token count on this rank for the symmetric group-reduce).
+    input_split_sizes_per_rank:
+        per-rank group-cast input split sizes (symmetric group-reduce output
+        split sizes).
+    output_split_sizes_per_rank:
+        per-rank group-cast output split sizes (symmetric group-reduce input
+        split sizes).
+    dst_indices_per_rank:
+        per-rank group-cast destination rank lists per input split
+        (symmetric group-reduce source rank lists per output split).
+    src_index_per_rank:
+        per-rank group-cast source rank per output split
+        (symmetric group-reduce destination rank per input split).
+    """
+
+    num_tokens: int
+    num_recv_tokens: int
+    input_split_sizes_per_rank: list[list[int]]
+    output_split_sizes_per_rank: list[list[int]]
+    dst_indices_per_rank: list[list[list[int]]]
+    src_index_per_rank: list[list[int]]
+    _num_tokens_snapshot: int = field(init=False, repr=False, compare=False)
+    _route_snapshot: tuple[
+        tuple[tuple[int, ...], ...],
+        tuple[tuple[int, ...], ...],
+        tuple[tuple[tuple[int, ...], ...], ...],
+        tuple[tuple[int, ...], ...],
+    ] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.num_tokens = int(self.num_tokens)
+        self.num_recv_tokens = int(self.num_recv_tokens)
+        if self.num_tokens < 0:
+            raise ValueError(f"num_tokens must be >= 0, got {self.num_tokens}")
+        if self.num_recv_tokens < 0:
+            raise ValueError(
+                f"num_recv_tokens must be >= 0, got {self.num_recv_tokens}"
+            )
+        ws = len(self.input_split_sizes_per_rank)
+        if ws < 1 or ws > 8:
+            raise ValueError(f"world_size must be in [1, 8], got {ws}")
+        if (
+            len(self.output_split_sizes_per_rank) != ws
+            or len(self.dst_indices_per_rank) != ws
+            or len(self.src_index_per_rank) != ws
+        ):
+            raise ValueError(
+                "All per-rank routing tables in GrpCollSymmHandle must have length world_size"
+            )
+
+        self.input_split_sizes_per_rank = [
+            [int(v) for v in splits] for splits in self.input_split_sizes_per_rank
+        ]
+        self.output_split_sizes_per_rank = [
+            [int(v) for v in splits] for splits in self.output_split_sizes_per_rank
+        ]
+        self.dst_indices_per_rank = [
+            [[int(r) for r in dsts] for dsts in rank_dsts]
+            for rank_dsts in self.dst_indices_per_rank
+        ]
+        self.src_index_per_rank = [
+            [int(r) for r in srcs] for srcs in self.src_index_per_rank
+        ]
+        self._num_tokens_snapshot = self.num_tokens
+        self._route_snapshot = (
+            tuple(tuple(splits) for splits in self.input_split_sizes_per_rank),
+            tuple(tuple(splits) for splits in self.output_split_sizes_per_rank),
+            tuple(
+                tuple(tuple(dsts) for dsts in rank_dsts)
+                for rank_dsts in self.dst_indices_per_rank
+            ),
+            tuple(tuple(srcs) for srcs in self.src_index_per_rank),
+        )
+
+    @property
+    def world_size(self) -> int:
+        return len(self._route_snapshot[0])
+
+    def _public_lists_match_snapshot(self, rank: int, world_size: int) -> bool:
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if (
+            rank < 0
+            or rank >= world_size
+            or len(in_snap) != world_size
+            or len(self.input_split_sizes_per_rank) != world_size
+            or len(self.output_split_sizes_per_rank) != world_size
+            or len(self.dst_indices_per_rank) != world_size
+            or len(self.src_index_per_rank) != world_size
+        ):
+            return False
+        return (
+            tuple(self.input_split_sizes_per_rank[rank]) == in_snap[rank]
+            and tuple(self.output_split_sizes_per_rank[rank]) == out_snap[rank]
+            and tuple(tuple(d) for d in self.dst_indices_per_rank[rank])
+            == dst_snap[rank]
+            and tuple(self.src_index_per_rank[rank]) == src_snap[rank]
+        )
+
+    def matches_local_cast_route(
+        self,
+        rank: int,
+        world_size: int,
+        num_tokens: int,
+        in_splits: list[int],
+        out_splits: list[int],
+        dst_indices: list[list[int]],
+        src_index: list[int],
+    ) -> bool:
+        """Check whether the immutable route snapshot and fields match the supplied local cast route."""
+        if (
+            self._num_tokens_snapshot != num_tokens
+            or self.num_tokens != num_tokens
+            or not self._public_lists_match_snapshot(rank, world_size)
+        ):
+            return False
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if in_snap[rank] != tuple(in_splits):
+            return False
+        snap_dst = _canonicalize_peer_sets(dst_snap[rank], world_size)
+        cur_dst = _canonicalize_peer_sets(dst_indices, world_size)
+        if snap_dst is None or cur_dst is None or snap_dst != cur_dst:
+            return False
+        snap_out = _canonicalize_indexed_splits(
+            out_snap[rank], src_snap[rank], world_size
+        )
+        cur_out = _canonicalize_indexed_splits(out_splits, src_index, world_size)
+        if snap_out is None or cur_out is None or snap_out != cur_out:
+            return False
+        return True
+
+    def matches_local_reduce_route(
+        self,
+        rank: int,
+        world_size: int,
+        out_tokens: int,
+        in_splits: list[int],
+        out_splits: list[int],
+        dst_index: list[int],
+        src_indices: list[list[int]],
+    ) -> bool:
+        """Check whether the immutable route snapshot matches the transposed local reduce route."""
+        if (
+            self._num_tokens_snapshot != out_tokens
+            or self.num_tokens != out_tokens
+            or not self._public_lists_match_snapshot(rank, world_size)
+        ):
+            return False
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if in_snap[rank] != tuple(out_splits):
+            return False
+        snap_srcs = _canonicalize_peer_sets(dst_snap[rank], world_size)
+        cur_srcs = _canonicalize_peer_sets(src_indices, world_size)
+        if snap_srcs is None or cur_srcs is None or snap_srcs != cur_srcs:
+            return False
+        snap_in = _canonicalize_indexed_splits(
+            out_snap[rank], src_snap[rank], world_size
+        )
+        cur_in = _canonicalize_indexed_splits(in_splits, dst_index, world_size)
+        if snap_in is None or cur_in is None or snap_in != cur_in:
+            return False
+        return True
+
+    def snapshot_cast_routing_tables(
+        self,
+    ) -> tuple[
+        list[list[int]],
+        list[list[int]],
+        list[list[list[int]]],
+        list[list[int]],
+    ]:
+        """Materialize fresh nested group-cast routing lists from the immutable construction snapshot."""
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        return (
+            [list(splits) for splits in in_snap],
+            [list(splits) for splits in out_snap],
+            [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
+            [list(srcs) for srcs in src_snap],
+        )
+
+    def snapshot_reduce_routing_tables(
+        self,
+    ) -> tuple[
+        list[list[int]],
+        list[list[int]],
+        list[list[int]],
+        list[list[list[int]]],
+    ]:
+        """Materialize fresh nested group-reduce routing lists transposed from the immutable snapshot."""
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        return (
+            [list(splits) for splits in out_snap],
+            [list(splits) for splits in in_snap],
+            [list(srcs) for srcs in src_snap],
+            [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
+        )
+
+    def _cast_sender_targets(self, rank: int) -> set[int]:
+        ws = self.world_size
+        if rank < 0 or rank >= ws:
+            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
+        in_snap, _, dst_snap, _ = self._route_snapshot
+        in_splits = in_snap[rank]
+        dst_lists = dst_snap[rank]
+        if len(in_splits) != len(dst_lists):
+            raise ValueError(
+                f"input_split_sizes_per_rank[{rank}] and dst_indices_per_rank[{rank}] "
+                "must have equal length"
+            )
+        canon_dsts = _canonicalize_peer_sets(dst_lists, ws)
+        if canon_dsts is None:
+            raise ValueError(
+                f"dst_indices_per_rank[{rank}] contains out-of-range or duplicate rank"
+            )
+        targets: set[int] = set()
+        for sz, dsts in zip(in_splits, canon_dsts):
+            if sz < 0:
+                raise ValueError(f"input_split_size must be >= 0, got {sz}")
+            if sz > 0:
+                targets.update(dsts)
+        return targets
+
+    def _cast_receiver_sources(self, rank: int) -> set[int]:
+        ws = self.world_size
+        if rank < 0 or rank >= ws:
+            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
+        _, out_snap, _, src_snap = self._route_snapshot
+        canon_out = _canonicalize_indexed_splits(out_snap[rank], src_snap[rank], ws)
+        if canon_out is None:
+            raise ValueError(
+                f"Invalid output_split_sizes_per_rank[{rank}] or src_index_per_rank[{rank}]"
+            )
+        out_splits, src_list = canon_out
+        return {src for sz, src in zip(out_splits, src_list) if sz > 0}
+
+    def cast_notify_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` writes to during ``group_cast``."""
+        return tuple(sorted(d for d in self._cast_sender_targets(rank) if d != rank))
+
+    def cast_wait_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` waits on during ``group_cast``."""
+        return tuple(sorted(s for s in self._cast_receiver_sources(rank) if s != rank))
+
+    def reduce_notify_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` writes to during transposed ``group_reduce``."""
+        return self.cast_wait_ranks(rank)
+
+    def reduce_wait_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` waits on during transposed ``group_reduce``."""
+        return self.cast_notify_ranks(rank)
+
+    def has_self_target(self, rank: int) -> bool:
+        """Return whether ``rank`` sends a non-empty ``group_cast`` split to itself."""
+        return rank in self._cast_sender_targets(rank)
+
+    def has_self_source(self, rank: int) -> bool:
+        """Return whether ``rank`` receives a non-empty ``group_cast`` split from itself."""
+        return rank in self._cast_receiver_sources(rank)

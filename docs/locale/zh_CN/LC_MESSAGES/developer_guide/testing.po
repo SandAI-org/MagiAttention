@@ -458,16 +458,20 @@ msgstr "`ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl`"
 msgid "`MAGI_ATTENTION_DETERMINISTIC_MODE`"
 msgstr "`MAGI_ATTENTION_DETERMINISTIC_MODE`"
 
-#: ../../source/developer_guide/testing.md:198
+#: ../../source/developer_guide/testing.md:201
 msgid "`deterministic_mode`"
 msgstr "`deterministic_mode`"
 
-#: ../../source/developer_guide/testing.md:198 ../../source/developer_guide/testing.md:199
-#: ../../source/developer_guide/testing.md:200 ../../source/developer_guide/testing.md:201
-#: ../../source/developer_guide/testing.md:202 ../../source/developer_guide/testing.md:203
-#: ../../source/developer_guide/testing.md:204 ../../source/developer_guide/testing.md:205
+#: ../../source/developer_guide/testing.md:201 ../../source/developer_guide/testing.md:202
+#: ../../source/developer_guide/testing.md:203 ../../source/developer_guide/testing.md:205
+#: ../../source/developer_guide/testing.md:206 ../../source/developer_guide/testing.md:207
+#: ../../source/developer_guide/testing.md:208
 msgid "`0` / `1`"
 msgstr "`0` / `1`"
+
+#: ../../source/developer_guide/testing.md:204
+msgid "`0` / `1` / `symm`"
+msgstr "`0` / `1` / `symm`"
 
 #: ../../source/developer_guide/testing.md:198
 msgid "`MAGI_ATTENTION_HIERARCHICAL_COMM`"
@@ -575,22 +579,37 @@ msgstr "`qo_comm=True` 仅允许 `disable_mso` 或 `no_overlap` overlap 配置"
 msgid "`qo_comm=True` disallows `hier_comm=True` or `bwd_hide_tail_reduce=True`"
 msgstr "`qo_comm=True` 不允许 `hier_comm=True` 或 `bwd_hide_tail_reduce=True`"
 
-#: ../../source/developer_guide/testing.md:222
+#: ../../source/developer_guide/testing.md:225
 msgid ""
-"`native_grpcoll=True` disallows `hier_comm=True`; with `head_dim != head_dim_v` it also requires "
-"`num_heads_kv * (head_dim + head_dim_v)` to be a multiple of the hidden-size alignment (256 for "
-"fp16/bf16)"
+"`enable_native_grpcoll` (`NativeGrpCollImpl.V1` or `NativeGrpCollImpl.SYMM`) disallows "
+"`hier_comm=True`; `NativeGrpCollImpl.V1` (`1`) additionally disallows "
+"`deterministic_mode=True`, `uneven_shard=True`, and `sdpa` / `sdpa_ol` backends, and requires "
+"effective KV and QO hidden widths (after `split_alignment`) to satisfy `GrpCollBuffer` "
+"hidden-size multiples (256 elements for fp16/bf16)"
 msgstr ""
-"`native_grpcoll=True` 不允许 `hier_comm=True`；当 `head_dim != head_dim_v` 时，还要求 `num_heads_kv * "
-"(head_dim + head_dim_v)` 为 hidden-size alignment 的整数倍（fp16/bf16 为 256）"
+"`enable_native_grpcoll`（`NativeGrpCollImpl.V1` 或者 `NativeGrpCollImpl.SYMM`）不允许 "
+"`hier_comm=True`；`NativeGrpCollImpl.V1`（`1`）还不允许 `deterministic_mode=True`、"
+"`uneven_shard=True` 以及 `sdpa` / `sdpa_ol` backend，并要求有效 KV 以及 QO hidden 宽度（乘上 "
+"`split_alignment` 之后）满足 `GrpCollBuffer` 的 hidden-size 倍数要求（fp16/bf16 为 256 个元素）"
 
-#: ../../source/developer_guide/testing.md:223
+#: ../../source/developer_guide/testing.md:226
+msgid ""
+"`NativeGrpCollImpl.SYMM` (`symm`) disallows `device_max_connections <= 1`, requires 16-byte "
+"per-token byte-size multiples on effective KV and QO communication groups, and supports "
+"`deterministic_mode=True`, `uneven_shard=True`, `flatten_head_groups=True`, and `sdpa` / "
+"`sdpa_ol` (`fp64`) backends"
+msgstr ""
+"`NativeGrpCollImpl.SYMM`（`symm`）不允许 `device_max_connections <= 1`，要求有效 KV 以及 QO "
+"通信组的每 token 字节数满足 16 字节倍数要求，并支持 `deterministic_mode=True`、`uneven_shard=True`、"
+"`flatten_head_groups=True` 以及 `sdpa` / `sdpa_ol`（`fp64`）backend"
+
+#: ../../source/developer_guide/testing.md:227
 msgid ""
 "`flatten_head_groups=True` requires `qo_comm=True`, and is incompatible with sink and "
 "`return_max_logits`"
 msgstr "`flatten_head_groups=True` 要求 `qo_comm=True`，并且不能使用 sink 或 `return_max_logits`"
 
-#: ../../source/developer_guide/testing.md:224
+#: ../../source/developer_guide/testing.md:228
 msgid ""
 "`fa4` backend disallows `deterministic`, `fwd_hp_reduce`, `bwd_hp_reduce`, `qo_comm`, `sink`, "
 "`bwd_hide_tail_reduce`"
@@ -598,9 +617,9 @@ msgstr ""
 "`fa4` backend 不允许 "
 "`deterministic`、`fwd_hp_reduce`、`bwd_hp_reduce`、`qo_comm`、`sink`、`bwd_hide_tail_reduce`"
 
-#: ../../source/developer_guide/testing.md:225
-msgid "`sdpa` / `sdpa_ol` backends disallow `native_grpcoll`"
-msgstr "`sdpa` / `sdpa_ol` backend 不允许 `native_grpcoll`"
+#: ../../source/developer_guide/testing.md:229
+msgid "`sdpa` / `sdpa_ol` backends disallow `NativeGrpCollImpl.V1` (`1`)"
+msgstr "`sdpa` / `sdpa_ol` backend 不允许 `NativeGrpCollImpl.V1`（`1`）"
 
 #: ../../source/developer_guide/testing.md:226
 msgid "etc."

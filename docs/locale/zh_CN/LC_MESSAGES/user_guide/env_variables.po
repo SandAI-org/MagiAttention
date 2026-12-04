@@ -585,15 +585,54 @@ msgstr ""
 msgid "**MAGI_ATTENTION_NATIVE_GRPCOLL**"
 msgstr "**MAGI_ATTENTION_NATIVE_GRPCOLL**"
 
+#: ../../source/user_guide/env_variables.md:211
+msgid "**Defaults to:** `0` (options: `0`, `1`, `symm`)"
+msgstr "**默认值：** `0`（可选值：`0`、`1`、`symm`）"
+
 #: ../../source/user_guide/env_variables.md:212
-msgid "**Used by:** `magi_attention.env.comm.is_native_grpcoll_enable`"
-msgstr "**使用方：** `magi_attention.env.comm.is_native_grpcoll_enable`"
+msgid ""
+"**Used by:** `magi_attention.env.comm.native_grpcoll_impl`, "
+"`magi_attention.env.comm.is_native_grpcoll_enable`"
+msgstr ""
+"**使用方：** `magi_attention.env.comm.native_grpcoll_impl`、"
+"`magi_attention.env.comm.is_native_grpcoll_enable`"
 
 #: ../../source/user_guide/env_variables.md:214
 msgid ""
-"Toggle this env variable to `1` to enable native kernel implementation "
-"for group collective comm."
-msgstr "将此环境变量设为 `1` 以启用 group collective 通信的原生内核实现。"
+"Set this env variable to select the native kernel implementation for "
+"group collective comm:"
+msgstr "设置此环境变量以选择 group collective 通信的原生内核实现："
+
+#: ../../source/user_guide/env_variables.md:216
+msgid "`0` (or empty): disable native group collective kernels."
+msgstr "`0`（或空字符串）：关闭原生 group collective 内核。"
+
+#: ../../source/user_guide/env_variables.md:217
+msgid ""
+"`1`: enable the NVSHMEM/IPC native group collective implementation "
+"(`NativeGrpCollImpl.V1`)."
+msgstr ""
+"`1`：启用基于 NVSHMEM/IPC 的原生 group collective 实现"
+"（`NativeGrpCollImpl.V1`）。"
+
+#: ../../source/user_guide/env_variables.md:218
+msgid ""
+"`symm`: enable the intra-node NCCL symmetric-memory group collective "
+"implementation (`NativeGrpCollImpl.SYMM`; requires the `magi_attn_comm_symm` "
+"extension, which is built only with `NCCL >= 2.30.4`). Each symm buffer in "
+"use takes its own comm stream and group-reduce adds one shared reduce "
+"stream; `CUDA_DEVICE_MAX_CONNECTIONS` must exceed the number of these "
+"streams plus 1, so `1` is rejected and the default `8` covers all of them."
+msgstr ""
+"`symm`：启用机内 NCCL 对称内存 group collective 实现"
+"（`NativeGrpCollImpl.SYMM`；需要仅在 `NCCL >= 2.30.4` 下构建的 "
+"`magi_attn_comm_symm` 扩展）。每个启用中的 symm buffer 独占一条 comm stream，"
+"group-reduce 额外共用一条 reduce stream；`CUDA_DEVICE_MAX_CONNECTIONS` "
+"必须大于上述 stream 数量加 1，因此 `1` 会被拒绝，默认值 `8` 可覆盖全部配置。"
+
+#: ../../source/user_guide/env_variables.md:220
+msgid "Any unknown value raises `ValueError`."
+msgstr "传入其他未知值将抛出 `ValueError`。"
 
 #: ../../source/user_guide/env_variables.md:217
 #: ../../source/user_guide/env_variables.md:229
@@ -824,15 +863,22 @@ msgstr "**CUDA_DEVICE_MAX_CONNECTIONS**"
 #: ../../source/user_guide/env_variables.md:336
 msgid ""
 "**Used by:** "
+"`magi_attention.env.general.cuda_device_max_connections`, "
 "`magi_attention.env.general.is_cuda_device_max_connections_one`"
-msgstr "**使用方：** `magi_attention.env.general.is_cuda_device_max_connections_one`"
+msgstr ""
+"**使用方：** `magi_attention.env.general.cuda_device_max_connections`、"
+"`magi_attention.env.general.is_cuda_device_max_connections_one`"
 
 #: ../../source/user_guide/env_variables.md:338
 msgid ""
 "This environment variable defines the number of hardware queues that CUDA"
-" streams can utilize. Increasing this value can improve the overlap of "
-"communication and computation, but may also increase PCIe traffic."
-msgstr "此环境变量定义了 CUDA stream 可以使用的硬件队列数量。增大此值可以改善通信与计算的重叠，但也可能增加 PCIe 流量。"
+" streams can utilize, and must be a positive integer (`0`, negative "
+"values, and non-integer strings raise `ValueError`). Increasing this "
+"value can improve the overlap of communication and computation, but may "
+"also increase PCIe traffic."
+msgstr ""
+"此环境变量定义了 CUDA stream 可以使用的硬件队列数量，取值必须为正整数（`0`、负数或非整数字符串将抛出 "
+"`ValueError`）。增大此值可以改善通信与计算的重叠，但也可能增加 PCIe 流量。"
 
 #: ../../source/user_guide/env_variables.md:341
 msgid "For Debug"
@@ -929,6 +975,27 @@ msgid ""
 "Toggle this env variable to `1` to enable debug-time checks and "
 "diagnostics for the CuteDSL FFA kernels."
 msgstr "将此环境变量设为 `1` 以为 CuteDSL FFA 内核启用调试期检查和诊断。"
+
+#: ../../source/user_guide/env_variables.md:412
+msgid "**MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS**"
+msgstr "**MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS**"
+
+#: ../../source/user_guide/env_variables.md:415
+msgid "**Used by:** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeout_ms`"
+msgstr "**使用方：** `magi_attention.env.comm.grpcoll_symm_debug_wait_timeout_ms`"
+
+#: ../../source/user_guide/env_variables.md:417
+msgid ""
+"Set this env variable to a positive base-10 integer up to `18446744073709` "
+"(in milliseconds, with no surrounding whitespace) to launch a 1-CTA "
+"watchdog polling kernel before symmetric-memory `group_cast` credit and "
+"data-ready stream signal waits. When set to `0`, the watchdog kernel is "
+"disabled; negative values, values above `18446744073709`, surrounding "
+"whitespace, or non-integer strings raise `ValueError`."
+msgstr ""
+"将此环境变量设为不超过 `18446744073709` 的十进制正整数（单位为毫秒，首尾不含空白字符），"
+"可在对称内存 `group_cast` 的槽位许可与数据就绪流信号等待前启动单个 CTA 超时轮询诊断内核。"
+"设为 `0` 时关闭该诊断内核；负数、超过 `18446744073709` 的数值、含首尾空白字符或非整数字符串将抛出 `ValueError`。"
 
 #: ../../source/user_guide/env_variables.md:392
 msgid "For Build"
@@ -1200,8 +1267,13 @@ msgid "**MAGI_ATTENTION_SKIP_MAGI_ATTN_COMM_BUILD**"
 msgstr "**MAGI_ATTENTION_SKIP_MAGI_ATTN_COMM_BUILD**"
 
 #: ../../source/user_guide/env_variables.md:521
-msgid "Toggle this env variable to `1` can skip building `magi_attn_comm`."
-msgstr "将此环境变量设为 `1` 可跳过构建 `magi_attn_comm`。"
+msgid ""
+"Toggle this env variable to `1` to skip building `magi_attn_comm`; "
+"`magi_attn_comm_symm` continues to build unless "
+"`MAGI_ATTENTION_SKIP_CUDA_BUILD=1`."
+msgstr ""
+"将此环境变量设为 `1` 可跳过构建 `magi_attn_comm`；除非设置 "
+"`MAGI_ATTENTION_SKIP_CUDA_BUILD=1`，`magi_attn_comm_symm` 仍会继续构建。"
 
 #: ../../source/user_guide/env_variables.md:523
 msgid "**MAGI_ATTENTION_FORCE_CXX11_ABI**"
@@ -1256,14 +1328,15 @@ msgstr "**默认值：** 未设置（自动检测当前 GPU 设备）"
 #: ../../source/user_guide/env_variables.md:549
 msgid ""
 "Set this env variable to specify the compute capability used to build "
-"MagiAttention extension modules (affects `magi_attn_comm` and "
-"`create_block_mask`). Supports comma-separated values for multi-arch "
-"builds, e.g. `MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`. If not "
-"set, we will try to detect the compute capability of the current GPU "
-"device, and raise an error if detection fails."
+"MagiAttention extension modules (affects `magi_attn_comm`, "
+"`magi_attn_comm_symm`, and `create_block_mask`). Supports comma-separated"
+" values for multi-arch builds, e.g. "
+"`MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`. If not set, we will try"
+" to detect the compute capability of the current GPU device, and raise an"
+" error if detection fails."
 msgstr ""
-"设置此环境变量以指定构建 MagiAttention 扩展模块时使用的计算能力（影响 `magi_attn_comm` 和 "
-"`create_block_mask`）。支持逗号分隔的多架构值，例如 "
+"设置此环境变量以指定构建 MagiAttention 扩展模块时使用的计算能力（影响 `magi_attn_comm`、"
+"`magi_attn_comm_symm` 和 `create_block_mask`）。支持逗号分隔的多架构值，例如 "
 "`MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`。如果未设置，我们将尝试检测当前 GPU "
 "设备的计算能力。如果检测失败将抛出错误。"
 
