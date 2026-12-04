@@ -180,6 +180,9 @@ MAGI_ATTENTION_NATIVE_GRPCOLL=1 \
 MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE=1 \
     pytest tests/test_pipeline.py
 
+# Force symmetric-memory native grpcoll
+MAGI_ATTENTION_NATIVE_GRPCOLL=symm pytest tests/test_pipeline.py
+
 # Force CUDA_DEVICE_MAX_CONNECTIONS=1
 CUDA_DEVICE_MAX_CONNECTIONS=1 pytest tests/test_pipeline.py
 
@@ -198,7 +201,7 @@ MAGI_ATTENTION_TEST_ATTN_CONFIG=full_attn_14k \
 | `MAGI_ATTENTION_DETERMINISTIC_MODE` | `deterministic_mode` | `0` / `1` |
 | `MAGI_ATTENTION_HIERARCHICAL_COMM` | `enable_hier_comm` | `0` / `1` |
 | `MAGI_ATTENTION_QO_COMM` | `enable_qo_comm` | `0` / `1` |
-| `MAGI_ATTENTION_NATIVE_GRPCOLL` | `enable_native_grpcoll` | `0` / `1` |
+| `MAGI_ATTENTION_NATIVE_GRPCOLL` | `enable_native_grpcoll` | `0` / `1` / `symm` |
 | `MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE` | `fwd_hp_reduce` | `0` / `1` |
 | `MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE` | `bwd_hp_reduce` | `0` / `1` |
 | `MAGI_ATTENTION_FLATTEN_HEAD_GROUPS` | `flatten_head_groups` | `0` / `1` |
@@ -219,10 +222,11 @@ These flags are combined using a `heuristic` strategy instead of full Cartesian 
 - `no_overlap` mode disallows `qo_comm=True`
 - `qo_comm=True` only allows `disable_mso` or `no_overlap` overlap configs
 - `qo_comm=True` disallows `hier_comm=True` or `bwd_hide_tail_reduce=True`
-- `native_grpcoll=True` disallows `hier_comm=True`; with `head_dim != head_dim_v` it also requires `num_heads_kv * (head_dim + head_dim_v)` to be a multiple of the hidden-size alignment (256 for fp16/bf16)
+- `enable_native_grpcoll` (`NativeGrpCollImpl.V1` or `NativeGrpCollImpl.SYMM`) disallows `hier_comm=True`; `NativeGrpCollImpl.V1` (`1`) additionally disallows `deterministic_mode=True`, `uneven_shard=True`, and `sdpa` / `sdpa_ol` backends, and requires effective KV and QO hidden widths (after `split_alignment`) to satisfy `GrpCollBuffer` hidden-size multiples (256 elements for fp16/bf16)
+- `NativeGrpCollImpl.SYMM` (`symm`) disallows `device_max_connections <= 1`, requires 16-byte per-token byte-size multiples on effective KV and QO communication groups, and supports `deterministic_mode=True`, `uneven_shard=True`, `flatten_head_groups=True`, and `sdpa` / `sdpa_ol` (`fp64`) backends
 - `flatten_head_groups=True` requires `qo_comm=True`, and is incompatible with sink and `return_max_logits`
 - `fa4` backend disallows `deterministic`, `fwd_hp_reduce`, `bwd_hp_reduce`, `qo_comm`, `sink`, `bwd_hide_tail_reduce`
-- `sdpa` / `sdpa_ol` backends disallow `native_grpcoll`
+- `sdpa` / `sdpa_ol` backends disallow `NativeGrpCollImpl.V1` (`1`)
 - etc.
 
 Invalid combinations are not wasted -- they are deferred and retried in future calls with different test contexts. If all possible combinations are invalid, a `RuntimeError` is raised immediately instead of hanging indefinitely.
