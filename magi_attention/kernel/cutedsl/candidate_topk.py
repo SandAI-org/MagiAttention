@@ -1011,28 +1011,31 @@ def select_topk_from_candidates(
     key_tiles: int | None = None,
     output_rows: torch.Tensor | None = None,
 ) -> None:
-    """Select Top-K from thresholded score records and queue incomplete rows.
+    """Select Top-K from thresholded scores and queue rows that need rescoring.
 
-    Each int64 record in ``cand[R, stride]`` packs a key index in the high
-    word and FP32 score bits in the low word. ``count[R]`` holds the actual
-    counts, including records beyond the storage limit ``cap``. The
-    ``tile_cnt`` and ``tile_base`` tensors have shape ``[num_tiles, R]``.
-    Key tiles are ``bn`` columns wide. ``key_tiles`` overrides the tile count
-    when rows share a buffer sized for a wider input.
-
-    ``out_i`` receives the selected indices, and ``out_v``, when provided,
-    receives their FP32 scores. Fixed-width rows write ``k`` entries.
-    ``row_offsets`` supplies variable output widths, and ``output_rows``
-    maps candidate rows to those output rows. A packed output writes
-    int32 indices using ``key + key_start + (row % groups) * key_stride``
-    and omits scores. Packed ``order="key"`` preserves the ordinary
-    output order, while ``order="buffer"`` skips reordering across key tiles.
-
-    Rows with counts below their requested width or above ``cap`` are
-    flagged for full-score selection. The caller initializes ``slot`` to zero.
-    Each queued row gets a slot in ``row_slot``. Slots within
-    ``queue_capacity`` also get a reverse mapping in ``slot_row``.
-    ``tier`` optionally selects a smaller launch for short candidate lists.
+    Args:
+        cand: Int64 records per row with the key index in the high word and
+            FP32 score bits in the low word.
+        count: Actual candidate count per row, including records beyond cap.
+        tile_cnt: Candidate counts by key tile and row.
+        tile_base: Candidate-buffer offsets by key tile and row.
+        k: Number of keys per row when row_offsets is omitted.
+        cap: Maximum number of stored candidates per row.
+        tier: Optional smaller candidate capacity for short rows. Zero disables it.
+        bn: Number of keys per tile.
+        out_i: Destination for selected key indices.
+        out_v: Optional destination for FP32 scores with unpacked output.
+        flag: Destination marking rows with too few or too many candidates.
+        slot: Zero-initialized counter for the number of queued rows.
+        row_slot: Maps each queued input row to its queue slot.
+        slot_row: Maps each written queue slot back to the input row.
+        queue_capacity: Maximum number of rows to write to slot_row.
+        packed: Optional (key_start, groups, key_stride) for offsetting
+            indices into a packed KV buffer. Packed output omits scores.
+        order: Emit packed indices in key order or candidate-buffer order.
+        row_offsets: Optional prefix offsets defining variable output widths.
+        key_tiles: Override the key-tile count when tile buffers are wider.
+        output_rows: Optional mapping from candidate rows to output rows.
     """
     R, stride = cand.shape
     num_n = tile_cnt.shape[0] if key_tiles is None else key_tiles
@@ -1212,16 +1215,21 @@ def select_topk_from_queued_scores(
     slot_base: int = 0,
     row_offsets: torch.Tensor | None = None,
 ) -> None:
-    """Write exact Top-K for the queued rows whose full scores are available.
+    """Write exact Top-K for queued rows with recomputed scores.
 
-    ``slot[0]`` is the total number of queued rows. Scratch row ``i`` holds
-    the scores for output row ``slot_row[slot_base + i]``, up to
-    ``queue_capacity`` rows per launch.
-
-    The kernel writes ``k`` indices and optional FP32 scores per row.
-    ``row_offsets`` supplies variable output widths and offsets. Packed
-    output uses ``(key_start, groups, key_stride)`` to offset indices and
-    omits scores. ``grid`` sets the number of worker CTAs.
+    Args:
+        scratch: FP32 scores for the queue slice beginning at slot_base.
+        slot: Scalar count of all queued rows.
+        slot_row: Mapping from queue slots to output rows.
+        out_i: Destination for selected indices.
+        out_v: Optional destination for selected FP32 scores.
+        k: Number of keys per row when row_offsets is omitted.
+        queue_capacity: Maximum number of scratch rows to consume per launch.
+        packed: Optional (key_start, groups, key_stride) for offsetting
+            indices into a packed KV buffer. Packed output omits scores.
+        grid: Number of worker CTAs. Defaults to two per SM.
+        slot_base: First slot of this queue slice.
+        row_offsets: Optional prefix offsets defining variable output widths.
     """
     S = scratch.shape[1]
     if grid is None:

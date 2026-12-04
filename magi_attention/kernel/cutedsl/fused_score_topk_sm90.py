@@ -988,7 +988,24 @@ def fused_score_topk_sm90(
         torch.Tensor
     ] = None,  # [R, num_n * BN / 32] int32 excluded-key bitmap
 ) -> None:
-    """Write thresholded score records and their per-row counts and tile runs."""
+    """Compute score tiles and store candidates above each row's threshold.
+
+    Args:
+        A: Query features of shape `[queries, dim]`, rounded to TF32 or uint8.
+        kf: Key features of shape `[keys, dim]`, in the same format as A.
+        t: FP32 score threshold per query row.
+        cand: Int64 output records containing key indices and score bits.
+        count: Zero-initialized candidate counter per query row.
+        tile_base: Output candidate offsets per key tile and query row.
+        tile_cnt: Output candidate counts per key tile and query row.
+        cap: Maximum number of candidate records retained per row.
+        tile: GEMM tile as (M, N, K, pingpong).
+        epi_mode: Candidate-filter epilogue variant.
+        cluster: Thread-block cluster shape.
+        scales: Optional per-query and per-key scales for uint8 operands.
+        records: Write candidate offsets and counts for every tile.
+        win: Optional bitmap of excluded keys.
+    """
     R, K = A.shape
     S = kf.shape[0]
     tile_m, tile_n, tile_k, pingpong = tile

@@ -1245,16 +1245,18 @@ def stream_topk(
     sorted: bool = False,
     out_dtype: torch.dtype = torch.int64,
 ) -> torch.Tensor:
-    """Return top-k **indices** along the last dimension.
+    """Return indices of the k largest values in each row.
 
-    ``x`` is bf16 or fp16 with at most ``MAX_N`` elements per row, and
-    ``1 <= k <= min(MAX_K, n)``.  Each row's indices are ascending; ties at the
-    k-th value keep the lowest indices, so the result is deterministic.  Values
-    compare as IEEE floats: -0 equals +0, and NaN is never selected.  ``end``
-    (int32, shape ``x.shape[:-1]``) limits each row to its first ``end``
-    elements; a row with fewer than ``k`` selectable elements pads its tail with
-    -1.  Value-sorted output is not supported; pass ``sorted=False`` (the
-    default).  ``out_dtype`` is torch.int64 (default) or torch.int32.
+    Args:
+        x: BF16 or FP16 scores with at most MAX_N values per row.
+        k: Number of indices per row, up to min(MAX_K, x.shape[-1]).
+        end: Optional prefix length per row with shape x.shape[:-1].
+        sorted: Must be false. Indices are returned in ascending index order.
+        out_dtype: Index dtype, either torch.int64 or torch.int32.
+
+    Returns:
+        Indices with shape `[*x.shape[:-1], k]`. Ties keep the lowest indices.
+        NaNs are excluded and rows with fewer than k valid values pad with -1.
     """
     if sorted:
         raise ValueError("stream_topk does not support sorted=True")

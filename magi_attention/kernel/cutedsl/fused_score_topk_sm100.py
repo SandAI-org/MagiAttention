@@ -340,12 +340,18 @@ def fused_score_topk_sm100(
     panels: torch.Tensor | None = None,
     cu_rows: torch.Tensor | None = None,
 ) -> None:
-    """Compute score tiles and write their above-threshold candidates.
+    """Compute score tiles and store candidates above each row's threshold.
 
-    Batched operands have shapes ``[B, M, D]`` and ``[B, N, D]``. Row
-    thresholds, candidate buffers, and optional exclusion masks follow
-    flattened ``[B, M]`` order. Panel metadata supplies row and mask
-    offsets for ragged batches.
+    Args:
+        a: Query features, as one matrix, a batch, or packed ragged rows.
+        b: Key features with the same feature dimension as a.
+        threshold: FP32 score threshold per query row.
+        candidates: Int64 output records containing key indices and score bits.
+        count: Zero-initialized candidate counter per query row.
+        cap: Maximum number of candidate records retained per row.
+        window: Optional bitmap of excluded keys.
+        panels: Optional ragged panel metadata describing row and mask offsets.
+        cu_rows: Cumulative query-row counts for the ragged panels.
     """
     fn = _compile_fused_score_topk(
         window is not None, b.ndim == 3, panels is not None, a.dtype == torch.float16
