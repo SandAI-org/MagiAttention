@@ -3401,7 +3401,8 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             gathered = [None] * ws
             dist.all_gather_object(gathered, local_payload, group=self.process_group)
 
-        # Build FIFO queue of incoming splits sent to `rank` from each `src_rank`.
+        # Build FIFO token stream sent to `rank` from each `src_rank` so heterogeneous
+        # sender/owner split granularities slice cleanly by token count.
         incoming_groups: list[list[list[torch.Tensor]]] = [
             [[] for _ in range(num_groups)] for _ in range(ws)
         ]
@@ -3420,6 +3421,26 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                             s_lse_cpu[cursor : cursor + sz].to(self.device)
                         )
                 cursor += sz
+
+        incoming_group_streams: list[list[torch.Tensor | None]] = [
+            [
+                (
+                    torch.cat(incoming_groups[src_rank][g], dim=0)
+                    if incoming_groups[src_rank][g]
+                    else None
+                )
+                for g in range(num_groups)
+            ]
+            for src_rank in range(ws)
+        ]
+        incoming_lse_streams: list[torch.Tensor | None] = [
+            (
+                torch.cat(incoming_lse[src_rank], dim=0)
+                if incoming_lse[src_rank]
+                else None
+            )
+            for src_rank in range(ws)
+        ]
 
         out_splits = route_case.output_split_sizes_per_rank[rank]
         src_lists = route_case.src_indices_per_rank[rank]
@@ -3452,7 +3473,7 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 device=self.device,
             )
 
-        src_cursors = [0] * ws
+        src_tok_cursors = [0] * ws
         out_cursor = 0
         for sz, srcs in zip(out_splits, src_lists):
             if sz == 0:
@@ -3481,8 +3502,10 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                             (sz, *trailing_shape), dtype=acc_dtype, device=self.device
                         )
                     for src_rank in sorted_srcs:
-                        idx = src_cursors[src_rank]
-                        acc = acc + incoming_groups[src_rank][g][idx].to(acc_dtype)
+                        tok_off = src_tok_cursors[src_rank]
+                        stream_g = incoming_group_streams[src_rank][g]
+                        assert stream_g is not None
+                        acc = acc + stream_g[tok_off : tok_off + sz].to(acc_dtype)
                     if reduce_op == "avg":
                         cnt = (1 if acc_reduce else 0) + len(sorted_srcs)
                         if cnt > 1:
@@ -3492,7 +3515,7 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                             acc = acc / denom_t
                     ref_outputs[g][s:e].copy_(acc.to(out_dtype))
                 for src_rank in sorted_srcs:
-                    src_cursors[src_rank] += 1
+                    src_tok_cursors[src_rank] += sz
             else:
                 assert ref_lse is not None and input_lse is not None
                 num_heads = int(input_lse.size(1))
@@ -3517,9 +3540,11 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     ]
 
                 for src_rank in sorted_srcs:
-                    idx = src_cursors[src_rank]
-                    src_cursors[src_rank] = idx + 1
-                    inp_l = incoming_lse[src_rank][idx].to(lse_math_dtype)
+                    tok_off = src_tok_cursors[src_rank]
+                    src_tok_cursors[src_rank] = tok_off + sz
+                    lse_stream = incoming_lse_streams[src_rank]
+                    assert lse_stream is not None
+                    inp_l = lse_stream[tok_off : tok_off + sz].to(lse_math_dtype)
                     mn = torch.minimum(inp_l, cur_lse)
                     mx = torch.maximum(inp_l, cur_lse)
                     se = torch.exp(mn - mx)
@@ -3534,7 +3559,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     zero_ow = ow_acc == 0
                     zero_iw = iw_acc == 0
                     for g in range(num_groups):
-                        inp_x = incoming_groups[src_rank][g][idx].to(acc_dtype)
+                        stream_g = incoming_group_streams[src_rank][g]
+                        assert stream_g is not None
+                        inp_x = stream_g[tok_off : tok_off + sz].to(acc_dtype)
                         safe_o = torch.where(
                             zero_ow, torch.zeros_like(cur_outs[g]), cur_outs[g]
                         )

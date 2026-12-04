@@ -564,4 +564,37 @@ def generate_symm_reduce_route_cases(
         )
     )
 
+    # 6. Heterogeneous split granularity with interleaved owner staging slices:
+    # sender 0 sends a single merged 1111-token split to each active owner while the owner
+    # splits it into [334 (from {0, 1}), 777 (from {0})], placing sender 1's 334 staging tokens
+    # between sender 0's two staging slices on the owner.
+    het_in: list[list[int]] = [[] for _ in range(world_size)]
+    het_dst: list[list[int]] = [[] for _ in range(world_size)]
+    het_out: list[list[int]] = [[] for _ in range(world_size)]
+    het_srcs: list[list[list[int]]] = [[] for _ in range(world_size)]
+    if world_size == 1:
+        het_in[0] = [1111]
+        het_dst[0] = [0]
+        het_out[0] = [334, 777]
+        het_srcs[0] = [[0], [0]]
+    else:
+        active_owners = [0, 1] if world_size == 2 else [0, 1, 2]
+        for owner in active_owners:
+            het_out[owner] = [334, 777]
+            het_srcs[owner] = [[0, 1], [0]]
+            het_in[0].append(1111)
+            het_dst[0].append(owner)
+            het_in[1].append(334)
+            het_dst[1].append(owner)
+    cases.append(
+        SymmReduceRouteCase(
+            name=f"ws{world_size}_heterogeneous_split_granularity",
+            world_size=world_size,
+            input_split_sizes_per_rank=het_in,
+            output_split_sizes_per_rank=het_out,
+            dst_index_per_rank=het_dst,
+            src_indices_per_rank=het_srcs,
+        )
+    )
+
     return cases
