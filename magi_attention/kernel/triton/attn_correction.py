@@ -264,6 +264,138 @@ def correct_packed_out_lse_(
 
 
 @triton.jit
+def _packed_logit_bias_grad_kernel(
+    out_ptr,
+    lse_ptr,
+    dout_ptr,
+    partial_out_ptr,
+    partial_lse_ptr,
+    row_indices_ptr,
+    tile_offsets_ptr,
+    bias_ptr,
+    biased_rows_ptr,
+    partial_row_map_ptr,
+    grad_ptr,
+    num_tokens,
+    heads_per_group,
+    out_strides,
+    lse_strides,
+    dout_strides,
+    partial_out_strides,
+    partial_lse_strides,
+    BLOCK_TOKENS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HAS_BIASED_ROWS: tl.constexpr,
+    HAS_PARTIAL_ROW_MAP: tl.constexpr,
+):
+    block, head = tl.program_id(0), tl.program_id(1)
+    token = (block * BLOCK_TOKENS + tl.arange(0, BLOCK_TOKENS)).to(tl.int64)
+    valid = token < num_tokens
+    row = tl.load(row_indices_ptr + token, mask=valid, other=-1)
+    valid = valid & (row >= 0)
+    row = row + head // heads_per_group
+    if HAS_PARTIAL_ROW_MAP:
+        row = tl.load(partial_row_map_ptr + row, mask=valid, other=-1)
+        valid = valid & (row >= 0)
+    if HAS_BIASED_ROWS:
+        valid = valid & tl.load(biased_rows_ptr + row, mask=valid, other=False)
+    row = row.to(tl.int64)
+    tile = tl.load(tile_offsets_ptr + token, mask=valid, other=0)
+    tile = tile + head % heads_per_group
+
+    partial_lse = tl.load(
+        partial_lse_ptr + row * partial_lse_strides[0] + tile * partial_lse_strides[1],
+        mask=valid,
+        other=-float("inf"),
+    )
+    lse = tl.load(
+        lse_ptr + token * lse_strides[0] + head * lse_strides[1],
+        mask=valid,
+        other=-float("inf"),
+    )
+    valid = valid & (tl.abs(partial_lse) < float("inf")) & (tl.abs(lse) < float("inf"))
+    weight = libdevice.exp(partial_lse + tl.load(bias_ptr + head) - lse)
+    dim = tl.arange(0, HEAD_DIM)
+    partial_out = tl.load(
+        partial_out_ptr
+        + (row * partial_out_strides[0] + tile * partial_out_strides[1])[:, None]
+        + dim[None, :] * partial_out_strides[2],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = tl.load(
+        out_ptr
+        + (token * out_strides[0] + head * out_strides[1])[:, None]
+        + dim[None, :] * out_strides[2],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    dout = tl.load(
+        dout_ptr
+        + (token * dout_strides[0] + head * dout_strides[1])[:, None]
+        + dim[None, :] * dout_strides[2],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    grad = tl.where(valid, weight * tl.sum(dout * (partial_out - out), axis=1), 0.0)
+    tl.store(grad_ptr + block * tl.num_programs(1) + head, tl.sum(grad, axis=0))
+
+
+def packed_logit_bias_grad(
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor,
+    packed_out: torch.Tensor,
+    packed_lse: torch.Tensor,
+    layout: PackedAttnLayout,
+    logit_bias: torch.Tensor,
+    *,
+    biased_rows: torch.Tensor | None = None,
+    partial_row_map: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reduce the gradient of a per-head logit offset for one packed partial.
+
+    The output is the mass of this partial in the merged softmax times the
+    dot product of its output difference with the output gradient, summed
+    over queries. If provided, the row map maps layout rows to partial rows
+    (-1 for missing rows), and the bias mask is indexed in partial row order.
+    """
+    if layout.num_tokens == 0:
+        return torch.zeros_like(logit_bias)
+
+    _, heads, head_dim = out.shape
+    block_tokens = 16
+    blocks = triton.cdiv(layout.num_tokens, block_tokens)
+    partial_grads = out.new_empty(blocks, heads, dtype=torch.float32)
+    _packed_logit_bias_grad_kernel[(blocks, heads)](
+        out,
+        lse,
+        dout,
+        packed_out,
+        packed_lse,
+        layout.row_indices,
+        layout.tile_offsets,
+        logit_bias,
+        biased_rows,
+        partial_row_map,
+        partial_grads,
+        layout.num_tokens,
+        layout.heads_per_group,
+        out.stride(),
+        lse.stride(),
+        dout.stride(),
+        packed_out.stride(),
+        packed_lse.stride(),
+        BLOCK_TOKENS=block_tokens,
+        HEAD_DIM=head_dim,
+        HAS_BIASED_ROWS=biased_rows is not None,
+        HAS_PARTIAL_ROW_MAP=partial_row_map is not None,
+    )
+
+    return partial_grads.sum(dim=0).to(logit_bias.dtype)
+
+
+@triton.jit
 def _pack_output_gradients_kernel(
     out_ptr,  # [V, H, D] final out
     lse_ptr,  # [V, H] fp32 final lse
