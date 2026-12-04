@@ -107,6 +107,15 @@ class TestSelectedKeyKLTargetSm100(unittest.TestCase):
         ]
         assert_close(out.flatten(), torch.cat(expected), atol=1e-5, rtol=1e-5)
 
+    def test_noncontiguous_query_heads(self) -> None:
+        q, valid, k, idx = _inputs(6, 128, 6, 3, 4096, 512)
+        q = q[:, :, :3]
+        self.assertFalse(q.is_contiguous())
+        self.assertTrue(supports_selected_key_kl_target_sm100(q, k, idx))
+
+        out = selected_key_kl_target_sm100(q, valid, k, idx)
+        assert_close(out, _reference(q, valid, k, idx), atol=1e-5, rtol=1e-5)
+
 
 if __name__ == "__main__":
     unittest.main()
