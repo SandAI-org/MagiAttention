@@ -802,10 +802,6 @@ class TestStreamTopK(unittest.TestCase):
         with self.assertRaises(ValueError):
             stream_topk(x, 8, sorted=True)
 
-
-class TestStreamTopKAgainstTorch(unittest.TestCase):
-    """The streaming kernel against torch.topk, with exact value and index checks."""
-
     @parameterize("case", _stream_exact_cases)
     def test_stream_shapes_match_torch_exact(self, case):
         (batch, n, k), dtype = case
