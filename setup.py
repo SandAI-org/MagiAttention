@@ -644,6 +644,17 @@ def _nccl_version_tuple_to_code(major: int, minor: int, patch: int) -> int:
     return major * 10000 + minor * 100 + patch
 
 
+MAGI_ATTN_COMM_SYMM_MIN_NCCL_VERSION_CODE = 23004
+
+
+def get_torch_nccl_version() -> tuple[object, int]:
+    raw_torch_ver = torch.cuda.nccl.version()
+    if isinstance(raw_torch_ver, tuple):
+        major, minor, patch = (int(x) for x in raw_torch_ver)
+        return raw_torch_ver, _nccl_version_tuple_to_code(major, minor, patch)
+    return raw_torch_ver, int(raw_torch_ver)
+
+
 def find_nccl_for_symm() -> tuple[Path | None, Path | None, int]:
     """Locate the NCCL shared library loaded in the current process and verify headers.
 
@@ -652,18 +663,7 @@ def find_nccl_for_symm() -> tuple[Path | None, Path | None, int]:
     ``<nccl_device/core.h>`` exist, and returns ``(extra_include_dir, extra_lib_dir,
     torch_nccl_version_code)``.
     """
-    raw_torch_ver = torch.cuda.nccl.version()
-    if isinstance(raw_torch_ver, tuple):
-        major, minor, patch = (int(x) for x in raw_torch_ver)
-        torch_nccl_version_code = _nccl_version_tuple_to_code(major, minor, patch)
-    else:
-        torch_nccl_version_code = int(raw_torch_ver)
-
-    if torch_nccl_version_code < 23004:
-        raise RuntimeError(
-            f"magi_attn_comm_symm requires NCCL >= 2.30.4 (23004), "
-            f"got torch.cuda.nccl.version()={raw_torch_ver!r} ({torch_nccl_version_code})."
-        )
+    _, torch_nccl_version_code = get_torch_nccl_version()
 
     try:
         nccl_lib = ctypes.CDLL("libnccl.so.2")
@@ -747,6 +747,17 @@ def build_magi_attn_comm_symm_module(
     extensions_dir: Path,
 ) -> Extension | None:
     """Construct the non-RDC AOT CUDA extension for ``magi_attn_comm_symm``."""
+    raw_torch_nccl_ver, torch_nccl_version_code = get_torch_nccl_version()
+    if torch_nccl_version_code < MAGI_ATTN_COMM_SYMM_MIN_NCCL_VERSION_CODE:
+        print(
+            f"{title_left_str}Skipping Building {PACKAGE_NAME}.magi_attn_comm_symm: "
+            f"requires NCCL >= 2.30.4 ({MAGI_ATTN_COMM_SYMM_MIN_NCCL_VERSION_CODE}), "
+            f"got torch.cuda.nccl.version()={raw_torch_nccl_ver!r} "
+            f"({torch_nccl_version_code}){title_right_str}",
+            flush=True,
+        )
+        return None
+
     capabilities = resolve_build_capabilities()
     (
         extra_nccl_include_dir,

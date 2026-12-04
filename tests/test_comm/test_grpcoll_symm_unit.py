@@ -12,13 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import importlib
+import importlib.util
 import struct
 import unittest
 from collections import deque
 from dataclasses import dataclass, field
+from typing import Any
 from unittest import TestCase
 
-import magi_attention.magi_attn_comm_symm as magi_attn_comm_symm
 from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollSymmHandle,
@@ -26,6 +30,15 @@ from magi_attention.comm.primitive.grpcoll._handle import (
 from magi_attention.meta.collection.comm_meta import SymmGroupCollectiveArg
 from magi_attention.testing import parameterize
 from magi_attention.testing.utils import switch_env
+
+SYMM_GRPCOLL_AVAILABLE = (
+    importlib.util.find_spec("magi_attention.magi_attn_comm_symm") is not None
+)
+magi_attn_comm_symm: Any = (
+    importlib.import_module("magi_attention.magi_attn_comm_symm")
+    if SYMM_GRPCOLL_AVAILABLE
+    else None
+)
 
 ALL_WORLD_SIZES: list[int] = [1, 2, 3, 4, 5, 6, 7, 8]
 ALL_LSE_HEADS: list[int] = [1, 2, 3, 4, 7, 64, 128]
@@ -124,6 +137,7 @@ def _build_reduce_sender_from_owner_splits(
     return input_split_sizes_per_rank, dst_index_per_rank
 
 
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestGrpCollSymmUnit(TestCase):
     """Pure-CPU unit tests for grpcoll_symm POD descriptors, slot layouts,
     TransferPlan compiler, and GrpCollSymmHandle across ws = 1..8.
@@ -2342,6 +2356,7 @@ def _simulate_dist_attn_schedule(
     return None, sim
 
 
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
     """Pure-CPU credit, slot-sequence, and multi-rank dependency-DAG cycle simulator
     across ws = 1..8 and overlap_degree = 1..8.

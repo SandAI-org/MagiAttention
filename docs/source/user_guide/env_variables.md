@@ -215,7 +215,7 @@ Set this env variable to select the native kernel implementation for group colle
 
 - `0` (or empty): disable native group collective kernels.
 - `1`: enable the NVSHMEM/IPC native group collective implementation (`NativeGrpCollImpl.V1`).
-- `symm`: enable the intra-node NCCL symmetric-memory group collective implementation (`NativeGrpCollImpl.SYMM`; requires `NCCL >= 2.30.4` and `CUDA_DEVICE_MAX_CONNECTIONS > 1`).
+- `symm`: enable the intra-node NCCL symmetric-memory group collective implementation (`NativeGrpCollImpl.SYMM`; requires the `magi_attn_comm_symm` extension, which is built only with `NCCL >= 2.30.4`). Each symm buffer in use takes its own comm stream and group-reduce adds one shared reduce stream; `CUDA_DEVICE_MAX_CONNECTIONS` must exceed the number of these streams plus 1, so `1` is rejected and the default `8` covers all of them.
 
 Any unknown value raises `ValueError`.
 

@@ -12,7 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import importlib.util
 import os
+import subprocess
+import sys
+import textwrap
 import unittest
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -20,13 +25,13 @@ from pathlib import Path
 from unittest import TestCase
 
 import magi_attention
-import magi_attention.magi_attn_comm_symm as magi_attn_comm_symm
 from magi_attention import env
 from magi_attention.common import NativeGrpCollImpl
 from magi_attention.common.enum import NativeGrpCollImpl as EnumNativeGrpCollImpl
 from magi_attention.testing import parameterize
 from magi_attention.testing.utils import switch_env
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_GRPCOLL_ENV = "MAGI_ATTENTION_NATIVE_GRPCOLL"
 CUDA_MAX_CONNECTIONS_ENV = "CUDA_DEVICE_MAX_CONNECTIONS"
 DEBUG_WAIT_TIMEOUT_ENV = "MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS"
@@ -44,10 +49,77 @@ def _unset_env(name: str) -> Iterator[None]:
             os.environ[name] = prev
 
 
+class TestGrpCollSymmOptionalExtension(TestCase):
+    @parameterize("block_mode", ["sys_modules_none", "missing_spec"])
+    def test_grpcoll_mgr_imports_without_symm_extension_and_rejects_symm(
+        self,
+        block_mode: str,
+    ) -> None:
+        script = textwrap.dedent(
+            f"""
+            import importlib.machinery
+            import os
+            import sys
+
+            if {block_mode!r} == "sys_modules_none":
+                sys.modules["magi_attention.magi_attn_comm_symm"] = None
+            else:
+                _orig_find_spec = importlib.machinery.PathFinder.find_spec
+
+                def _filtered_find_spec(fullname, path=None, target=None):
+                    if fullname == "magi_attention.magi_attn_comm_symm":
+                        return None
+                    return _orig_find_spec(fullname, path, target)
+
+                importlib.machinery.PathFinder.find_spec = _filtered_find_spec
+
+            import magi_attention
+            from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
+
+            if {block_mode!r} == "missing_spec":
+                import tests.test_comm.test_grpcoll_symm_config
+                import tests.test_comm.test_grpcoll_symm_unit
+                import tests.test_distributed.test_comm.test_group_collective
+                import tests.test_distributed.test_comm.test_grpcoll_symm_context
+                import tests.test_distributed.test_comm.test_grpcoll_symm_sequence
+                import tests.test_distributed.test_comm.test_grpcoll_symm_signal_visibility
+
+            os.environ["MAGI_ATTENTION_NATIVE_GRPCOLL"] = "0"
+            grpcoll_buffer_mgr.initialize(None)
+
+            os.environ["MAGI_ATTENTION_NATIVE_GRPCOLL"] = "symm"
+            try:
+                grpcoll_buffer_mgr.initialize(None)
+            except RuntimeError as e:
+                assert "magi_attn_comm_symm" in str(e), e
+                assert isinstance(e.__cause__, ImportError), repr(e.__cause__)
+            else:
+                raise AssertionError("initialize accepted symm without its extension")
+            """
+        )
+        child_env = dict(os.environ)
+        child_env["PYTHONPATH"] = os.pathsep.join(
+            [str(REPO_ROOT), *filter(None, [child_env.get("PYTHONPATH")])]
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT,
+            env=child_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class TestGrpCollSymmConfig(TestCase):
     """Tests for magi_attn_comm_symm import, constants, NativeGrpCollImpl, and env parsers."""
 
     def test_extension_import_and_constants(self) -> None:
+        if importlib.util.find_spec("magi_attention.magi_attn_comm_symm") is None:
+            self.skipTest("magi_attn_comm_symm extension is not built")
+        magi_attn_comm_symm = importlib.import_module(
+            "magi_attention.magi_attn_comm_symm"
+        )
         assert magi_attention.__file__ is not None
         assert magi_attn_comm_symm.__file__ is not None
         self.assertEqual(

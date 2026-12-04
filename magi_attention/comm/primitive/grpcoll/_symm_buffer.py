@@ -14,26 +14,54 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import math
+import sys
 import weakref
-from typing import Any, Callable
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 import torch.distributed as dist
 
-import magi_attention.magi_attn_comm_symm as symm
 from magi_attention import env
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common.enum import GroupReduceOp
-from magi_attention.magi_attn_ext import KernelBarrier
 
 from ._config import GrpCollConfig
 from ._handle import GrpCollSymmHandle
+
+if TYPE_CHECKING:
+    import magi_attention.magi_attn_comm_symm as symm
+    from magi_attention.magi_attn_ext import KernelBarrier
+
+_SYMM_EXT_MODULE_NAME = "magi_attention.magi_attn_comm_symm"
+_UNSET = object()
+
+
+def load_symm_comm_extension() -> ModuleType:
+    # DEVIATION: dynamic module lookup via importlib for optional compiled extension
+    # Reason: setup.py skips building magi_attn_comm_symm when PyTorch NCCL < 2.30.4 or CUDA build is skipped
+    # Mitigation: target module is magi_attention.magi_attn_comm_symm (see TYPE_CHECKING import above)
+    cached = sys.modules.get(_SYMM_EXT_MODULE_NAME, _UNSET)
+    if isinstance(cached, ModuleType):
+        return cached
+    if cached is None or importlib.util.find_spec(_SYMM_EXT_MODULE_NAME) is None:
+        raise RuntimeError(
+            "The `magi_attn_comm_symm` extension module is not available."
+        ) from ModuleNotFoundError(
+            f"No module named {_SYMM_EXT_MODULE_NAME!r}",
+            name=_SYMM_EXT_MODULE_NAME,
+        )
+    return importlib.import_module(_SYMM_EXT_MODULE_NAME)
+
 
 __all__ = [
     "SymmEventWork",
     "GrpCollSymmCastResult",
     "SymmGrpCollBuffer",
+    "load_symm_comm_extension",
 ]
 
 
@@ -143,7 +171,8 @@ class SymmGrpCollBuffer:
         self._num_slots: int = int(num_slots)
         self._rank: int = int(ctx.group_rank)
         self._world_size: int = int(ctx.group_size)
-        self._buffer: symm.SymmBuffer = symm.SymmBuffer(
+        self._symm: Any = load_symm_comm_extension()
+        self._buffer: symm.SymmBuffer = self._symm.SymmBuffer(
             ctx, self._buf_idx, self._num_slots
         )
         self._plan_cache: dict[
@@ -262,7 +291,7 @@ class SymmGrpCollBuffer:
             dst_indices_per_rank,
             src_index_per_rank,
         ) = handle.snapshot_cast_routing_tables()
-        plan = symm.compile_group_cast_plan(
+        plan = self._symm.compile_group_cast_plan(
             rank=self._rank,
             world_size=self._world_size,
             input_split_sizes_per_rank=in_splits_per_rank,
@@ -310,7 +339,7 @@ class SymmGrpCollBuffer:
             dst_index_per_rank,
             src_indices_per_rank,
         ) = handle.snapshot_reduce_routing_tables()
-        plan = symm.compile_group_reduce_plan(
+        plan = self._symm.compile_group_reduce_plan(
             rank=self._rank,
             world_size=self._world_size,
             input_split_sizes_per_rank=in_splits_per_rank,
@@ -335,6 +364,7 @@ class SymmGrpCollBuffer:
             raise RuntimeError(
                 f"SymmGrpCollBuffer.group_cast requires 1..3 input groups, got {len(inputs)}"
             )
+        data_unit_bytes = int(load_symm_comm_extension().kDataUnitBytes)
         tbs: list[int] = []
         for idx, tensor in enumerate(inputs):
             if tensor.ndim < 2:
@@ -349,7 +379,7 @@ class SymmGrpCollBuffer:
                     f"got shape {tuple(tensor.shape)}"
                 )
             tb = trailing_elems * int(tensor.element_size())
-            if tb % symm.kDataUnitBytes != 0:
+            if tb % data_unit_bytes != 0:
                 raise RuntimeError(
                     f"input[{idx}] per-token byte size ({tb}) must be divisible by 16"
                 )
@@ -479,11 +509,12 @@ class SymmGrpCollBuffer:
                     "SymmGrpCollBuffer.group_reduce requires identical dtype and trailing shape across all input groups"
                 )
 
+        data_unit_bytes = int(self._symm.kDataUnitBytes)
         trailing_elems = math.prod(int(d) for d in in0.shape[1:])
         eff_comm_dtype = in0.dtype if comm_dtype is None else comm_dtype
         comm_elem_bytes = int(torch.empty((), dtype=eff_comm_dtype).element_size())
         comm_tb_single = trailing_elems * comm_elem_bytes
-        if comm_tb_single <= 0 or comm_tb_single % symm.kDataUnitBytes != 0:
+        if comm_tb_single <= 0 or comm_tb_single % data_unit_bytes != 0:
             raise RuntimeError(
                 f"comm_dtype ({eff_comm_dtype}) per-token byte size ({comm_tb_single}) must be divisible by 16"
             )
@@ -492,7 +523,7 @@ class SymmGrpCollBuffer:
         if outputs is not None and len(outputs) > 0:
             out_elem_bytes = int(outputs[0].element_size())
             out_tb_single = trailing_elems * out_elem_bytes
-            if out_tb_single <= 0 or out_tb_single % symm.kDataUnitBytes != 0:
+            if out_tb_single <= 0 or out_tb_single % data_unit_bytes != 0:
                 raise RuntimeError(
                     f"output per-token byte size ({out_tb_single}) must be divisible by 16"
                 )

@@ -149,7 +149,7 @@ This progress may take around 10~20 minutes and occupies `90%` of CPU resources 
 :::{note}
 We have several [environment variables](https://SandAI-org.github.io/MagiAttention/docs/main/user_guide/env_variables.html#for-build) to fine-grained control the installation progress, especially for CUDA extension modules building.
 
-Building CUDA extensions (`MAGI_ATTENTION_SKIP_CUDA_BUILD=0`) compiles `magi_attn_comm_symm`, which requires PyTorch built with `NCCL >= 2.30.4`, a matching runtime `libnccl.so.2`, and `<nccl.h>` plus `<nccl_device/core.h>` in the corresponding `include` directory. Setting `MAGI_ATTENTION_SKIP_MAGI_ATTN_COMM_BUILD=1` skips `magi_attn_comm` only; `magi_attn_comm_symm` continues to build unless `MAGI_ATTENTION_SKIP_CUDA_BUILD=1`.
+Building CUDA extensions (`MAGI_ATTENTION_SKIP_CUDA_BUILD=0`) compiles `magi_attn_comm_symm`, the extension behind `MAGI_ATTENTION_NATIVE_GRPCOLL=symm`. It requires PyTorch built with `NCCL >= 2.30.4` and `<nccl.h>` plus `<nccl_device/core.h>` in the corresponding `include` directory. At runtime, `libnccl.so.2` must be the build-time version or newer. When PyTorch's NCCL is older than 2.30.4, the build skips `magi_attn_comm_symm` and prints a message; the other extensions and the `0`/`1` settings of `MAGI_ATTENTION_NATIVE_GRPCOLL` still work. Setting `MAGI_ATTENTION_SKIP_MAGI_ATTN_COMM_BUILD=1` skips `magi_attn_comm` only; `magi_attn_comm_symm` continues to build unless `MAGI_ATTENTION_SKIP_CUDA_BUILD=1`.
 :::
 
 * pip install command for Hopper:

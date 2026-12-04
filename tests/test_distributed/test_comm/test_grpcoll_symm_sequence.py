@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
+import unittest
 from typing import Any
 
 import torch
@@ -57,8 +59,12 @@ from magi_attention.testing.utils import switch_env
 from magi_attention.utils import make_attn_mask_from_ffa_args
 
 ALL_OVERLAP_DEGREES: tuple[int, ...] = (1, 2, 3, 4, 5, 6, 7, 8)
+SYMM_GRPCOLL_AVAILABLE = (
+    importlib.util.find_spec("magi_attention.magi_attn_comm_symm") is not None
+)
 
 
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
     """End-to-end distributed attention sequence suite for the symmetric group-collective backend."""
 

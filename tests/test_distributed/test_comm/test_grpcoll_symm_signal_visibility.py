@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import importlib.util
+import unittest
+from typing import Any
+
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests
 
-import magi_attention.magi_attn_comm_symm as symm
 from magi_attention.testing.dist_common import (
     DistTestBase,
     skip_if_world_size_filtered,
@@ -26,6 +30,15 @@ from magi_attention.testing.dist_common import (
 from magi_attention.testing.grpcoll_symm_cases import (
     LoopbackTcpStoreMixin,
     extract_nccl_comm_ptr,
+)
+
+SYMM_GRPCOLL_AVAILABLE = (
+    importlib.util.find_spec("magi_attention.magi_attn_comm_symm") is not None
+)
+symm: Any = (
+    importlib.import_module("magi_attention.magi_attn_comm_symm")
+    if SYMM_GRPCOLL_AVAILABLE
+    else None
 )
 
 NUM_EPOCHS = 4000
@@ -118,6 +131,7 @@ extern "C" __global__ void verify_slot_kernel(
 """
 
 
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
     """End-to-end 2-batch CE push + WAIT_VALUE_64 + BARRIER(SYS) + default-stream release_slot visibility gate."""
 
