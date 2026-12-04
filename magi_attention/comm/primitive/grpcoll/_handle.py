@@ -404,3 +404,65 @@ class GrpCollSymmHandle(GrpCollHandle):
             [list(srcs) for srcs in src_snap],
             [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
         )
+
+    def _cast_sender_targets(self, rank: int) -> set[int]:
+        ws = self.world_size
+        if rank < 0 or rank >= ws:
+            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
+        in_snap, _, dst_snap, _ = self._route_snapshot
+        in_splits = in_snap[rank]
+        dst_lists = dst_snap[rank]
+        if len(in_splits) != len(dst_lists):
+            raise ValueError(
+                f"input_split_sizes_per_rank[{rank}] and dst_indices_per_rank[{rank}] "
+                "must have equal length"
+            )
+        canon_dsts = _canonicalize_peer_sets(dst_lists, ws)
+        if canon_dsts is None:
+            raise ValueError(
+                f"dst_indices_per_rank[{rank}] contains out-of-range or duplicate rank"
+            )
+        targets: set[int] = set()
+        for sz, dsts in zip(in_splits, canon_dsts):
+            if sz < 0:
+                raise ValueError(f"input_split_size must be >= 0, got {sz}")
+            if sz > 0:
+                targets.update(dsts)
+        return targets
+
+    def _cast_receiver_sources(self, rank: int) -> set[int]:
+        ws = self.world_size
+        if rank < 0 or rank >= ws:
+            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
+        _, out_snap, _, src_snap = self._route_snapshot
+        canon_out = _canonicalize_indexed_splits(out_snap[rank], src_snap[rank], ws)
+        if canon_out is None:
+            raise ValueError(
+                f"Invalid output_split_sizes_per_rank[{rank}] or src_index_per_rank[{rank}]"
+            )
+        out_splits, src_list = canon_out
+        return {src for sz, src in zip(out_splits, src_list) if sz > 0}
+
+    def cast_notify_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` writes to during ``group_cast``."""
+        return tuple(sorted(d for d in self._cast_sender_targets(rank) if d != rank))
+
+    def cast_wait_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` waits on during ``group_cast``."""
+        return tuple(sorted(s for s in self._cast_receiver_sources(rank) if s != rank))
+
+    def reduce_notify_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` writes to during transposed ``group_reduce``."""
+        return self.cast_wait_ranks(rank)
+
+    def reduce_wait_ranks(self, rank: int) -> tuple[int, ...]:
+        """Return sorted remote peer ranks that ``rank`` waits on during transposed ``group_reduce``."""
+        return self.cast_notify_ranks(rank)
+
+    def has_self_target(self, rank: int) -> bool:
+        """Return whether ``rank`` sends a non-empty ``group_cast`` split to itself."""
+        return rank in self._cast_sender_targets(rank)
+
+    def has_self_source(self, rank: int) -> bool:
+        """Return whether ``rank`` receives a non-empty ``group_cast`` split from itself."""
+        return rank in self._cast_receiver_sources(rank)
