@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+import importlib.util
+import unittest
+from typing import Any
+
 import torch
 import torch.distributed as dist
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests
 
-import magi_attention.magi_attn_comm_symm as symm
 from magi_attention.testing.dist_common import (
     DistTestBase,
     skip_if_world_size_filtered,
@@ -29,7 +33,17 @@ from magi_attention.testing.grpcoll_symm_cases import (
 )
 from magi_attention.testing.utils import switch_env
 
+SYMM_GRPCOLL_AVAILABLE = (
+    importlib.util.find_spec("magi_attention.magi_attn_comm_symm") is not None
+)
+symm: Any = (
+    importlib.import_module("magi_attention.magi_attn_comm_symm")
+    if SYMM_GRPCOLL_AVAILABLE
+    else None
+)
 
+
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
     """Distributed validation of SymmContext, SymmWindow, DeviceStreamPool, EventPool, and driver checks."""
 
@@ -73,6 +87,12 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
 
         with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "1"):
             with self.assertRaisesRegex(RuntimeError, "CUDA_DEVICE_MAX_CONNECTIONS=1"):
+                symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
+
+        with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "2"):
+            with self.assertRaisesRegex(
+                RuntimeError, r"must exceed active_device_symm_streams \+ 1 \(2\)"
+            ):
                 symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
 
         with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "0"):
@@ -301,7 +321,15 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             dup_pg = dist.new_group(ranks=list(range(ws)), pg_options=nb_opts)
             assert dup_pg is not None
             dup_comm_ptr = extract_nccl_comm_ptr(dup_pg)
-            ctx_dup = symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
+            # All 5 device pool streams are already allocated (active_streams == 5);
+            # max_connections=6 must be rejected while max_connections=7 must succeed.
+            with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "6"):
+                with self.assertRaisesRegex(
+                    RuntimeError, r"must exceed active_device_symm_streams \+ 1 \(6\)"
+                ):
+                    symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
+            with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "7"):
+                ctx_dup = symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
             self.assertEqual(ctx_dup.bound_group_ranks(), group_ranks)
             self.assertEqual(ctx_dup.ensure_data_window(0, 32 * 1024), 32 * 1024)
             ctx_dup.close()
@@ -343,6 +371,22 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
         self.assertTrue(ctx.is_closed)
         with self.assertRaisesRegex(RuntimeError, "closed"):
             ctx.local_workspace_ptr()
+
+        if ws >= 2:
+            rebind_pg = dist.new_group(ranks=[0])
+            if rank == 0:
+                assert rebind_pg is not None
+                rebind_ctx = symm.SymmContext(
+                    extract_nccl_comm_ptr(rebind_pg), 0, 1, [0], dev
+                )
+                self.assertEqual(rebind_ctx.bound_group_ranks(), [0])
+                rebind_ctx.close()
+            dist.barrier(self.process_group, device_ids=[dev])
+            if (
+                rebind_pg is not None
+                and rebind_pg is not dist.GroupMember.NON_GROUP_MEMBER
+            ):
+                dist.destroy_process_group(rebind_pg)
 
         if rank == 0:
             print(

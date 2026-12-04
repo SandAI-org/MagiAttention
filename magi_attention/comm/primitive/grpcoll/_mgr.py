@@ -16,19 +16,21 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
-from typing import Any, Union
+from typing import TYPE_CHECKING, Any, Union
 
 import torch
 import torch.distributed as dist
 
-import magi_attention.magi_attn_comm_symm as symm
 from magi_attention import env
 from magi_attention.common.enum import GrpCollBufferName, NativeGrpCollImpl
 from magi_attention.utils.metaclass import SingletonMeta
 
 from ._buffer import GrpCollBuffer
 from ._config import GrpCollConfig
-from ._symm_buffer import SymmGrpCollBuffer
+from ._symm_buffer import SymmGrpCollBuffer, load_symm_comm_extension
+
+if TYPE_CHECKING:
+    import magi_attention.magi_attn_comm_symm as symm
 
 __all__ = ["grpcoll_buffer_mgr"]
 
@@ -80,6 +82,10 @@ def _ensure_v1_comm_extension_loaded() -> None:
     importlib.import_module("magi_attention.magi_attn_comm.grpcoll")
 
 
+def _ensure_symm_comm_extension_loaded() -> None:
+    load_symm_comm_extension()
+
+
 class GrpCollBufferMgr(metaclass=SingletonMeta):
     """
     A singleton class to manage GrpCollBuffer and SymmGrpCollBuffer instances by
@@ -105,8 +111,11 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         Initialize the manager with the ProcessGroup and Configuration
         that will be used for lazily created buffers.
         """
-        if env.comm.native_grpcoll_impl() == NativeGrpCollImpl.V1:
+        impl = env.comm.native_grpcoll_impl()
+        if impl == NativeGrpCollImpl.V1:
             _ensure_v1_comm_extension_loaded()
+        elif impl == NativeGrpCollImpl.SYMM:
+            _ensure_symm_comm_extension_loaded()
 
         buffer_args = config.to_buffer_args()
         buffer_args.update(kwargs)
@@ -119,6 +128,7 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         if ctx is not None and not ctx.is_closed:
             return ctx
 
+        symm_ext = load_symm_comm_extension()
         dev = torch.cuda.current_device()
         dist.barrier(group, device_ids=[dev])
         backend = group._get_backend(torch.device("cuda", dev))
@@ -128,7 +138,7 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
                 "ProcessGroupNCCL._comm_ptr() returned 0 after device barrier"
             )
         group_ranks = dist.get_process_group_ranks(group)
-        ctx = symm.SymmContext(
+        ctx = symm_ext.SymmContext(
             comm_ptr,
             dist.get_rank(group),
             dist.get_world_size(group),

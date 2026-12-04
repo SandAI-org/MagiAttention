@@ -78,6 +78,21 @@ int read_cuda_device_max_connections() {
   return static_cast<int>(parsed_val);
 }
 
+namespace {
+
+void check_connection_headroom(int next_active) {
+  const int max_connections = read_cuda_device_max_connections();
+  SYMM_HOST_ASSERT(
+      max_connections > 1,
+      "CUDA_DEVICE_MAX_CONNECTIONS=1 is unsupported by grpcoll_symm because stream memop waits deadlock "
+      "single-connection hardware queues");
+  SYMM_HOST_ASSERT(
+      max_connections > next_active + 1,
+      "CUDA_DEVICE_MAX_CONNECTIONS (" + std::to_string(max_connections) + ") must exceed active_device_symm_streams + 1 (" + std::to_string(next_active + 1) + ")");
+}
+
+} // namespace
+
 PooledCudaEvent::PooledCudaEvent(PooledCudaEvent&& other) noexcept
     : event_(std::exchange(other.event_, nullptr)),
       device_id_(std::exchange(other.device_id_, -1)),
@@ -237,14 +252,7 @@ void DeviceStreamPool::validate_group(const std::vector<int>& group_ranks) const
   std::lock_guard<std::mutex> lock(mutex_);
   SYMM_HOST_ASSERT(!group_ranks.empty() && group_ranks.size() <= static_cast<size_t>(kMaxLsaRanks), "group_ranks size must be within [1, kMaxLsaRanks]");
 
-  const int max_connections = read_cuda_device_max_connections();
-  SYMM_HOST_ASSERT(
-      max_connections > 1,
-      "CUDA_DEVICE_MAX_CONNECTIONS=1 is unsupported by grpcoll_symm because stream memop waits deadlock "
-      "single-connection hardware queues");
-  SYMM_HOST_ASSERT(
-      max_connections > active_streams_ + 1,
-      "CUDA_DEVICE_MAX_CONNECTIONS (" + std::to_string(max_connections) + ") must exceed active_device_symm_streams + 1 (" + std::to_string(active_streams_ + 1) + ")");
+  check_connection_headroom(std::max(active_streams_, 1));
 
   if (bound_group_ranks_.has_value()) {
     SYMM_HOST_ASSERT(
@@ -263,6 +271,14 @@ void DeviceStreamPool::bind_group(const std::vector<int>& group_ranks) {
             ": all SymmContext instances sharing a device stream pool must have identical group_ranks");
   } else {
     bound_group_ranks_ = group_ranks;
+  }
+  ++bound_contexts_;
+}
+
+void DeviceStreamPool::unbind_group() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (bound_contexts_ > 0 && --bound_contexts_ == 0) {
+    bound_group_ranks_.reset();
   }
 }
 
@@ -297,12 +313,8 @@ at::cuda::CUDAStream DeviceStreamPool::comm_stream(int buf_idx) {
   std::lock_guard<std::mutex> lock(mutex_);
   auto& slot = comm_streams_[static_cast<size_t>(buf_idx)];
   if (!slot.has_value()) {
-    const int max_connections = read_cuda_device_max_connections();
     const int next_active = active_streams_ + 1;
-    SYMM_HOST_ASSERT(
-        max_connections > 1 && max_connections > next_active + 1,
-        "CUDA_DEVICE_MAX_CONNECTIONS (" + std::to_string(max_connections) + ") must be > 1 and exceed active_device_symm_streams + 1 (" +
-            std::to_string(next_active + 1) + ")");
+    check_connection_headroom(next_active);
 
     at::cuda::CUDAStream stream = acquire_unique_pool_stream_locked();
     slot.emplace(stream);
@@ -314,12 +326,8 @@ at::cuda::CUDAStream DeviceStreamPool::comm_stream(int buf_idx) {
 at::cuda::CUDAStream DeviceStreamPool::reduce_stream() {
   std::lock_guard<std::mutex> lock(mutex_);
   if (!reduce_stream_.has_value()) {
-    const int max_connections = read_cuda_device_max_connections();
     const int next_active = active_streams_ + 1;
-    SYMM_HOST_ASSERT(
-        max_connections > 1 && max_connections > next_active + 1,
-        "CUDA_DEVICE_MAX_CONNECTIONS (" + std::to_string(max_connections) + ") must be > 1 and exceed active_device_symm_streams + 1 (" +
-            std::to_string(next_active + 1) + ")");
+    check_connection_headroom(next_active);
 
     at::cuda::CUDAStream stream = acquire_unique_pool_stream_locked();
     reduce_stream_.emplace(stream);
@@ -597,9 +605,9 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
   int runtime_nccl_ver = 0;
   NCCL_CHECK(ncclGetVersion(&runtime_nccl_ver));
   SYMM_HOST_ASSERT(
-      runtime_nccl_ver == NCCL_VERSION_CODE,
+      runtime_nccl_ver >= NCCL_VERSION_CODE,
       "Runtime libnccl.so.2 version (" + std::to_string(runtime_nccl_ver) +
-          ") does not match compile-time "
+          ") is older than compile-time "
           "NCCL_VERSION_CODE (" +
           std::to_string(NCCL_VERSION_CODE) + ")");
 
@@ -677,6 +685,7 @@ void SymmContext::close_impl(bool from_dtor) {
   if (workspace_window_.is_registered()) {
     workspace_window_.deregister();
   }
+  DeviceStreamPool::instance(device_id_).unbind_group();
   retired_epoch_.fill(0);
   retired_num_slots_.fill(0);
   buffer_attached_.fill(false);

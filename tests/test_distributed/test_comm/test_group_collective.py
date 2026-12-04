@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import contextlib
+import importlib
 import importlib.util
+import unittest
 from functools import partial
 from typing import Any
 
@@ -23,7 +25,6 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests
 
-import magi_attention.magi_attn_comm_symm as symm
 from magi_attention.api.functools import pad_at_dim
 from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.primitive.grpcoll._a2av_grpcoll_impl import (
@@ -63,6 +64,15 @@ from magi_attention.testing.grpcoll_symm_cases import (
 from magi_attention.testing.precision import assert_close
 from magi_attention.testing.utils import switch_env, switch_envvar_context
 from magi_attention.utils import wrap_to_list
+
+SYMM_GRPCOLL_AVAILABLE = (
+    importlib.util.find_spec("magi_attention.magi_attn_comm_symm") is not None
+)
+symm: Any = (
+    importlib.import_module("magi_attention.magi_attn_comm_symm")
+    if SYMM_GRPCOLL_AVAILABLE
+    else None
+)
 
 
 class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
@@ -1626,6 +1636,7 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
                 raise ValueError(f"Invalid handle type: {type(handle)}")
 
 
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
     """Comprehensive ws = 1..8 symmetric-memory group_cast test suite."""
 
@@ -3227,6 +3238,7 @@ class TestSymmGroupCastWs8(TestSymmGroupCastBase):
         self._execute_full_symm_cast_suite()
 
 
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
 class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
     """Comprehensive ws = 1..8 symmetric-memory dual-stream group_reduce test suite."""
 

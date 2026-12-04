@@ -115,12 +115,13 @@ class DeviceStreamPool {
   DeviceStreamPool(const DeviceStreamPool&) = delete;
   DeviceStreamPool& operator=(const DeviceStreamPool&) = delete;
 
-  // Validates CUDA_DEVICE_MAX_CONNECTIONS (> 1 and > active_symm_streams + 1) and checks
+  // Validates CUDA_DEVICE_MAX_CONNECTIONS (> 1 and > max(active_symm_streams, 1) + 1) and checks
   // group_ranks compatibility without mutating bound state if subsequent registration fails.
   void validate_group(const std::vector<int>& group_ranks) const;
 
   // Latches group_ranks on first successful SymmContext registration (or verifies exact match).
   void bind_group(const std::vector<int>& group_ranks);
+  void unbind_group() noexcept;
 
   at::cuda::CUDAStream comm_stream(int buf_idx);
   at::cuda::CUDAStream reduce_stream();
@@ -161,6 +162,7 @@ class DeviceStreamPool {
   std::optional<at::cuda::CUDAStream> reduce_stream_{};
   int active_streams_ = 0;
   std::optional<std::vector<int>> bound_group_ranks_{};
+  int bound_contexts_ = 0;
   std::shared_ptr<EventPool> event_pool_;
 };
 
