@@ -28,8 +28,10 @@ from magi_attention.common.range_merge import merge_ranges
 from magi_attention.env.general import is_profile_mode_enable, is_sanity_check_enable
 from magi_attention.kernel.triton.attn_correction import (
     PackedAttnLayout,
+    PackedAttnPartition,
     correct_out_lse_kernel,
     correct_packed_out_lse_,
+    correct_partitioned_out_lse_,
 )
 from magi_attention.meta.collection.calc_meta import check_fa4_installation
 from magi_attention.utils import nvtx
@@ -402,6 +404,7 @@ def correct_attn_out_lse(
     inplace: bool = False,
     *,
     packed_layout: PackedAttnLayout | None = None,
+    packed_partition: PackedAttnPartition | None = None,
     logit_bias: torch.Tensor | None = None,
     update_lse: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -421,6 +424,9 @@ def correct_attn_out_lse(
             Unmapped rows and the suffix keep their first partial. Packed
             correction leaves backward to the caller. Combined LSE is FP32,
             and writing it in place requires FP32 ``lse1``.
+        packed_partition (PackedAttnPartition, optional):
+            additional packed partial and its row mappings for a fused
+            three-way correction. Requires ``packed_layout``.
         logit_bias (torch.Tensor, optional):
             per-query-head bias for the packed partial's logits.
         update_lse (bool, optional):
@@ -445,21 +451,34 @@ def correct_attn_out_lse(
             output_lse = lse1.detach().to(
                 dtype=torch.float32, memory_format=torch.contiguous_format, copy=True
             )
-        correct_packed_out_lse_(
-            output,
-            output_lse,
-            out2,
-            lse2,
-            packed_layout,
-            logit_bias.detach().float().contiguous()
-            if logit_bias is not None
-            else None,
-            update_lse=update_lse,
-        )
+        bias = None if logit_bias is None else logit_bias.detach().float().contiguous()
+        if packed_partition is None:
+            correct_packed_out_lse_(
+                output,
+                output_lse,
+                out2,
+                lse2,
+                packed_layout,
+                bias,
+                update_lse=update_lse,
+            )
+        else:
+            correct_partitioned_out_lse_(
+                output,
+                output_lse,
+                out2,
+                lse2,
+                packed_layout,
+                packed_partition,
+                bias,
+                update_lse=update_lse,
+            )
 
         return output, output_lse
     if logit_bias is not None:
         raise ValueError("logit_bias requires a packed attention layout")
+    if packed_partition is not None:
+        raise ValueError("packed_partition requires a packed attention layout")
     if not update_lse:
         raise ValueError("update_lse=False requires a packed attention layout")
 
