@@ -1225,6 +1225,68 @@ def mma_16816(
 
 
 @dsl_user_op
+def mma_16816_fp16_acc(
+    a: Tuple[Int32, Int32, Int32, Int32],
+    b0: Int32,
+    b1: Int32,
+    c: Tuple[Int32, Int32],
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Int32, Int32]:
+    """FP16 MMA with C and D each packed in two registers."""
+    res = _asm(
+        llvm.StructType.get_literal([T.i32()] * 2),
+        [Int32(x).ir_value(loc=loc, ip=ip) for x in (*a, b0, b1, *c)],
+        "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+        "{$0, $1}, {$2, $3, $4, $5}, {$6, $7}, {$8, $9};",
+        "=r,=r,r,r,r,r,r,r,0,1",
+        False,
+        loc,
+        ip,
+    )
+    return Int32(llvm.extractvalue(T.i32(), res, [0])), Int32(
+        llvm.extractvalue(T.i32(), res, [1])
+    )
+
+
+@dsl_user_op
+def bf16x2_to_f16x2(value: Int32, *, loc=None, ip=None) -> Int32:
+    """Convert a packed BF16 pair to FP16 in the same order."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [Int32(value).ir_value(loc=loc, ip=ip)],
+            "{ .reg .b16 lo, hi; .reg .f32 lo32, hi32; "
+            "mov.b32 {lo, hi}, $1; cvt.f32.bf16 lo32, lo; "
+            "cvt.f32.bf16 hi32, hi; cvt.rn.f16x2.f32 $0, hi32, lo32; }",
+            "=r,r",
+            False,
+            loc,
+            ip,
+        )
+    )
+
+
+@dsl_user_op
+def unpack_f16x2(value: Int32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
+    """Return the low and high FP16 values as FP32 scalars."""
+    res = _asm(
+        llvm.StructType.get_literal([T.f32()] * 2),
+        [Int32(value).ir_value(loc=loc, ip=ip)],
+        "{ .reg .b16 lo, hi; mov.b32 {lo, hi}, $2; "
+        "cvt.f32.f16 $0, lo; cvt.f32.f16 $1, hi; }",
+        "=f,=f,r",
+        False,
+        loc,
+        ip,
+    )
+    return Float32(llvm.extractvalue(T.f32(), res, [0])), Float32(
+        llvm.extractvalue(T.f32(), res, [1])
+    )
+
+
+@dsl_user_op
 def cvt_pack(ab_type: str, lo: Float32, hi: Float32, *, loc=None, ip=None) -> Int32:
     """Two f32 -> one packed 16-bit pair, ``lo`` in the low half."""
     return Int32(
