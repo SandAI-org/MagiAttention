@@ -23,6 +23,7 @@ from magi_attention.functional.topk_indexer import (
     VarlenTopKLayout,
     fused_score_topk,
     select_topk,
+    upload_table_to_device,
     varlen_exclusion_bitmap,
     varlen_fused_score_topk,
 )
@@ -273,7 +274,7 @@ class TestTopKIndexer(unittest.TestCase):
         bitmap = varlen_exclusion_bitmap(
             plan,
             torch.cat(excluded),
-            torch.tensor(interval_offsets, dtype=torch.int32, device=query.device),
+            upload_table_to_device(interval_offsets, query.device),
         )
         actual_ids, actual_scores = varlen_fused_score_topk(query, key, bitmap, plan)
         assert_equal(actual_ids, torch.cat(expected_ids))
