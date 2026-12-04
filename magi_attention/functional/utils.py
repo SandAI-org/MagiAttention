@@ -403,6 +403,7 @@ def correct_attn_out_lse(
     *,
     packed_layout: PackedAttnLayout | None = None,
     logit_bias: torch.Tensor | None = None,
+    update_lse: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Corrects the attention result given all of the partial out and lse
@@ -418,10 +419,14 @@ def correct_attn_out_lse(
         packed_layout (PackedAttnLayout, optional):
             maps a prefix of ``out1`` to the packed query rows of ``out2``.
             Unmapped rows and the suffix keep their first partial. Packed
-            correction returns FP32 LSE and leaves backward to the caller.
-            In-place packed correction requires FP32 ``lse1``.
+            correction leaves backward to the caller. Combined LSE is FP32,
+            and writing it in place requires FP32 ``lse1``.
         logit_bias (torch.Tensor, optional):
             per-query-head bias for the packed partial's logits.
+        update_lse (bool, optional):
+            whether to write the combined LSE. With a packed layout, setting
+            this to ``False`` computes only the corrected output and returns
+            ``lse1`` unchanged. Defaults to ``True``.
 
     Returns:
         tuple[torch.Tensor, torch.Tensor]: the corrected out and lse
@@ -432,16 +437,14 @@ def correct_attn_out_lse(
     """
 
     if packed_layout is not None:
-        if inplace and lse1.dtype != torch.float32:
+        if update_lse and inplace and lse1.dtype != torch.float32:
             raise ValueError("In-place packed attention correction requires FP32 lse1")
         output = out1 if inplace else out1.detach().clone()
-        output_lse = (
-            lse1
-            if inplace
-            else lse1.detach().to(
+        output_lse = lse1
+        if update_lse and not inplace:
+            output_lse = lse1.detach().to(
                 dtype=torch.float32, memory_format=torch.contiguous_format, copy=True
             )
-        )
         correct_packed_out_lse_(
             output,
             output_lse,
@@ -451,10 +454,14 @@ def correct_attn_out_lse(
             logit_bias.detach().float().contiguous()
             if logit_bias is not None
             else None,
+            update_lse=update_lse,
         )
+
         return output, output_lse
     if logit_bias is not None:
         raise ValueError("logit_bias requires a packed attention layout")
+    if not update_lse:
+        raise ValueError("update_lse=False requires a packed attention layout")
 
     # ---   calculate meta   --- #
 

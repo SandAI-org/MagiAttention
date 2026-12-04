@@ -13,8 +13,6 @@
 # limitations under the License.
 
 
-from magi_attention.kernel.triton.attn_correction import PackedAttnLayout
-
 from .dispatch import dispatch_func, undispatch_func
 from .dist_attn import dist_attn_func
 from .fa4 import ffa_fa4_func
@@ -31,7 +29,6 @@ from .utils import (
 )
 
 __all__ = [
-    "PackedAttnLayout",
     "flex_flash_attn_func",
     "flex_flash_attn_range_bwd",
     "ffa_fa4_func",

@@ -17,8 +17,11 @@ import unittest
 
 import torch
 
-from magi_attention.functional import PackedAttnLayout, correct_attn_out_lse
-from magi_attention.kernel.triton.attn_correction import pack_output_gradients
+from magi_attention.functional import correct_attn_out_lse
+from magi_attention.kernel.triton.attn_correction import (
+    PackedAttnLayout,
+    pack_output_gradients,
+)
 from magi_attention.testing import assert_close, assert_equal
 
 
@@ -71,6 +74,23 @@ class TestPackedAttnCorrection(unittest.TestCase):
             if not inplace:
                 assert_equal(seq_out, out)
                 assert_equal(seq_lse, lse)
+
+            seq_out, seq_lse = out.clone(), lse.clone()
+            actual_out, actual_lse = correct_attn_out_lse(
+                seq_out,
+                seq_lse,
+                packed_out,
+                packed_lse,
+                inplace=inplace,
+                packed_layout=layout,
+                logit_bias=bias,
+                update_lse=False,
+            )
+            self.assertEqual(actual_out is seq_out, inplace)
+            self.assertIs(actual_lse, seq_lse)
+            assert_equal(actual_lse, lse)
+            assert_close(actual_out[tokens], ref_out, atol=1e-6, rtol=1e-6)
+            assert_equal(actual_out[[1, 4]], out[[1, 4]])
 
     def test_repack_final_rows(self) -> None:
         out = torch.arange(128, device="cuda", dtype=torch.float32).view(4, 4, 8)
