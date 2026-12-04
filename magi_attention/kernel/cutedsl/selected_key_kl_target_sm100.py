@@ -1216,19 +1216,37 @@ _COMPILED: dict[tuple[int, int, int, bool, bool, bool], JitCompiledFunction] = {
 
 
 def supports_selected_key_kl_target_sm100(
-    q_cluster: torch.Tensor, k: torch.Tensor, idx: torch.Tensor
+    q_cluster: torch.Tensor,
+    k: torch.Tensor,
+    idx: torch.Tensor,
+    *,
+    row_offsets: torch.Tensor | None = None,
 ) -> bool:
-    """Check architecture, BF16 layout, and the query tile size for dense indices."""
+    """Check architecture, BF16 feature layout, and index row metadata."""
     if not (q_cluster.is_cuda and k.is_cuda and idx.is_cuda) or not is_blackwell(
         q_cluster.device
     ):
         return False
     if q_cluster.dtype != torch.bfloat16 or k.dtype != torch.bfloat16:
         return False
-    if q_cluster.dim() != 4 or k.dim() != 3 or idx.dim() != 3:
+    if q_cluster.ndim != 4 or k.ndim != 3:
         return False
     C, M, H, D = q_cluster.shape
-    G = idx.shape[1]
+    if row_offsets is None:
+        if idx.ndim != 3 or idx.shape[0] != C:
+            return False
+        G = idx.shape[1]
+    else:
+        G = k.shape[1]
+        if (
+            idx.ndim != 1
+            or not idx.is_contiguous()
+            or row_offsets.shape != (C * G + 1,)
+            or row_offsets.device != q_cluster.device
+            or row_offsets.dtype != torch.int32
+            or not row_offsets.is_contiguous()
+        ):
+            return False
     if D != 128 or k.shape[2] != 128 or q_cluster.stride(-1) != 1:
         return False
     if G <= 0 or H % G or k.shape[1] != G:
