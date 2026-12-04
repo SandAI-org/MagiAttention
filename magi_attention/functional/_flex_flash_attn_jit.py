@@ -24,20 +24,15 @@ import torch
 from magi_attention.common.jit import env as jit_env
 from magi_attention.common.jit.core import JitSpec, gen_jit_spec
 from magi_attention.common.jit.utils import write_if_different
+from magi_attention.env.build import is_no_build_cache
 
 logger = logging.getLogger(__name__)
-
-# Native backward gained a dLSE argument and a new Flash_bwd_params layout.
-_BWD_ABI_VERSION = 2
-
 
 _DTYPE_TO_CUTLASS = {
     torch.float16: "cutlass::half_t",
     torch.bfloat16: "cutlass::bfloat16_t",
     torch.float32: "float",
 }
-
-from magi_attention.env.build import is_no_build_cache  # noqa: E402
 
 no_build_cache = is_no_build_cache()
 
@@ -168,7 +163,7 @@ def get_ffa_uri(
     direction: str,
     head_dim: int,
     compute_dtype: torch.dtype,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype | None,
     softcap: bool,
     disable_atomic_reduction: bool,
     disable_dq_atomic_reduction: bool,
@@ -191,10 +186,11 @@ def get_ffa_uri(
     def _dtype_name(dt: torch.dtype) -> str:
         return str(dt).split(".")[-1]
 
+    # Every native backward binary accepts an optional dLSE tensor.
     return (
         f"flex_flash_attn_sm_{arch_sm_num}_"
         f"{direction}_"
-        f"{f'abi{_BWD_ABI_VERSION}_' if direction == 'bwd' else ''}"
+        f"{'dlse_' if direction == 'bwd' else ''}"
         f"{head_dim}hd_"
         f"compute_{_dtype_name(compute_dtype)}"
         f"{f'_out_{_dtype_name(output_dtype)}' if output_dtype is not None else ''}"
@@ -744,7 +740,8 @@ def get_ffa_jit_spec(
     )
 
     def extra_objects_cb():
-        common_uri = f"{head_dim}hd_common_abi{_BWD_ABI_VERSION}"
+        # Shared objects include the dLSE-aware backward preprocessor.
+        common_uri = f"{head_dim}hd_common_dlse"
         common_spec = gen_jit_spec(
             name=common_uri,
             sources=[str(x) for x in common_sources],
@@ -801,7 +798,7 @@ def get_ffa_jit_mod(
     direction: Literal["fwd", "bwd"],
     head_dim: int,
     compute_dtype: torch.dtype,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype | None,
     softcap: bool,
     disable_atomic_reduction: bool,
     disable_dq_atomic_reduction: bool,

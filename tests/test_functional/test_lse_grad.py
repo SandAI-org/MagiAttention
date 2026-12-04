@@ -33,7 +33,6 @@ class TestNativeFFABackwardCache(unittest.TestCase):
             arch_sm_num="90",
             head_dim=64,
             compute_dtype=torch.bfloat16,
-            output_dtype=torch.bfloat16,
             softcap=False,
             disable_atomic_reduction=True,
             disable_dq_atomic_reduction=False,
@@ -53,12 +52,17 @@ class TestNativeFFABackwardCache(unittest.TestCase):
         )
 
         self.assertEqual(
-            artifact_name(direction="fwd"),
+            artifact_name(direction="fwd", output_dtype=torch.bfloat16),
             "flex_flash_attn_sm_90_fwd_64hd_compute_bfloat16_out_bfloat16",
         )
         self.assertEqual(
-            artifact_name(direction="bwd"),
-            "flex_flash_attn_sm_90_bwd_abi2_64hd_compute_bfloat16_out_bfloat16",
+            artifact_name(
+                direction="bwd",
+                output_dtype=None,
+                dq_dtype=torch.bfloat16,
+                dkv_dtype=torch.bfloat16,
+            ),
+            "flex_flash_attn_sm_90_bwd_dlse_64hd_compute_bfloat16_dq_bfloat16_dkv_bfloat16",
         )
 
 
