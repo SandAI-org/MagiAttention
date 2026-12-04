@@ -289,7 +289,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=attn_type_map,
             total_seqlen_q=int(q_global.size(0)),
             total_seqlen_k=int(k_global.size(0)),
             device=q_global.device,

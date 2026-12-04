@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 import math
 import os
 import random
@@ -33,6 +34,7 @@ from magi_attention.common.enum import (
     AttnSinkLayout,
     FFABackend,
     MagiAttentionKernelBackend,
+    NativeGrpCollImpl,
 )
 from magi_attention.common.ranges import AttnRanges
 from magi_attention.config import (
@@ -56,6 +58,7 @@ from magi_attention.testing.dist_common import (
     with_comms,
 )
 from magi_attention.testing.flag_generator import FlagCombGenerator
+from magi_attention.testing.grpcoll_symm_cases import LoopbackTcpStoreMixin
 from magi_attention.testing.precision import (
     EPSILON,
     H100_MATMUL_MFU,
@@ -121,7 +124,7 @@ def _is_native_grpcoll_hidden_size_aligned(
 
 
 # TODO: rewrite the specific function for unitest profiling mode
-class TestPipelineBaseWithWorldSize1(DistTestBase):
+class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
     # Dense feature combos for pipeline / flex_flash_attn precompile.
     # Generated via itertools.product + filter; superset of legacy hand-picked list.
     _DENSE_FEATURE_AXES = dict(
@@ -210,13 +213,13 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         return specs
 
     def init_pg(self) -> None:
-        super().init_pg()
-
-        # init several pgs with all ranks
-        self.nccl_groups = [
-            dist.new_group(list(range(self.world_size)), backend=self.backend)
-            for _ in range(2)
-        ]
+        if "nccl" in self.backend and torch.cuda.device_count() < self.world_size:
+            raise RuntimeError(
+                f"nccl backend requires {self.world_size} GPUs, "
+                f"but only {torch.cuda.device_count()} are available"
+            )
+        self._init_loopback_process_group()
+        self._set_random_seed()
 
         self.profile_mode = (
             os.environ.get("MAGI_ATTENTION_UNITEST_PROFILE_MODE", "0") == "1"
@@ -252,7 +255,9 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         # -----    set up for native grpcoll   ---- #
 
-        native_grpcoll_registered = True
+        native_grpcoll_registered = (
+            importlib.util.find_spec("magi_attention.magi_attn_comm") is not None
+        )
         for nccl_group in self.nccl_groups:
             try:
                 grpcoll_buffer_mgr.initialize(
@@ -264,6 +269,8 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         // 8,  # ~2GB for 8 ranks
                     ),
                 )
+            except ValueError:
+                raise
             except Exception as e:
                 native_grpcoll_registered = False
                 print(
@@ -354,7 +361,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         options: dict[str, list[Any]] = {
             "device_max_connections": [1, 8],
             "enable_native_grpcoll": (
-                [False, True] if native_grpcoll_registered else [False]
+                [None, NativeGrpCollImpl.V1] if native_grpcoll_registered else [None]
             ),
             "deterministic_mode": [False, True],
             "fwd_hp_reduce": [False, True],
@@ -393,6 +400,11 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             strategy="heuristic",
         )
 
+    def destroy_pg(self) -> None:
+        for nccl_group in getattr(self, "nccl_groups", []):
+            grpcoll_buffer_mgr.release_group(nccl_group)
+        super().destroy_pg()
+
     @property
     def timeout(self) -> int:
         return 1800
@@ -429,8 +441,11 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             if raw is None:
                 continue
 
+            user_val: Any
             if flag == "device_max_connections":
                 user_val = int(raw)
+            elif flag == "enable_native_grpcoll":
+                user_val = env.comm.native_grpcoll_impl()
             else:
                 user_val = raw == "1"
 
@@ -453,11 +468,12 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         is_no_overlap = overlap_cfg.get("degree") == 0
 
         has_sink = test_config.get("total_seqlen_sink", 0) > 0
+        return_max_logits = test_config.get("return_max_logits", False)
         backend = test_config.get("backend", MagiAttentionKernelBackend.FFA)
 
         qo_comm = flag_comb.get("enable_qo_comm", False)
         hier_comm = flag_comb.get("enable_hier_comm", False)
-        native_grpcoll = flag_comb.get("enable_native_grpcoll", False)
+        native_grpcoll = flag_comb.get("enable_native_grpcoll", None)
         deterministic = flag_comb.get("deterministic_mode", False)
         flatten_hg = flag_comb.get("flatten_head_groups", False)
         bwd_hide_tail = flag_comb.get("bwd_hide_tail_reduce", False)
@@ -476,16 +492,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             if qo_comm:
                 return False
 
-        if native_grpcoll:
+        if native_grpcoll is not None:
             if hier_comm:
                 return False
-            if deterministic:
-                return False
-            # native grpcoll does not support uneven shard yet:
-            # the last split can be a remainder that is not divisible
-            # by split_alignment, violating _check_split_alignment.
-            if test_config.get("uneven_shard", False):
-                return False
+
             # Per-token hidden sizes as the solver and the comm kernels see them:
             # flatten_head_groups leaves (num_heads_q // num_heads_kv, 1) heads,
             # asymmetric K/V travels as one tensor with K and V concatenated.
@@ -494,34 +504,54 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 num_heads_q, num_heads_kv = num_heads_q // num_heads_kv, 1
             head_dim = test_config["head_dim"]
             head_dim_v = test_config["head_dim_v"]
-            chunk_size = test_config["chunk_size"]
             dtype = test_config["dtype"]
             kv_hidden_size = num_heads_kv * (
                 head_dim if head_dim_v == head_dim else head_dim + head_dim_v
             )
-            if not _is_native_grpcoll_hidden_size_aligned(
-                kv_hidden_size, num_heads_kv * head_dim, chunk_size, dtype
-            ):
-                return False
-            # Q uses head_dim, O / dO use head_dim_v, both with the split chosen
-            # for num_heads_q * head_dim.
-            if qo_comm and not all(
-                _is_native_grpcoll_hidden_size_aligned(
-                    num_heads_q * dim, num_heads_q * head_dim, chunk_size, dtype
-                )
-                for dim in (head_dim, head_dim_v)
-            ):
-                return False
+
+            if native_grpcoll == NativeGrpCollImpl.V1:
+                if deterministic:
+                    return False
+                # Native grpcoll V1 requires uniform chunk split alignment across ranks;
+                # uneven_shard can leave a trailing remainder not divisible by split_alignment.
+                if test_config.get("uneven_shard", False):
+                    return False
+                chunk_size = test_config["chunk_size"]
+                if not _is_native_grpcoll_hidden_size_aligned(
+                    kv_hidden_size, num_heads_kv * head_dim, chunk_size, dtype
+                ):
+                    return False
+                # Q uses head_dim, O / dO use head_dim_v, both with the split chosen
+                # for num_heads_q * head_dim.
+                if qo_comm and not all(
+                    _is_native_grpcoll_hidden_size_aligned(
+                        num_heads_q * dim, num_heads_q * head_dim, chunk_size, dtype
+                    )
+                    for dim in (head_dim, head_dim_v)
+                ):
+                    return False
+            elif native_grpcoll == NativeGrpCollImpl.SYMM:
+                if flag_comb.get("device_max_connections", 8) <= 1:
+                    return False
+                # Symmetric grpcoll requires 16-byte per-token alignment on each active
+                # KV group (fused d_qk + d_v when head_dim != head_dim_v) and QO group.
+                if (kv_hidden_size * dtype.itemsize) % 16 != 0:
+                    return False
+                if qo_comm and not all(
+                    (num_heads_q * dim * dtype.itemsize) % 16 == 0
+                    for dim in (head_dim, head_dim_v)
+                ):
+                    return False
 
         if flatten_hg:
             if not qo_comm:
                 return False
-            if has_sink:
+            if has_sink or return_max_logits:
                 return False
 
         # backend-specific constraints
         if backend == MagiAttentionKernelBackend.FA4:
-            if has_sink or bwd_hide_tail:
+            if has_sink or return_max_logits or bwd_hide_tail:
                 return False
             if deterministic or fwd_hp or bwd_hp or qo_comm:
                 return False
@@ -538,7 +568,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             MagiAttentionKernelBackend.SDPA,
             MagiAttentionKernelBackend.SDPA_OL,
         ):
-            if native_grpcoll:
+            if native_grpcoll == NativeGrpCollImpl.V1:
                 return False
 
         return True
@@ -764,7 +794,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             # (not divisible by chunk_size * cp_size for most cp_sizes)
             {
                 NAME: "uneven_full_attn_10k",
-                SKIP_WORLD_SIZE: [5, 6, 7],
+                SKIP_WORLD_SIZE: [5, 6],
                 "q_ranges": AttnRanges.from_ranges([[0, 10000]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 10000]]),
                 "mask_types": [0],
@@ -776,7 +806,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             # uneven shard: varlen with total seqlen 11000
             {
                 NAME: "uneven_varlen_11k",
-                SKIP_WORLD_SIZE: [5, 7],
+                SKIP_WORLD_SIZE: [5],
                 "q_ranges": AttnRanges.from_ranges(
                     [
                         [0, 2000],
@@ -1006,7 +1036,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             },
             {
                 NAME: "sdpa_uneven_varlen_900",
-                SKIP_WORLD_SIZE: [7, 8],
+                SKIP_WORLD_SIZE: [8],
                 "q_ranges": AttnRanges.from_ranges(
                     [
                         [0, 150],
@@ -1274,19 +1304,25 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = backend.value
 
         if not self.profile_mode:
+            enable_dict: dict[str, bool] = {}
+            enable_value_dict: dict[str, str] = {}
+            for flag, envvar in self.flag_to_envvar.items():
+                val = flag_comb[flag]
+                if val is None:
+                    enable_dict[envvar] = False
+                elif isinstance(val, bool):
+                    enable_dict[envvar] = val
+                elif isinstance(val, NativeGrpCollImpl):
+                    enable_dict[envvar] = True
+                    enable_value_dict[envvar] = val.value
+                else:
+                    enable_dict[envvar] = True
+                    enable_value_dict[envvar] = str(val)
+
             switch_back = switch_envvars(
                 envvar_name_list=list(self.flag_to_envvar.values()),
-                enable_dict={
-                    envvar: (
-                        flag_comb[flag] if isinstance(flag_comb[flag], bool) else True
-                    )
-                    for flag, envvar in self.flag_to_envvar.items()
-                },
-                enable_value_dict={
-                    envvar: str(flag_comb[flag])
-                    for flag, envvar in self.flag_to_envvar.items()
-                    if not isinstance(flag_comb[flag], bool)
-                },
+                enable_dict=enable_dict,
+                enable_value_dict=enable_value_dict,
             )
 
         # -----    construct test case name   ---- #
