@@ -108,4 +108,17 @@ struct alignas(16) LsaPeerAddrs {
 SYMM_STATIC_ASSERT(sizeof(LsaPeerAddrs) == 64 && alignof(LsaPeerAddrs) == 16, "LsaPeerAddrs must be 64 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<LsaPeerAddrs>&& std::is_trivially_copyable_v<LsaPeerAddrs>, "LsaPeerAddrs must be standard-layout and trivially copyable");
 
+// Per-target ChunkTask range boundaries in rotated destination order for per-peer
+// data_ready_epoch publication during pipelined group_reduce sends.
+struct alignas(16) SendTargetSchedule {
+  uint32_t target_task_offsets[kMaxLsaRanks + 1];
+  uint8_t target_ranks[kMaxLsaRanks];
+  uint32_t num_targets;
+};
+
+SYMM_STATIC_ASSERT(sizeof(SendTargetSchedule) == 48 && alignof(SendTargetSchedule) == 16, "SendTargetSchedule must be 48 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<SendTargetSchedule>&& std::is_trivially_copyable_v<SendTargetSchedule>,
+    "SendTargetSchedule must be standard-layout and trivially copyable");
+
 } // namespace magi_attn_comm::grpcoll_symm

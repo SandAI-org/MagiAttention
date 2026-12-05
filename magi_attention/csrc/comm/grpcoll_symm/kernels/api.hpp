@@ -38,7 +38,7 @@ namespace magi_attn_comm::grpcoll_symm {
 
 constexpr int kDefaultCastSendMaxCtas = 8;
 constexpr int kDefaultReduceSendMaxCtas = 16;
-constexpr int kDefaultReduceOwnerMaxCtas = 128;
+constexpr int kDefaultReduceOwnerMaxCtas = 24;
 
 void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
@@ -50,13 +50,16 @@ void launch_cast_tma_send(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
+    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
+    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
+    bool per_peer_notify = false,
     int max_ctas = kDefaultCastSendMaxCtas);
 
 void launch_reduce_cast_send(
@@ -69,13 +72,16 @@ void launch_reduce_cast_send(
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
+    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
+    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
+    bool per_peer_notify = false,
     int max_ctas = kDefaultReduceSendMaxCtas);
 
 void launch_reduce_owner(
@@ -85,6 +91,7 @@ void launch_reduce_owner(
     const ReduceSrcEntry* d_entries,
     size_t num_entries,
     const void* local_slot_base,
+    const SymmWorkspace* local_ws,
     const std::array<void*, kMaxDataGroups>& output_ptrs,
     void* output_lse_ptr,
     int num_groups,
@@ -97,6 +104,12 @@ void launch_reduce_owner(
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int world_size,
+    uint64_t epoch,
+    uint64_t timeout_ms = 0,
     int max_ctas = kDefaultReduceOwnerMaxCtas);
 
 void launch_debug_wait(

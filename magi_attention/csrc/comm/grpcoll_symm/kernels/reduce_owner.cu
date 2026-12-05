@@ -33,6 +33,7 @@ void dispatch_reduce_owner_typed(
     size_t num_splits,
     const ReduceSrcEntry* d_entries,
     const uint8_t* local_slot_base,
+    const SymmWorkspace* local_ws,
     const ReduceOutputPtrs& dev_output_ptrs,
     void* output_lse_ptr,
     int num_groups,
@@ -43,20 +44,42 @@ void dispatch_reduce_owner_typed(
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int world_size,
+    uint64_t epoch,
+    uint64_t timeout_ms,
     int max_ctas) {
   if (reduce_op == SymmReduceOp::kSum || reduce_op == SymmReduceOp::kAvg) {
-    constexpr size_t kMinElemBytes = sizeof(OutT) < sizeof(CommT) ? sizeof(OutT) : sizeof(CommT);
-    constexpr size_t kVec = kDataUnitBytes / kMinElemBytes;
+    constexpr size_t kVec = static_cast<size_t>(reduce_owner_vec_elems<OutT, CommT>());
+    constexpr size_t kWarpTileVecs = reduce_owner_warp_tile_vecs<OutT, CommT>();
     SYMM_HOST_ASSERT(elems_per_token > 0 && (elems_per_token % kVec) == 0, "elems_per_token must be > 0 and divisible by 16-byte vector width");
 
     const size_t vecs_per_token = elems_per_token / kVec;
-    const size_t tiles_per_token = ceil_div(vecs_per_token, static_cast<size_t>(kWarpSize));
+    const size_t tiles_per_token = ceil_div(vecs_per_token, kWarpTileVecs);
     const size_t total_warps = out_num_tokens * static_cast<size_t>(num_groups) * tiles_per_token;
     const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceOwnerWarpsPerBlock));
     const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(max_ctas)));
 
     reduce_owner_sum_avg_kernel<OutT, CommT, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, 0, stream>>>(
-        d_splits, num_splits, d_entries, local_slot_base, dev_output_ptrs, num_groups, out_num_tokens, elems_per_token, reduce_op == SymmReduceOp::kAvg, acc_reduce);
+        d_splits,
+        num_splits,
+        d_entries,
+        local_slot_base,
+        local_ws,
+        dev_output_ptrs,
+        num_groups,
+        out_num_tokens,
+        elems_per_token,
+        reduce_op == SymmReduceOp::kAvg,
+        acc_reduce,
+        buf_idx,
+        slot_idx,
+        self_rank,
+        world_size,
+        epoch,
+        timeout_ms);
     CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -76,13 +99,20 @@ void dispatch_reduce_owner_typed(
         num_splits,
         d_entries,
         local_slot_base,
+        local_ws,
         dev_output_ptrs,
         static_cast<float*>(output_lse_ptr),
         num_groups,
         out_num_tokens,
         num_heads,
         head_dim,
-        acc_reduce);
+        acc_reduce,
+        buf_idx,
+        slot_idx,
+        self_rank,
+        world_size,
+        epoch,
+        timeout_ms);
     CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -92,13 +122,20 @@ void dispatch_reduce_owner_typed(
         num_splits,
         d_entries,
         local_slot_base,
+        local_ws,
         dev_output_ptrs,
         static_cast<double*>(output_lse_ptr),
         num_groups,
         out_num_tokens,
         num_heads,
         head_dim,
-        acc_reduce);
+        acc_reduce,
+        buf_idx,
+        slot_idx,
+        self_rank,
+        world_size,
+        epoch,
+        timeout_ms);
     CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -113,6 +150,7 @@ void dispatch_reduce_owner_comm(
     size_t num_splits,
     const ReduceSrcEntry* d_entries,
     const uint8_t* local_slot_base,
+    const SymmWorkspace* local_ws,
     const ReduceOutputPtrs& dev_output_ptrs,
     void* output_lse_ptr,
     int num_groups,
@@ -123,6 +161,12 @@ void dispatch_reduce_owner_comm(
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int world_size,
+    uint64_t epoch,
+    uint64_t timeout_ms,
     int max_ctas) {
   switch (comm_dtype) {
     case SymmDType::kBFloat16:
@@ -132,6 +176,7 @@ void dispatch_reduce_owner_comm(
           num_splits,
           d_entries,
           local_slot_base,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -142,6 +187,12 @@ void dispatch_reduce_owner_comm(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
     case SymmDType::kFloat16:
@@ -151,6 +202,7 @@ void dispatch_reduce_owner_comm(
           num_splits,
           d_entries,
           local_slot_base,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -161,6 +213,12 @@ void dispatch_reduce_owner_comm(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
     case SymmDType::kFloat32:
@@ -170,6 +228,7 @@ void dispatch_reduce_owner_comm(
           num_splits,
           d_entries,
           local_slot_base,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -180,6 +239,12 @@ void dispatch_reduce_owner_comm(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
     case SymmDType::kFloat64:
@@ -189,6 +254,7 @@ void dispatch_reduce_owner_comm(
           num_splits,
           d_entries,
           local_slot_base,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -199,6 +265,12 @@ void dispatch_reduce_owner_comm(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
   }
@@ -214,6 +286,7 @@ void launch_reduce_owner(
     const ReduceSrcEntry* d_entries,
     size_t num_entries,
     const void* local_slot_base,
+    const SymmWorkspace* local_ws,
     const std::array<void*, kMaxDataGroups>& output_ptrs,
     void* output_lse_ptr,
     int num_groups,
@@ -226,6 +299,12 @@ void launch_reduce_owner(
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int world_size,
+    uint64_t epoch,
+    uint64_t timeout_ms,
     int max_ctas) {
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_reduce_owner requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_groups >= 1 && num_groups <= kMaxDataGroups, "launch_reduce_owner requires num_groups in [1, 3]");
@@ -235,7 +314,7 @@ void launch_reduce_owner(
 
   SYMM_HOST_ASSERT(d_splits != nullptr, "d_splits must not be null when num_splits > 0");
   SYMM_HOST_ASSERT(num_entries == 0 || d_entries != nullptr, "d_entries must not be null when num_entries > 0");
-  SYMM_HOST_ASSERT(local_slot_base != nullptr, "local_slot_base must not be null");
+  SYMM_HOST_ASSERT(local_slot_base != nullptr && local_ws != nullptr, "local_slot_base and local_ws must not be null");
 
   ReduceOutputPtrs dev_output_ptrs{};
   for (int g = 0; g < num_groups; ++g) {
@@ -254,6 +333,7 @@ void launch_reduce_owner(
           num_splits,
           d_entries,
           slot_u8,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -264,6 +344,12 @@ void launch_reduce_owner(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
     case SymmDType::kFloat16:
@@ -274,6 +360,7 @@ void launch_reduce_owner(
           num_splits,
           d_entries,
           slot_u8,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -284,6 +371,12 @@ void launch_reduce_owner(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
     case SymmDType::kFloat32:
@@ -294,6 +387,7 @@ void launch_reduce_owner(
           num_splits,
           d_entries,
           slot_u8,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -304,6 +398,12 @@ void launch_reduce_owner(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
     case SymmDType::kFloat64:
@@ -314,6 +414,7 @@ void launch_reduce_owner(
           num_splits,
           d_entries,
           slot_u8,
+          local_ws,
           dev_output_ptrs,
           output_lse_ptr,
           num_groups,
@@ -324,6 +425,12 @@ void launch_reduce_owner(
           lse_dtype,
           reduce_op,
           acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          world_size,
+          epoch,
+          timeout_ms,
           max_ctas);
       return;
   }
