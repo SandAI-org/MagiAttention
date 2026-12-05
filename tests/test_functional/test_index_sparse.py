@@ -53,7 +53,9 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch.testing._internal.common_utils import run_tests
 
+from magi_attention.common.enum import FFABackend
 from magi_attention.functional import flex_flash_attn_func
+from magi_attention.functional.flex_flash_attn import _flex_flash_attn_backward
 from magi_attention.testing import parameterize
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
 from magi_attention.testing.index_sparse import (
@@ -860,6 +862,52 @@ class TestIndexSparseComprehensiveSweep(DistTestBase):
 
 
 class TestIndexSparseReference(unittest.TestCase):
+    @unittest.skipUnless(is_hopper(), "requires Hopper native IndexSparse")
+    def test_loopk_overwrites_empty_dq_with_final_stats(self) -> None:
+        rng = torch.Generator(device="cuda").manual_seed(71)
+        q = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16, generator=rng)
+        k = torch.randn(128, 1, 128, device=q.device, dtype=q.dtype, generator=rng)
+        v = torch.randn(128, 1, 128, device=q.device, dtype=q.dtype, generator=rng)
+        dout = torch.randn(q.shape, device=q.device, dtype=q.dtype, generator=rng)
+        scale = 128**-0.5
+        scores = torch.einsum("qhd,kd->qhk", q.float(), k[:, 0].float()) * scale
+        lse = scores.logsumexp(-1)
+        out = torch.einsum("qhk,kd->qhd", scores.softmax(-1), v[:, 0].float()).to(
+            q.dtype
+        )
+        indices = (
+            torch.arange(128, device=q.device, dtype=torch.int32)
+            .expand(2, 1, 128)
+            .clone()
+        )
+        indices[0].fill_(-1)
+        expected = index_sparse_ref_bwd(q, k, v, out, lse, dout, indices)
+
+        grads = _flex_flash_attn_backward(
+            dout,
+            q,
+            k,
+            v,
+            sink=None,
+            sink_layout="sh",
+            out=out,
+            lse=lse,
+            dq=torch.full_like(q, 7),
+            dq_type=q.dtype,
+            dk_type=torch.float32,
+            dv_type=torch.float32,
+            pack_gqa=True,
+            index_sparse=True,
+            index_sparse_indices=indices,
+            inner_indices_cnt=128,
+            bwd_inner_loop_k=True,
+            disable_bwd_dq_atomic_reduction=True,
+            ffa_backend=FFABackend.CUTLASS,
+        )[:3]
+        torch.testing.assert_close(grads[0][0], torch.zeros_like(q[0]), atol=0, rtol=0)
+        for actual, ref in zip(grads, expected, strict=True):
+            torch.testing.assert_close(actual.float(), ref, atol=0.02, rtol=0.025)
+
     def test_partial_blocks_and_invalid_indices(self) -> None:
         q = torch.zeros(5, 4, 4)
         k = torch.zeros(7, 2, 4)
