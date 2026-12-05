@@ -17,7 +17,7 @@
 import triton
 import triton.language as tl
 
-from .fused_score_topk import score_histogram, score_row_tile
+from .fused_score_topk import score_histogram
 from .radix_topk import ordered_fp32_bits as _ordered
 
 _SAMPLE_SIGMAS = 5
@@ -54,15 +54,16 @@ def estimate_threshold_kernel(
         # At small expected counts, a fixed percentage margin can be narrower
         # than sampling noise. Use a square-root margin for the lower cutoff.
         margin = tl.ceil(SAMPLE_SIGMAS * tl.sqrt(mu_ceil.to(tl.float32))).to(tl.int32)
-        # Balance the underfill and overflow margins when the wave budget
-        # leaves less room than the requested sampling margin.
-        midpoint = tl.cdiv((k + capacity) * NS, 2 * n)
-        rank = tl.minimum(
-            midpoint, tl.maximum(base, mu_ceil + tl.maximum(MIN_MARGIN, margin))
-        )
+        rank = tl.maximum(base, mu_ceil + tl.maximum(MIN_MARGIN, margin))
     else:
         rank = tl.where(mu_ceil <= 32, tl.maximum(base, mu_ceil + MIN_MARGIN), base)
-    rank = tl.minimum(NS, tl.maximum(1, rank))
+    # The fixed rank margin can translate into thousands of candidates when
+    # the sample is small relative to the pool. Leave room for sampling noise
+    # on both sides of the target instead of deliberately exceeding capacity.
+    midpoint = tl.cdiv((k.to(tl.int64) + capacity) * NS, 2 * n.to(tl.int64)).to(
+        tl.int32
+    )
+    rank = tl.minimum(NS, tl.maximum(1, tl.minimum(rank, midpoint)))
     if NS >= 4096:
         # Select the exact sampled order statistic. A lower bound can admit
         # enough extra candidates to overflow the buffer and rescore the row.
@@ -259,55 +260,6 @@ def _write_exact_row(src, ids, scores, n, k, BLOCK: tl.constexpr):
             tl.store(scores + pos, x, keep)
         above += tl.sum(gt, 0)
         equal += tl.sum(eq, 0)
-
-
-@triton.jit(do_not_specialize=["slots", "nkeys"])
-def correct_spill_kernel(
-    query,
-    key,
-    bitmap,
-    info,
-    offsets,
-    slot_rows,
-    count,
-    scratch,
-    ids,
-    scores,
-    slots,
-    nkeys,
-    F: tl.constexpr,
-):
-    # The common correction wave uses the entire GPU. Beyond that wave each
-    # CTA owns a scratch row until it has written the exact result, so any
-    # number of remaining rows needs only one additional launch.
-    slot = tl.program_id(0)
-    src = scratch + slot.to(tl.int64) * nkeys
-    stop = tl.load(count)
-    for item in range(slots + slot, stop, slots):
-        row = tl.load(slot_rows + item)
-        meta = info + 6 * row
-        n = tl.load(meta + 1)
-        k = tl.load(meta + 3)
-        base = tl.load(meta).to(tl.int64)
-        word0 = tl.load(meta + 2)
-        out = tl.load(offsets + row).to(tl.int64)
-        q = tl.load(query + row.to(tl.int64) * F + tl.arange(0, F))
-        q16 = tl.broadcast_to(q[None, :], (16, F))
-        for tile in range(tl.cdiv(n, 32)):
-            col = tile * 32 + tl.arange(0, 32)
-            x = score_row_tile(q16, key + base * F, col, col < n, F, 32)
-            word = tl.load(bitmap + word0 + col // 32, col < n, other=0)
-            tl.store(
-                src + col,
-                tl.where(((word >> (col % 32)) & 1) == 0, x, -float("inf")),
-                col < n,
-            )
-        # All warps must finish writing this row before selecting from the shared scratch.
-        tl.debug_barrier()
-        row_scores = scores + out if scores is not None else None
-        _write_exact_row(src, ids + out, row_scores, n, k, 512)
-        # The next row reuses the same scratch after every warp has finished reading.
-        tl.debug_barrier()
 
 
 @triton.jit

@@ -759,6 +759,7 @@ def varlen_fused_score_topk(
         return ids, scores
     rectangular = not return_scores and len(plan.keys) == 1
     sampled = key.index_select(0, plan.sampled_keys)
+    sampled_bytes = sampled.numel() * sampled.element_size()
     if use_triton:
         sample_scores = q.new_empty((r, plan.sample_count), dtype=torch.float32)
         _score_varlen_rows(
@@ -894,58 +895,46 @@ def varlen_fused_score_topk(
     counter = state[3:]
     # All filtering has finished. Reuse the candidate allocation for the
     # exact correction. The device count gates every round without a host read.
-    slots = min(r, buf.numel() * 2 // max_keys)
-    if slots:
+    reusable_slots = buf.numel() * 2 // max_keys
+    # If sampling already used more storage than filtering, use that budget
+    # for a wider correction wave. The sampled keys and candidates are dead.
+    slots = min(r, max(1, reusable_slots, sampled_bytes // (4 * max_keys)))
+    if slots <= reusable_slots:
         scratch = (
             buf.view(torch.float32).flatten()[: slots * max_keys].view(slots, max_keys)
         )
     else:
-        slots = 1
-        scratch = q.new_empty(1, max_keys, dtype=torch.float32)
-    varlen_kernels.rescore_rows_kernel[grid](
-        q,
-        key,
-        slot_row,
-        counter,
-        bitmap,
-        plan.row_info,
-        scratch,
-        0,
-        slots,
-        max_keys,
-        f,
-        128,
-        num_warps=4,
-        num_stages=1,
-    )
-    select_topk_from_queued_scores(
-        scratch,
-        counter,
-        slot_row,
-        ids,
-        scores,
-        topk,
-        slots,
-        slot_base=0,
-        row_offsets=plan.offsets,
-    )
-    if slots < r:
-        varlen_kernels.correct_spill_kernel[(slots,)](
+        del candidates, buf
+        scratch = q.new_empty((slots, max_keys), dtype=torch.float32)
+    # Each wave reuses the full GPU and the same bounded scratch. The device
+    # queue length gates the work, including on CUDA graph replay.
+    for first_slot in range(0, r, slots):
+        varlen_kernels.rescore_rows_kernel[grid](
             q,
             key,
-            bitmap,
-            plan.row_info,
-            plan.offsets,
             slot_row,
             counter,
+            bitmap,
+            plan.row_info,
             scratch,
-            ids,
-            scores,
+            first_slot,
             slots,
             max_keys,
             f,
+            128,
             num_warps=4,
             num_stages=1,
+        )
+        select_topk_from_queued_scores(
+            scratch,
+            counter,
+            slot_row,
+            ids,
+            scores,
+            topk,
+            slots,
+            slot_base=first_slot,
+            row_offsets=plan.offsets,
         )
     return ids, scores
 

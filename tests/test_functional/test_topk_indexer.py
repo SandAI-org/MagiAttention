@@ -67,8 +67,10 @@ class TestTopKIndexer(unittest.TestCase):
         assert_equal(indices, expected.topk(32, dim=-1, sorted=False).indices)
         assert_equal(values, expected.gather(-1, indices))
 
-    def test_wide_sample_threshold_matches_sort(self):
-        rows, keys, topk = 4, 98_304, 512
+    @parameterize("case", [(98_304, 512, 46), (524_288, 1311, 22)])
+    def test_wide_sample_threshold_matches_sort(self, case):
+        keys, topk, rank = case
+        rows = 4
         plan = VarlenTopKLayout.build((rows,), (keys,), (topk,), torch.device("cuda"))
         samples = plan.sample_count
         self.assertEqual(samples, 4096)
@@ -81,11 +83,11 @@ class TestTopKIndexer(unittest.TestCase):
         runs = torch.stack((torch.zeros_like(ends), ends), -1).unsqueeze(1)
         excluded = ExcludedKeys(runs, keys, tile_width=128)
         sample_mask = plan.sample_columns[None, :] < ends[:, None]
-        # ceil(topk * samples / keys) is 22, so the small-μ margin selects rank 46.
+        # The smaller pool uses the rank margin. The 512k pool hits the capacity bound.
         expected = (
             scores.masked_fill(sample_mask, -torch.inf)
             .sort(descending=True)
-            .values[:, 45]
+            .values[:, rank - 1]
         )
 
         actual = torch.empty_like(expected)
