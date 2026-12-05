@@ -89,6 +89,12 @@ constexpr size_t kLseUnitBytes = 4;
 // TMA 1D bulk copy chunk upper bound (64 KiB).
 constexpr size_t kMaxTmaChunkBytes = 65536;
 
+// Copy Engine bulk-path selection bounds for group_cast: 0-SM cudaMemcpyBatchAsync is
+// enabled only when coalesced segment count is bounded and average contiguous segment
+// size is large enough to amortize Copy Engine launch and signal overhead.
+constexpr size_t kMaxCeSegments = 64;
+constexpr uint64_t kMinAvgCeSegmentBytes = 8ULL * 1024ULL * 1024ULL;
+
 // Slot base alignment matches NCCL symmetric window alignment (4096 B).
 constexpr size_t kSlotAlignBytes = 4096;
 
