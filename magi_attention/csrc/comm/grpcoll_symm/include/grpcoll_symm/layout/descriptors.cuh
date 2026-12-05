@@ -63,12 +63,44 @@ struct alignas(16) ChunkTask {
 SYMM_STATIC_ASSERT(sizeof(ChunkTask) == 16 && alignof(ChunkTask) == 16, "ChunkTask must be 16 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<ChunkTask>&& std::is_trivially_copyable_v<ChunkTask>, "ChunkTask must be standard-layout and trivially copyable");
 
-// 16-byte owner reduction descriptor for one contiguous local output split.
+// 16-byte single-CTA macro-chunk descriptor for pipelined group_reduce sends.
+// A single CTA processes all ChunkTasks in [task_begin, task_end) and publishes
+// reduce_chunk_ready[buf_idx][slot_idx][dst_chunk_idx] = epoch on dst_lsa_rank.
+struct alignas(16) SendMacroChunkDesc {
+  uint32_t task_begin;
+  uint32_t task_end;
+  uint16_t dst_lsa_rank;
+  uint16_t dst_chunk_idx;
+  uint32_t reserved;
+};
+
+SYMM_STATIC_ASSERT(sizeof(SendMacroChunkDesc) == 16 && alignof(SendMacroChunkDesc) == 16, "SendMacroChunkDesc must be 16 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<SendMacroChunkDesc>&& std::is_trivially_copyable_v<SendMacroChunkDesc>,
+    "SendMacroChunkDesc must be standard-layout and trivially copyable");
+
+constexpr uint32_t kMaxReduceSrcEntryOffset = 0x0FFFFFFFu;
+
+// 16-byte owner reduction descriptor for one contiguous local output split,
+// ordered monotonically by sched_token_off in peer-arrival schedule order.
+// src_entry_packed packs 28-bit src_entry_off in [0:27] and 4-bit num_srcs in [28:31].
 struct alignas(16) ReduceSplitDesc {
+  uint32_t sched_token_off;
   uint32_t out_token_off;
   uint32_t num_tokens;
-  uint32_t src_entry_off;
-  uint32_t num_srcs;
+  uint32_t src_entry_packed;
+
+  static __host__ __device__ __forceinline__ constexpr uint32_t pack_src_entry(uint32_t entry_off, uint32_t num_srcs) noexcept {
+    return (entry_off & kMaxReduceSrcEntryOffset) | (num_srcs << 28);
+  }
+
+  __host__ __device__ __forceinline__ constexpr uint32_t src_entry_off() const noexcept {
+    return src_entry_packed & kMaxReduceSrcEntryOffset;
+  }
+
+  __host__ __device__ __forceinline__ constexpr uint32_t num_srcs() const noexcept {
+    return src_entry_packed >> 28;
+  }
 };
 
 SYMM_STATIC_ASSERT(sizeof(ReduceSplitDesc) == 16 && alignof(ReduceSplitDesc) == 16, "ReduceSplitDesc must be 16 bytes and 16-byte aligned");
@@ -78,15 +110,18 @@ SYMM_STATIC_ASSERT(
 
 // 16-byte staged contribution entry within an owner reduction split.
 // Entries for each split are ordered in strictly ascending src_rank order for deterministic reduction.
-// staging_off16 and group_stride_units are in 16-byte units from the owner slot base;
-// lse_staging_off4 is in 4-byte units from the owner slot base (where LSE starts at offset 0).
+// staging_off16 is in 16-byte units from the owner slot base (group 0);
+// lse_staging_off4 is in 4-byte units from the owner slot base;
+// src_rel_tok_off and chunk_base_idx map token `tok_in_split` to macro-chunk
+// `chunk_base_idx + (src_rel_tok_off + tok_in_split) / macro_chunk_tokens`.
 struct alignas(16) ReduceSrcEntry {
   uint32_t staging_off16;
   uint32_t lse_staging_off4;
-  uint32_t group_stride_units;
-  uint32_t src_rank;
+  uint32_t src_rel_tok_off;
+  uint16_t chunk_base_idx;
+  uint16_t src_rank;
 
-  __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(int group_idx) const {
+  __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(int group_idx, uint32_t group_stride_units) const {
     return (static_cast<size_t>(staging_off16) + static_cast<size_t>(group_idx) * static_cast<size_t>(group_stride_units)) * kDataUnitBytes;
   }
 
@@ -107,18 +142,5 @@ struct alignas(16) LsaPeerAddrs {
 
 SYMM_STATIC_ASSERT(sizeof(LsaPeerAddrs) == 64 && alignof(LsaPeerAddrs) == 16, "LsaPeerAddrs must be 64 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<LsaPeerAddrs>&& std::is_trivially_copyable_v<LsaPeerAddrs>, "LsaPeerAddrs must be standard-layout and trivially copyable");
-
-// Per-target ChunkTask range boundaries in rotated destination order for per-peer
-// data_ready_epoch publication during pipelined group_reduce sends.
-struct alignas(16) SendTargetSchedule {
-  uint32_t target_task_offsets[kMaxLsaRanks + 1];
-  uint8_t target_ranks[kMaxLsaRanks];
-  uint32_t num_targets;
-};
-
-SYMM_STATIC_ASSERT(sizeof(SendTargetSchedule) == 48 && alignof(SendTargetSchedule) == 16, "SendTargetSchedule must be 48 bytes and 16-byte aligned");
-SYMM_STATIC_ASSERT(
-    std::is_standard_layout_v<SendTargetSchedule>&& std::is_trivially_copyable_v<SendTargetSchedule>,
-    "SendTargetSchedule must be standard-layout and trivially copyable");
 
 } // namespace magi_attn_comm::grpcoll_symm

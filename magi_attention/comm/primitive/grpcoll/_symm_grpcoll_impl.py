@@ -350,7 +350,8 @@ def symm_group_reduce_impl(
     force_sm_send = bool(kwargs.pop("force_sm_send", False))
     output_seqlen_arg: int | None = kwargs.pop("output_seqlen", None)
     split_alignment: int = int(kwargs.pop("split_alignment", 1))
-    kwargs.pop("deterministic", False)
+    deterministic = bool(kwargs.pop("deterministic", False))
+    defer_epilogue_arg: bool | None = kwargs.pop("defer_epilogue", None)
     kwargs.pop("native_group_reduce_meta_dict", None)
     kwargs.pop("internode_output_seqlen", None)
     kwargs.pop("intra_group", None)
@@ -526,6 +527,8 @@ def symm_group_reduce_impl(
         async_op=async_op,
         force_sm_send=force_sm_send,
         kernel_barrier=kernel_barrier,
+        deterministic=deterministic,
+        defer_epilogue=defer_epilogue_arg,
     )
 
     if symm_handle.num_recv_tokens != in_buf_tokens:

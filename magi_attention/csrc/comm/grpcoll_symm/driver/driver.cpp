@@ -15,6 +15,8 @@
  *********************************************************************************/
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <string>
 
@@ -65,6 +67,24 @@ int get_cuda_device_attribute(int device_ordinal, CUdevice_attribute attrib) {
 
 bool can_use_64_bit_stream_mem_ops(int device_ordinal) {
   return get_cuda_device_attribute(device_ordinal, CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS) == 1;
+}
+
+int get_device_sm_count(int device_ordinal) {
+  constexpr size_t kMaxCachedDevices = 64;
+  if (device_ordinal >= 0 && static_cast<size_t>(device_ordinal) < kMaxCachedDevices) {
+    static std::array<std::atomic<int>, kMaxCachedDevices> cached_sm_counts{};
+    const int cached = cached_sm_counts[static_cast<size_t>(device_ordinal)].load(std::memory_order_relaxed);
+    if (cached > 0) {
+      return cached;
+    }
+    const int queried = get_cuda_device_attribute(device_ordinal, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+    SYMM_HOST_ASSERT(queried >= 1, "Invalid multiprocessor count queried for CUDA device " + std::to_string(device_ordinal));
+    cached_sm_counts[static_cast<size_t>(device_ordinal)].store(queried, std::memory_order_relaxed);
+    return queried;
+  }
+  const int queried = get_cuda_device_attribute(device_ordinal, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+  SYMM_HOST_ASSERT(queried >= 1, "Invalid multiprocessor count queried for CUDA device " + std::to_string(device_ordinal));
+  return queried;
 }
 
 void copy_engine_push(cudaStream_t stream, void* const* dsts, const void* const* srcs, const size_t* sizes, size_t count) {

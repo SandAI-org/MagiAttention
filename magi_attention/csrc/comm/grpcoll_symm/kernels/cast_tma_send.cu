@@ -49,30 +49,32 @@ void launch_cast_tma_send(
     cudaStream_t stream,
     const ChunkTask* d_tasks,
     size_t num_tasks,
+    const SendMacroChunkDesc* d_macro_chunks,
+    size_t num_macro_chunks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
-    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
-    bool per_peer_notify,
+    bool macro_chunk_notify,
     int max_ctas) {
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_cast_tma_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
+  SYMM_HOST_ASSERT(!macro_chunk_notify || num_macro_chunks == 0 || d_macro_chunks != nullptr, "d_macro_chunks must not be null when num_macro_chunks > 0");
 
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(CastTmaSmem) : 0;
   if (dynamic_smem_bytes > 0) {
     ensure_cast_tma_smem_attribute();
   }
 
-  const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kCastTmaWarps));
+  const size_t needed_ctas =
+      macro_chunk_notify ? std::max<size_t>(1u, num_macro_chunks) : (num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kCastTmaWarps)));
   const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
 
   CastInputPtrs dev_input_ptrs{};
@@ -80,17 +82,17 @@ void launch_cast_tma_send(
     dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
   }
 
-  if (per_peer_notify) {
+  if (macro_chunk_notify) {
     cast_tma_send_kernel<kCastTmaSendThreads, true><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
         d_tasks,
         num_tasks,
+        d_macro_chunks,
+        num_macro_chunks,
         dev_input_ptrs,
         input_lse_ptr,
         slot_peer_addrs,
         peer_ws_addrs,
-        send_schedule,
         cta_done_counter,
-        cta_peer_done_counters,
         kernel_barrier_d_val,
         buf_idx,
         slot_idx,
@@ -101,13 +103,13 @@ void launch_cast_tma_send(
     cast_tma_send_kernel<kCastTmaSendThreads, false><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
         d_tasks,
         num_tasks,
+        nullptr,
+        0,
         dev_input_ptrs,
         input_lse_ptr,
         slot_peer_addrs,
         peer_ws_addrs,
-        send_schedule,
         cta_done_counter,
-        cta_peer_done_counters,
         kernel_barrier_d_val,
         buf_idx,
         slot_idx,

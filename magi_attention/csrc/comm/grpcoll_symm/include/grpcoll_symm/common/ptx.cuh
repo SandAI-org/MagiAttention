@@ -74,6 +74,12 @@ __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) 
   asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(ptr), "l"(val) : "memory");
 }
 
+__device__ __forceinline__ uint64_t ld_volatile_global_u64(const uint64_t* ptr) {
+  uint64_t ret = 0;
+  asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
+  return ret;
+}
+
 __device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
   uint64_t ret = 0;
   asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
@@ -178,6 +184,18 @@ __device__ __forceinline__ void cp_async_bulk_s2g(void* gmem_dst, const void* sm
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
   const uint32_t smem_src_addr = cast_smem_ptr_to_uint(smem_src);
   asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;" : : "l"(gmem_dst), "r"(smem_src_addr), "r"(nbytes) : "memory");
+#else
+  (void)gmem_dst;
+  (void)smem_src;
+  (void)nbytes;
+  trap();
+#endif
+}
+
+__device__ __forceinline__ void cp_reduce_async_bulk_add_f32(float* gmem_dst, const void* smem_src, uint32_t nbytes) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+  const uint32_t smem_src_addr = cast_smem_ptr_to_uint(smem_src);
+  asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], %2;" : : "l"(gmem_dst), "r"(smem_src_addr), "r"(nbytes) : "memory");
 #else
   (void)gmem_dst;
   (void)smem_src;

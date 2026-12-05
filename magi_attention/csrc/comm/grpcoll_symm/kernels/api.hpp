@@ -39,6 +39,7 @@ namespace magi_attn_comm::grpcoll_symm {
 constexpr int kDefaultCastSendMaxCtas = 8;
 constexpr int kDefaultReduceSendMaxCtas = 16;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
+constexpr int kSyncReduceOwnerMaxCtas = 64;
 
 void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
@@ -46,42 +47,42 @@ void launch_cast_tma_send(
     cudaStream_t stream,
     const ChunkTask* d_tasks,
     size_t num_tasks,
+    const SendMacroChunkDesc* d_macro_chunks,
+    size_t num_macro_chunks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
-    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
-    bool per_peer_notify = false,
+    bool macro_chunk_notify = false,
     int max_ctas = kDefaultCastSendMaxCtas);
 
 void launch_reduce_cast_send(
     cudaStream_t stream,
     const ChunkTask* d_tasks,
     size_t num_tasks,
+    const SendMacroChunkDesc* d_macro_chunks,
+    size_t num_macro_chunks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
     SymmDType input_dtype,
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
-    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
-    bool per_peer_notify = false,
+    bool macro_chunk_notify = false,
     int max_ctas = kDefaultReduceSendMaxCtas);
 
 void launch_reduce_owner(
@@ -99,15 +100,18 @@ void launch_reduce_owner(
     size_t elems_per_token,
     size_t num_heads,
     size_t head_dim,
+    uint32_t group_stride_units,
+    uint32_t macro_chunk_tokens,
     SymmDType output_dtype,
     SymmDType comm_dtype,
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    bool wait_per_chunk,
+    bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
-    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms = 0,
     int max_ctas = kDefaultReduceOwnerMaxCtas);

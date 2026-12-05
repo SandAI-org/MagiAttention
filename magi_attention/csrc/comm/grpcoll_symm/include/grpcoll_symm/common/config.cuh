@@ -90,11 +90,19 @@ constexpr size_t kLseUnitBytes = 4;
 // fits within SM90+ dynamic shared memory capacity (< 228 KiB per CTA).
 constexpr size_t kMaxTmaChunkBytes = 32768;
 
-// Copy Engine bulk-path selection bounds for group_cast: 0-SM cudaMemcpyBatchAsync is
-// enabled only when coalesced segment count is bounded and average contiguous segment
-// size is large enough to amortize Copy Engine launch and signal overhead.
+// Copy Engine bulk-path selection bounds for group_cast and deferred group_reduce:
+// 0-SM cudaMemcpyBatchAsync is enabled only when coalesced segment count is bounded and
+// average contiguous segment size is large enough to amortize launch and signal overhead.
 constexpr size_t kMaxCeSegments = 64;
 constexpr uint64_t kMinAvgCeSegmentBytes = 8ULL * 1024ULL * 1024ULL;
+
+// Per-slot macro-chunk signaling bounds for pipelined group_reduce streaming:
+// each single-CTA macro-chunk targets up to 4 MiB (~128 x 32 KiB TMA transfers), scales down
+// to 128 KiB on small payloads so all 8 send CTAs participate, and scales up dynamically on
+// multi-GiB payloads so total receiver chunks stay <= kMaxReduceMacroChunks.
+constexpr size_t kMaxReduceMacroChunks = 2048;
+constexpr uint64_t kTargetReduceMacroChunkBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMinReduceMacroChunkBytes = 128ULL * 1024ULL;
 
 // Slot base alignment matches NCCL symmetric window alignment (4096 B).
 constexpr size_t kSlotAlignBytes = 4096;
@@ -113,5 +121,7 @@ static_assert(kGroupAlignBytes % kLseUnitBytes == 0, "kGroupAlignBytes must be a
 static_assert(kSlotAlignBytes % kGroupAlignBytes == 0, "kSlotAlignBytes must be a multiple of kGroupAlignBytes");
 static_assert(kWinAlignBytes % kSlotAlignBytes == 0, "kWinAlignBytes must be a multiple of kSlotAlignBytes");
 static_assert(kMaxTmaChunkBytes % kDataUnitBytes == 0, "kMaxTmaChunkBytes must be a multiple of kDataUnitBytes");
+static_assert(kMaxReduceMacroChunks > static_cast<size_t>(kMaxLsaRanks), "kMaxReduceMacroChunks must exceed kMaxLsaRanks");
+static_assert((kMaxReduceMacroChunks % 32) == 0, "kMaxReduceMacroChunks must be divisible by 32 for warp bitset caching");
 
 } // namespace magi_attn_comm::grpcoll_symm

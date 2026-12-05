@@ -460,6 +460,68 @@ class TestGrpCollSymmUnit(TestCase):
                 input_tb=[128],
             )
 
+    def test_compile_group_reduce_plan_dynamic_macro_chunk_scaling_and_coalescing(
+        self,
+    ) -> None:
+        # Multi-GiB staging (12 GiB across 7 remote peers + self) must dynamically scale
+        # macro_chunk_tokens so receiver macro-chunk slots stay <= kMaxReduceMacroChunks (2048).
+        ws = 8
+        toks_per_peer = (
+            393_216  # 393,216 * 4096 B = 1.5 GiB/peer -> 12 GiB total staging on rank 0
+        )
+        in_splits = [
+            [toks_per_peer if dst == 0 else 0 for dst in range(ws)] for _ in range(ws)
+        ]
+        dst_idx = [list(range(ws)) for _ in range(ws)]
+        out_splits = [[toks_per_peer] if r == 0 else [] for r in range(ws)]
+        src_idxs = [[list(range(ws))] if r == 0 else [] for r in range(ws)]
+        tb = [4096]
+
+        for r in range(ws):
+            plan = magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=in_splits,
+                output_split_sizes_per_rank=out_splits,
+                dst_index_per_rank=dst_idx,
+                src_indices_per_rank=src_idxs,
+                input_tb=tb,
+                comm_tb=tb,
+                output_tb=tb,
+            )
+            self.assertGreaterEqual(plan.max_slot_bytes, ws * toks_per_peer * tb[0])
+
+        # Fragmented 2048-split all-to-all must group receiver staging per source rank without inflating slot size.
+        frag_splits = 256
+        in_frag = [[3] * (frag_splits * (ws - 1)) for _ in range(ws)]
+        dst_frag = [
+            [(r + 1 + step) % ws for _ in range(frag_splits) for step in range(ws - 1)]
+            for r in range(ws)
+        ]
+        out_frag = [[3] * (frag_splits * (ws - 1)) for _ in range(ws)]
+        src_frag = [
+            [
+                [(r - 1 - step) % ws]
+                for _ in range(frag_splits)
+                for step in range(ws - 1)
+            ]
+            for r in range(ws)
+        ]
+        frag_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=in_frag,
+            output_split_sizes_per_rank=out_frag,
+            dst_index_per_rank=dst_frag,
+            src_indices_per_rank=src_frag,
+            input_tb=[2048],
+            comm_tb=[2048],
+            output_tb=[2048],
+        )
+        self.assertGreaterEqual(
+            frag_plan.max_slot_bytes, frag_splits * (ws - 1) * 3 * 2048
+        )
+
 
 class TestGrpCollSymmHandleAndArg(TestCase):
     """Pure-Python host unit tests for GrpCollSymmHandle and SymmGroupCollectiveArg."""

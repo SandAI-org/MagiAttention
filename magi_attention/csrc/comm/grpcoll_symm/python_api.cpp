@@ -190,7 +190,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
-          py::arg("pre_staged_descriptors") = py::none())
+          py::arg("pre_staged_descriptors") = py::none(),
+          py::arg("defer_epilogue") = false,
+          py::arg("deterministic") = false)
       .def(
           "release_slot",
           [](SymmBuffer& self, int slot_idx, uint64_t expected_epoch, uintptr_t release_stream) {

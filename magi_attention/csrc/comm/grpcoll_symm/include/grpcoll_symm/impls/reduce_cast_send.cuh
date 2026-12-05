@@ -151,7 +151,7 @@ __device__ __forceinline__ void convert_aligned_vec(AlignedVec<CommT, kVec>& dst
   }
 }
 
-template <typename SrcT, typename CommT, int kBlockThreads>
+template <typename SrcT, typename CommT, int kBlockThreads, bool kSingleCtaRange>
 __device__ __forceinline__ void reduce_cast_process_task_range(
     const ChunkTask* __restrict__ tasks,
     size_t task_begin,
@@ -162,7 +162,10 @@ __device__ __forceinline__ void reduce_cast_process_task_range(
   constexpr size_t kMinElemBytes = sizeof(SrcT) < sizeof(CommT) ? sizeof(SrcT) : sizeof(CommT);
   constexpr int kVec = static_cast<int>(kDataUnitBytes / kMinElemBytes);
 
-  for (size_t task_idx = task_begin + static_cast<size_t>(blockIdx.x); task_idx < task_end; task_idx += static_cast<size_t>(gridDim.x)) {
+  const size_t task_init = kSingleCtaRange ? task_begin : (task_begin + static_cast<size_t>(blockIdx.x));
+  const size_t task_stride = kSingleCtaRange ? size_t{1} : static_cast<size_t>(gridDim.x);
+
+  for (size_t task_idx = task_init; task_idx < task_end; task_idx += task_stride) {
     const ChunkTask task = tasks[task_idx];
     SYMM_DEVICE_ASSERT(task.nbytes > 0 && task.nbytes <= kMaxTmaChunkBytes, "Invalid ChunkTask nbytes=%u", task.nbytes);
     SYMM_DEVICE_ASSERT(
@@ -222,45 +225,49 @@ __device__ __forceinline__ void reduce_cast_process_task_range(
 }
 
 // Launched with gridDim.x >= 1 even when num_tasks == 0 so CTA 0 thread 0 unconditionally
-// arrives at kernel_barrier_d_val at entry and executes per-peer notify or send_epilogue.
-template <typename SrcT, typename CommT, int kBlockThreads = kReduceCastSendThreads>
-__global__ __launch_bounds__(kBlockThreads) void reduce_cast_send_kernel(
+// arrives at kernel_barrier_d_val at entry and executes single-CTA macro-chunk notify or send_epilogue.
+template <typename SrcT, typename CommT, int kBlockThreads = kReduceCastSendThreads, bool kMacroChunkNotify = false>
+__global__ __launch_bounds__(kBlockThreads, 2) void reduce_cast_send_kernel(
     const ChunkTask* __restrict__ tasks,
     size_t num_tasks,
+    const SendMacroChunkDesc* __restrict__ macro_chunks,
+    size_t num_macro_chunks,
     const __grid_constant__ ReduceSendInputPtrs input_ptrs,
     const void* __restrict__ input_lse_ptr,
     const __grid_constant__ LsaPeerAddrs slot_peer_addrs,
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
-    const __grid_constant__ SendTargetSchedule send_schedule,
     uint32_t* __restrict__ cta_done_counter,
-    SymmCounterCell* __restrict__ cta_peer_done_counters,
     int* __restrict__ kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
-    uint64_t epoch,
-    bool per_peer_notify) {
+    uint64_t epoch) {
   kernel_barrier_arrive(kernel_barrier_d_val);
 
   if (num_tasks > 0) {
     SYMM_DEVICE_ASSERT(tasks != nullptr, "tasks must not be null when num_tasks > 0");
-    if (per_peer_notify) {
-      for (uint32_t t = 0; t < send_schedule.num_targets; ++t) {
-        const size_t task_begin = static_cast<size_t>(send_schedule.target_task_offsets[t]);
-        const size_t task_end = static_cast<size_t>(send_schedule.target_task_offsets[t + 1]);
-        const int dst_rank = static_cast<int>(send_schedule.target_ranks[t]);
-        reduce_cast_process_task_range<SrcT, CommT, kBlockThreads>(tasks, task_begin, task_end, input_ptrs, input_lse_ptr, slot_peer_addrs);
-        uint32_t* peer_counter = cta_peer_done_counters != nullptr ? cta_peer_done_counters[dst_rank].ptr() : nullptr;
-        complete_target_and_notify(peer_ws_addrs, peer_counter, buf_idx, slot_idx, self_rank, dst_rank, epoch);
+    if constexpr (kMacroChunkNotify) {
+      SYMM_DEVICE_ASSERT(macro_chunks != nullptr || num_macro_chunks == 0, "macro_chunks must not be null when num_macro_chunks > 0");
+      for (size_t mc_idx = static_cast<size_t>(blockIdx.x); mc_idx < num_macro_chunks; mc_idx += static_cast<size_t>(gridDim.x)) {
+        const SendMacroChunkDesc mc = macro_chunks[mc_idx];
+        reduce_cast_process_task_range<SrcT, CommT, kBlockThreads, true>(
+            tasks, static_cast<size_t>(mc.task_begin), static_cast<size_t>(mc.task_end), input_ptrs, input_lse_ptr, slot_peer_addrs);
+        complete_macro_chunk_and_notify<false>(peer_ws_addrs, buf_idx, slot_idx, mc.dst_lsa_rank, mc.dst_chunk_idx, epoch);
       }
     } else {
-      reduce_cast_process_task_range<SrcT, CommT, kBlockThreads>(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs);
+      (void)macro_chunks;
+      (void)num_macro_chunks;
+      reduce_cast_process_task_range<SrcT, CommT, kBlockThreads, false>(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs);
     }
   }
 
-  if (!per_peer_notify) {
+  if constexpr (!kMacroChunkNotify) {
     send_epilogue(peer_ws_addrs, cta_done_counter, buf_idx, slot_idx, self_rank, remote_notify_mask, epoch);
+  } else {
+    (void)cta_done_counter;
+    (void)self_rank;
+    (void)remote_notify_mask;
   }
 }
 

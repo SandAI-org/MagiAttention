@@ -97,7 +97,8 @@ PooledCudaEvent::PooledCudaEvent(PooledCudaEvent&& other) noexcept
     : event_(std::exchange(other.event_, nullptr)),
       device_id_(std::exchange(other.device_id_, -1)),
       pool_(std::move(other.pool_)),
-      recorded_(std::exchange(other.recorded_, false)) {}
+      recorded_(std::exchange(other.recorded_, false)),
+      deferred_wait_hook_(std::exchange(other.deferred_wait_hook_, nullptr)) {}
 
 PooledCudaEvent& PooledCudaEvent::operator=(PooledCudaEvent&& other) noexcept {
   if (this != &other) {
@@ -106,6 +107,7 @@ PooledCudaEvent& PooledCudaEvent::operator=(PooledCudaEvent&& other) noexcept {
     device_id_ = std::exchange(other.device_id_, -1);
     pool_ = std::move(other.pool_);
     recorded_ = std::exchange(other.recorded_, false);
+    deferred_wait_hook_ = std::exchange(other.deferred_wait_hook_, nullptr);
   }
   return *this;
 }
@@ -123,6 +125,13 @@ void PooledCudaEvent::record(cudaStream_t stream) const {
 
 void PooledCudaEvent::wait(cudaStream_t stream) const {
   SYMM_HOST_ASSERT(event_ != nullptr, "Cannot wait on an empty PooledCudaEvent");
+  if (deferred_wait_hook_) {
+    DeferredWaitHook hook = std::exchange(deferred_wait_hook_, nullptr);
+    const bool ran_on_caller_stream = hook(stream, /*from_release=*/false);
+    if (ran_on_caller_stream) {
+      return;
+    }
+  }
   if (!recorded_) {
     return;
   }
@@ -131,6 +140,10 @@ void PooledCudaEvent::wait(cudaStream_t stream) const {
 
 void PooledCudaEvent::synchronize() const {
   SYMM_HOST_ASSERT(event_ != nullptr, "Cannot synchronize an empty PooledCudaEvent");
+  if (deferred_wait_hook_) {
+    DeferredWaitHook hook = std::exchange(deferred_wait_hook_, nullptr);
+    (void)hook(nullptr, /*from_release=*/false);
+  }
   if (!recorded_) {
     return;
   }
@@ -139,6 +152,9 @@ void PooledCudaEvent::synchronize() const {
 
 bool PooledCudaEvent::query() const {
   SYMM_HOST_ASSERT(event_ != nullptr, "Cannot query an empty PooledCudaEvent");
+  if (deferred_wait_hook_) {
+    return false;
+  }
   if (!recorded_) {
     return true;
   }
@@ -156,6 +172,13 @@ bool PooledCudaEvent::query() const {
 }
 
 void PooledCudaEvent::release() noexcept {
+  if (deferred_wait_hook_) {
+    DeferredWaitHook hook = std::exchange(deferred_wait_hook_, nullptr);
+    try {
+      (void)hook(nullptr, /*from_release=*/true);
+    } catch (...) {
+    }
+  }
   recorded_ = false;
   if (event_ == nullptr) {
     return;
