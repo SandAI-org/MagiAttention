@@ -67,6 +67,46 @@ class TestTopKIndexer(unittest.TestCase):
         assert_equal(indices, expected.topk(32, dim=-1, sorted=False).indices)
         assert_equal(values, expected.gather(-1, indices))
 
+    @unittest.skipUnless(is_hopper(), "requires Hopper")
+    def test_tf32_fused_selector_with_exclusions(self):
+        rows, keys, features, topk = 40, 2048, 1024, 64
+        rng = torch.Generator(device="cuda").manual_seed(631)
+        q = torch.randint(-2, 3, (rows, features), device="cuda", generator=rng).float()
+        k = torch.randint(-2, 3, (keys, features), device="cuda", generator=rng).float()
+        starts = torch.arange(rows, device=q.device, dtype=torch.int32)
+        intervals = torch.stack((starts, starts + 117), -1).unsqueeze(1)
+        ids, scores = fused_score_topk(
+            q,
+            k,
+            topk,
+            tile=(128, 160, 32, False),
+            exclude=ExcludedKeys(intervals, keys, tile_width=160),
+        )
+        expected_scores = q @ k.T
+        _mask_key_interval(expected_scores, intervals)
+        expected = expected_scores.argsort(dim=-1, descending=True, stable=True)[
+            :, :topk
+        ]
+        assert_equal(ids.sort(dim=-1).values, expected.sort(dim=-1).values)
+        assert_equal(scores, expected_scores.gather(1, ids))
+
+    @unittest.skipUnless(is_hopper(), "requires Hopper")
+    def test_tf32_fused_selector_with_wide_ordered_capacity(self):
+        # Even when the threshold leaves few candidates, the maximum width
+        # determines the ordered selector's shared-memory allocation.
+        keys, features, topk = 32768, 32, 13108
+        q = torch.ones((1, features), device="cuda")
+        key_ids = torch.arange(keys, device=q.device)
+        k = torch.zeros((keys, features), device=q.device)
+        # Split the score into TF32-representable terms without introducing ties.
+        k[:, 0] = key_ids % 256
+        k[:, 1] = (key_ids // 256) * 256
+        ids, scores = fused_score_topk(q, k, topk)
+        expected_scores = q @ k.T
+        expected = expected_scores.topk(topk, dim=-1).indices
+        assert_equal(ids.sort(dim=-1).values, expected.sort(dim=-1).values)
+        assert_equal(scores, expected_scores.gather(1, ids))
+
     @parameterize("case", [(98_304, 512, 46), (524_288, 1311, 22)])
     def test_wide_sample_threshold_matches_sort(self, case):
         keys, topk, rank = case

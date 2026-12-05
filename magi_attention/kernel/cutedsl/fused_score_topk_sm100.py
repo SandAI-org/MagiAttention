@@ -31,7 +31,7 @@ from quack.cute_dsl_utils import (
     get_max_active_clusters,
     mlir_namedtuple,
 )
-from quack.epilogue.ops import EpiSmemBytes
+from quack.gemm_base import EpiSmemBytes
 from quack.gemm_sm100 import GemmSm100
 from quack.gemm_tvm_ffi_utils import (
     make_fake_scheduler_args,

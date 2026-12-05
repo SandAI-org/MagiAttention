@@ -457,10 +457,14 @@ def fused_score_topk(
     else:
         out_i = torch.empty(R, k, dtype=torch.int64, device=dev)
         out_v = torch.empty(R, k, dtype=torch.float32, device=dev)
+    # Hopper's ordered CuTe selector keeps the candidate keys and packed
+    # output staging in shared memory. Queue wider rows for exact selection.
+    ordered = packed is None or order == "key"
+    select_cap = min(cap, 32768) if cute_sel and not sm100 and ordered else cap
     # rows with at most cap / 2 candidates (the usual case: cap >= 4 k, count
     # ~ (1 + alpha) k) on half the lanes; 16 warps (more warps make the 31
     # cross-warp reductions of the bisection slower)
-    tier = cap // 2 if (2 * k <= cap // 2 and cap >= 2048) else 0
+    tier = select_cap // 2 if 2 * k <= select_cap // 2 and select_cap >= 2048 else 0
     slot = torch.zeros(1, dtype=torch.int32, device=dev)
     row_slot = torch.empty(R, dtype=torch.int32, device=dev)
     slot_row = torch.empty(
@@ -473,7 +477,7 @@ def fused_score_topk(
             tile_cnt,
             tile_base,
             k,
-            cap,
+            select_cap,
             tier,
             BN,
             out_i,
@@ -524,7 +528,10 @@ def fused_score_topk(
     if exclude is not None:
         lp_kw = dict(win_ptr=exclude.words, NWR=exclude.words.shape[1], WIN=True)
     rounds = triton.cdiv(R, fb_slots)
-    fb_block, fb_cols = (32, 4) if sm100 else (_FB_SCORE_BLOCK, _FB_SCORE_COLS)
+    # A 64-column FP32 tile with 1024 features alone exceeds Hopper SMEM.
+    fb_block, fb_cols = (
+        (32, 4) if sm100 or K == 1024 else (_FB_SCORE_BLOCK, _FB_SCORE_COLS)
+    )
     fb_grid = triton.cdiv(S, fb_block * fb_cols)
     for rnd in range(rounds):
         base = rnd * fb_slots
@@ -540,6 +547,7 @@ def fused_score_topk(
             K=K,
             BLOCK=fb_block,
             num_warps=4,
+            num_stages=1,
             COLS=fb_cols,
             slot_base=base,
             **lp_kw,

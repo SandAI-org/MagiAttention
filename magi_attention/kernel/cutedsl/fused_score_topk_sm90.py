@@ -14,6 +14,7 @@
 
 """Emit thresholded top-k candidates from a tiled score GEMM on SM90."""
 
+import inspect
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import NamedTuple, Optional, Tuple
@@ -108,80 +109,28 @@ class MmaTF32Op(MmaOp):
         )
 
 
-class GemmU8Sm90(GemmSm90):
-    """QuACK's Hopper GEMM on uint8 x uint8 -> int32 (wgmma .u8, K = 32 per
-    instruction; the default tile K of 128 bytes gives the 128B swizzle).
-    QuACK accepts 8-bit operands as is; fp8_fast_accum=True disables its fp8
-    slow-accumulation path (int32 accumulation is exact)."""
+# Newer QuACK takes scale-factor and auxiliary-A operands in the kernel ABI.
+_QUACK_HAS_SCALED_KERNEL = (
+    "tma_atom_sfa" in inspect.signature(GemmSm90.kernel).parameters
+)
+
+
+class _ScoreGemmSm90(GemmSm90):
+    """QuACK mainloop with the selector's unsigned byte or TF32 operands."""
 
     def __init__(
         self,
         acc_dtype: type[cutlass.Numeric],
-        a_dtype: type[cutlass.Numeric],
+        operand_dtype: type[cutlass.Numeric],
         tile_shape_mnk: tuple[int, int] | tuple[int, int, int],
         cluster_shape_mnk: tuple[int, int, int],
-        **kw,
+        **kwargs,
     ) -> None:
-        """Configure the parent GEMM for exact integer accumulation."""
-        kw.setdefault("fp8_fast_accum", True)
-        super().__init__(acc_dtype, a_dtype, tile_shape_mnk, cluster_shape_mnk, **kw)
-
-    @cute.jit
-    def mma(
-        self,
-        ab_pipeline: cutlass.pipeline.PipelineAsync,
-        ab_read_state: cutlass.pipeline.PipelineState,
-        mma_fn: partial,
-        acc: cute.Tensor,
-        acc_slow: cute.Tensor | None,
-        k_tile_cnt: Int32,
-        warp_group_idx: Int32,
-    ) -> cutlass.pipeline.PipelineState:
-        """Run the WGMMA pipeline with integer accumulator registers."""
-        # QuACK allocates 32-bit floating-point registers for its SM90 mainloop.
-        # Integer WGMMA and the score epilogue use an integer view of the same registers.
-        int_acc = cute.recast_tensor(acc, Int32)
-        tiled_mma, _, fragment_a, fragment_b = mma_fn.args
-        int_mma = partial(mma_fn.func, tiled_mma, int_acc, fragment_a, fragment_b)
-        return super().mma(
-            ab_pipeline,
-            ab_read_state,
-            int_mma,
-            int_acc,
-            acc_slow,
-            k_tile_cnt,
-            warp_group_idx,
+        super().__init__(
+            acc_dtype, operand_dtype, tile_shape_mnk, cluster_shape_mnk, **kwargs
         )
+        self.operand_dtype = operand_dtype
 
-
-class GemmTF32Sm90(GemmSm90):
-    """QuACK's Hopper GEMM with the TF32 atom (fp32 A/B in gmem; one MMA atom per warpgroup)."""
-
-    cta_tile_shape_mnk: tuple[int, int, int]
-
-    def _setup_tiled_mma(self) -> None:
-        """Install the TF32 warpgroup atom and its compatible tile shape."""
-        atom_m, atom_n, _ = self.atom_layout_mnk
-        assert atom_n == 1, "the filter epilogue assumes one MMA atom along N"
-        mma_op = MmaTF32Op(
-            self.acc_dtype,
-            (64, self.cta_tile_shape_mnk[1], 8),
-            OperandSource.SMEM,
-            self.a_layout.sm90_mma_major_mode(),
-            self.b_layout.sm90_mma_major_mode(),
-        )
-        self.tiled_mma = cute.make_tiled_mma(
-            cute.make_mma_atom(mma_op), self.atom_layout_mnk
-        )
-        tile_k = self.cta_tile_shape_mnk[2] if self.cta_tile_shape_mnk[2] > 0 else 32
-        assert tile_k % 8 == 0 and tile_k * 4 % 128 == 0
-        self.cta_tile_shape_mnk = (
-            self.cta_tile_shape_mnk[0],
-            self.cta_tile_shape_mnk[1],
-            tile_k,
-        )
-
-    # GemmSm90.__call__ with its "a_dtype should be float16 or float8" check relaxed to fp32.
     @cute.jit
     def __call__(
         self,
@@ -193,9 +142,19 @@ class GemmTF32Sm90(GemmSm90):
         scheduler_args: TileSchedulerOptions,
         varlen_args: Optional[VarlenArguments],
         stream: cuda.CUstream,
-        trace_ptr: Optional[cutlass.Int64] = None,
     ) -> None:
-        """Launch the Hopper GEMM with FP32 operands for TF32 MMA."""
+        """Launch on batch-last feature views using the selector MMA dtype."""
+
+        # Older CuTe versions reconstruct uint8 tensors as signless bytes
+        # through TVM FFI. TMA copies the same bytes, and MMA uses the
+        # configured unsigned operand type.
+        self.a_dtype = mA.element_type
+        self.b_dtype = mB.element_type
+        if const_expr(self.operand_dtype == cutlass.Uint8):
+            if const_expr(self.a_dtype.width != 8 or self.b_dtype.width != 8):
+                raise TypeError("The unsigned selector requires byte tensors")
+            self.a_dtype = cutlass.Uint8
+            self.b_dtype = cutlass.Uint8
 
         # Concat layout: interleave the non-contiguous dim (detected via leading_dim).
         mA, mB, mD, mC = [
@@ -206,23 +165,24 @@ class GemmTF32Sm90(GemmSm90):
         ]
 
         # setup static attributes before smem/grid/tma computation
-        self.a_dtype = mA.element_type
-        self.b_dtype = mB.element_type
         self.d_dtype = mD.element_type if mD is not None else None
         self.c_dtype = mC.element_type if mC is not None else None
+        self.a_smem_dtype = self.a_dtype
+        self.b_smem_dtype = self.b_dtype
+        self.a_tma_internal_dtype = None
+        self.b_tma_internal_dtype = None
+        self.sf_dtype = None
         self.a_layout = LayoutEnum.from_tensor(mA)
         self.b_layout = LayoutEnum.from_tensor(mB)
         self.d_layout = LayoutEnum.from_tensor(mD) if mD is not None else None
         self.c_layout = LayoutEnum.from_tensor(mC) if mC is not None else None
 
-        if const_expr(self.a_dtype.width == 16 and self.a_dtype != self.b_dtype):
-            raise TypeError(f"Type mismatch: {self.a_dtype} != {self.b_dtype}")
-        if const_expr(self.a_dtype.width != self.b_dtype.width):
+        if const_expr(
+            self.a_dtype != self.operand_dtype or self.a_dtype != self.b_dtype
+        ):
             raise TypeError(
-                f"Type width mismatch: {self.a_dtype.width} != {self.b_dtype.width}"
+                f"Unexpected selector GEMM dtypes {self.a_dtype}, {self.b_dtype}"
             )
-        if const_expr(self.a_dtype.width != 32):
-            raise TypeError("the TF32 GEMM takes fp32 A and B")
 
         if const_expr(varlen_args is None):
             varlen_args = VarlenArguments()
@@ -230,6 +190,8 @@ class GemmTF32Sm90(GemmSm90):
         varlen_m = varlen_args.mCuSeqlensM is not None  # type: ignore[union-attr]
         varlen_k = varlen_args.mCuSeqlensK is not None  # type: ignore[union-attr]
 
+        self.varlen_m = varlen_m
+        self.varlen_k = varlen_k
         self._setup_attributes(epilogue_args)
 
         a_smem_layout = cute.slice_(self.a_smem_layout_staged, (None, None, 0))
@@ -326,12 +288,18 @@ class GemmTF32Sm90(GemmSm90):
         self.shared_storage = SharedStorage
 
         # Launch the kernel synchronously
+        scale_operands = (
+            (None, None, None, None) if const_expr(_QUACK_HAS_SCALED_KERNEL) else ()
+        )
+        scale_layouts = (None, None) if const_expr(_QUACK_HAS_SCALED_KERNEL) else ()
+        auxiliary_a = (None, None, None) if const_expr(_QUACK_HAS_SCALED_KERNEL) else ()
         self.kernel(
             self.tiled_mma,
             tma_atom_a,
             tma_tensor_a if const_expr(not self.gather_A) else mA,
             tma_atom_b,
             tma_tensor_b,
+            *scale_operands,
             tma_atom_d,
             tma_tensor_d,
             tma_atom_c,
@@ -341,11 +309,12 @@ class GemmTF32Sm90(GemmSm90):
             self.cluster_layout_mnk,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
+            *scale_layouts,
             self.epi_smem_layout_staged,
             self.epi_c_smem_layout_staged,
+            *auxiliary_a,
             tile_sched_params,
             TileSchedulerCls,
-            trace_ptr,
         ).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
@@ -355,6 +324,81 @@ class GemmTF32Sm90(GemmSm90):
             use_pdl=self.use_pdl,
         )
         return
+
+
+class GemmU8Sm90(_ScoreGemmSm90):
+    """QuACK's Hopper GEMM on uint8 x uint8 -> int32 (wgmma .u8, K = 32 per
+    instruction; the default tile K of 128 bytes gives the 128B swizzle).
+    QuACK accepts 8-bit operands as is; fp8_fast_accum=True disables its fp8
+    slow-accumulation path (int32 accumulation is exact)."""
+
+    def __init__(
+        self,
+        acc_dtype: type[cutlass.Numeric],
+        a_dtype: type[cutlass.Numeric],
+        tile_shape_mnk: tuple[int, int] | tuple[int, int, int],
+        cluster_shape_mnk: tuple[int, int, int],
+        **kw,
+    ) -> None:
+        """Configure the parent GEMM for exact integer accumulation."""
+        kw.setdefault("fp8_fast_accum", True)
+        super().__init__(acc_dtype, a_dtype, tile_shape_mnk, cluster_shape_mnk, **kw)
+
+    @cute.jit
+    def mma(
+        self,
+        ab_pipeline: cutlass.pipeline.PipelineAsync,
+        ab_read_state: cutlass.pipeline.PipelineState,
+        mma_fn: partial,
+        acc: cute.Tensor,
+        acc_slow: cute.Tensor | None,
+        k_tile_cnt: Int32,
+        warp_group_idx: Int32,
+    ) -> cutlass.pipeline.PipelineState:
+        """Run the WGMMA pipeline with integer accumulator registers."""
+        # QuACK allocates 32-bit floating-point registers for its SM90 mainloop.
+        # Integer WGMMA and the score epilogue use an integer view of the same registers.
+        int_acc = cute.recast_tensor(acc, Int32)
+        tiled_mma, _, fragment_a, fragment_b = mma_fn.args
+        int_mma = partial(mma_fn.func, tiled_mma, int_acc, fragment_a, fragment_b)
+        return GemmSm90.mma(
+            self,
+            ab_pipeline,
+            ab_read_state,
+            int_mma,
+            int_acc,
+            acc_slow,
+            k_tile_cnt,
+            warp_group_idx,
+        )
+
+
+class GemmTF32Sm90(_ScoreGemmSm90):
+    """QuACK's Hopper GEMM with the TF32 atom (fp32 A/B in gmem; one MMA atom per warpgroup)."""
+
+    cta_tile_shape_mnk: tuple[int, int, int]
+
+    def _setup_tiled_mma(self) -> None:
+        """Install the TF32 warpgroup atom and its compatible tile shape."""
+        atom_m, atom_n, _ = self.atom_layout_mnk
+        assert atom_n == 1, "the filter epilogue assumes one MMA atom along N"
+        mma_op = MmaTF32Op(
+            self.acc_dtype,
+            (64, self.cta_tile_shape_mnk[1], 8),
+            OperandSource.SMEM,
+            self.a_layout.sm90_mma_major_mode(),
+            self.b_layout.sm90_mma_major_mode(),
+        )
+        self.tiled_mma = cute.make_tiled_mma(
+            cute.make_mma_atom(mma_op), self.atom_layout_mnk
+        )
+        tile_k = self.cta_tile_shape_mnk[2] if self.cta_tile_shape_mnk[2] > 0 else 32
+        assert tile_k % 8 == 0 and tile_k * 4 % 128 == 0
+        self.cta_tile_shape_mnk = (
+            self.cta_tile_shape_mnk[0],
+            self.cta_tile_shape_mnk[1],
+            tile_k,
+        )
 
 
 @mlir_namedtuple
@@ -472,6 +516,7 @@ class _TopKCandidateEpilogue:
         epi_read_state: cutlass.pipeline.PipelineState | None,
         epi_producer_state: cutlass.pipeline.PipelineState | None,
         *args: object,
+        **kwargs: object,
     ) -> tuple[
         cutlass.pipeline.PipelineState | None, cutlass.pipeline.PipelineState | None
     ]:
@@ -929,7 +974,6 @@ def _compile_fused_score_topk(
         sched,
         None,
         stream,
-        None,
         options="--enable-tvm-ffi",
     )
     return fn
@@ -1069,6 +1113,5 @@ def fused_score_topk_sm90(
         None,
         args,
         sched,
-        None,
         None,
     )
