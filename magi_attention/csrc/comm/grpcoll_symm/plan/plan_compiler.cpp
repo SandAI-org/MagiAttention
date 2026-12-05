@@ -317,7 +317,7 @@ TransferPlan compile_group_cast_plan(
   plan.has_lse = has_lse;
   plan.num_heads = num_heads;
   plan.lse_elem_bytes = lse_elem_bytes;
-  plan.can_use_ce = true;
+  plan.can_use_ce = false;
 
   for (int g = 0; g < num_groups; ++g) {
     plan.input_tb[g] = input_tb[g];
@@ -408,7 +408,10 @@ TransferPlan compile_group_cast_plan(
   plan.local_slot_bytes = cast_layouts[rank].slot_bytes;
   plan.max_slot_bytes = max_slot_bytes;
 
-  for (int dst = 0; dst < world_size; ++dst) {
+  // Emit per-destination transfers in rotated peer order (rank + 1 + dst_step) % world_size
+  // so concurrent senders target distinct receivers at each step and self-transfers run last.
+  for (int dst_step = 0; dst_step < world_size; ++dst_step) {
+    const int dst = (rank + 1 + dst_step) % world_size;
     const auto coalesced = coalesce_token_intervals(send_splits[rank][dst], recv_splits[rank][dst]);
     if (coalesced.empty()) {
       continue;
@@ -445,6 +448,19 @@ TransferPlan compile_group_cast_plan(
           plan.ce_segments,
           plan.chunk_tasks);
     }
+  }
+  std::sort(plan.remote_notify_ranks.begin(), plan.remote_notify_ranks.end());
+
+  if (!plan.ce_segments.empty() && plan.ce_segments.size() <= kMaxCeSegments) {
+    uint64_t total_ce_bytes = 0;
+    for (const auto& seg : plan.ce_segments) {
+      total_ce_bytes += seg.nbytes;
+    }
+    const uint64_t min_total_bytes = static_cast<uint64_t>(plan.ce_segments.size()) * kMinAvgCeSegmentBytes;
+    plan.can_use_ce = (total_ce_bytes >= min_total_bytes);
+  }
+  if (!plan.can_use_ce) {
+    std::vector<CeSegment>().swap(plan.ce_segments);
   }
 
   for (int src = 0; src < world_size; ++src) {
@@ -484,6 +500,8 @@ TransferPlan compile_group_reduce_plan(
       input_split_sizes_per_rank.size() == ws && output_split_sizes_per_rank.size() == ws && dst_index_per_rank.size() == ws && src_indices_per_rank.size() == ws,
       "All per-rank group_reduce routing tables must have length world_size");
 
+  (void)requires_dtype_cast;
+
   TransferPlan plan;
   plan.plan_id = next_transfer_plan_id();
   plan.kind = TransferPlanKind::kReduce;
@@ -493,7 +511,7 @@ TransferPlan compile_group_reduce_plan(
   plan.has_lse = has_lse;
   plan.num_heads = num_heads;
   plan.lse_elem_bytes = lse_elem_bytes;
-  plan.can_use_ce = !requires_dtype_cast && (input_tb[0] == comm_tb[0]);
+  plan.can_use_ce = false;
 
   for (int g = 0; g < num_groups; ++g) {
     plan.input_tb[g] = input_tb[g];
@@ -654,7 +672,10 @@ TransferPlan compile_group_reduce_plan(
         });
   }
 
-  for (int dst = 0; dst < world_size; ++dst) {
+  // Emit per-destination staging transfers in rotated peer order (rank + 1 + dst_step) % world_size
+  // so concurrent senders target distinct owners at each step and self-staging runs last.
+  for (int dst_step = 0; dst_step < world_size; ++dst_step) {
+    const int dst = (rank + 1 + dst_step) % world_size;
     const auto coalesced = coalesce_token_intervals(send_splits[rank][dst], recv_splits[rank][dst]);
     if (coalesced.empty()) {
       continue;
@@ -670,13 +691,22 @@ TransferPlan compile_group_reduce_plan(
 
     const auto& dst_layout = reduce_layouts[dst];
     if (has_lse) {
-      emit_lse_transfers_for_target(dst, coalesced, dst_layout.lse_offset, lse_row_bytes, plan.can_use_ce, plan.ce_segments, plan.chunk_tasks);
+      emit_lse_transfers_for_target(dst, coalesced, dst_layout.lse_offset, lse_row_bytes, /*emit_ce=*/false, plan.ce_segments, plan.chunk_tasks);
     }
     for (int g = 0; g < num_groups; ++g) {
       emit_data_transfers_for_target(
-          dst, static_cast<uint8_t>(g), coalesced, dst_layout.group_offset[g], plan.input_tb[g], plan.comm_tb[g], plan.can_use_ce, plan.ce_segments, plan.chunk_tasks);
+          dst,
+          static_cast<uint8_t>(g),
+          coalesced,
+          dst_layout.group_offset[g],
+          plan.input_tb[g],
+          plan.comm_tb[g],
+          /*emit_ce=*/false,
+          plan.ce_segments,
+          plan.chunk_tasks);
     }
   }
+  std::sort(plan.remote_notify_ranks.begin(), plan.remote_notify_ranks.end());
 
   for (int src = 0; src < world_size; ++src) {
     if (recv_splits[src][rank].empty()) {

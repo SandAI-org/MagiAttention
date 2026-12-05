@@ -902,12 +902,16 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
       void* sig_dsts[kMaxLsaRanks];
       const void* sig_srcs[kMaxLsaRanks];
       size_t sig_sizes[kMaxLsaRanks];
-      const size_t notify_count = plan.remote_notify_ranks.size();
-      for (size_t i = 0; i < notify_count; ++i) {
-        const int dst_r = plan.remote_notify_ranks[i];
-        sig_dsts[i] = SymmWorkspace::data_ready_epoch_ptr(ctx_->peer_workspace(dst_r), buf_idx_, s, plan.rank);
-        sig_srcs[i] = local_epoch_staging;
-        sig_sizes[i] = sizeof(uint64_t);
+      size_t notify_count = 0;
+      for (int dst_step = 0; dst_step < plan.world_size - 1; ++dst_step) {
+        const int dst_r = (plan.rank + 1 + dst_step) % plan.world_size;
+        if ((remote_notify_mask & static_cast<uint8_t>(1u << dst_r)) == 0u) {
+          continue;
+        }
+        sig_dsts[notify_count] = SymmWorkspace::data_ready_epoch_ptr(ctx_->peer_workspace(dst_r), buf_idx_, s, plan.rank);
+        sig_srcs[notify_count] = local_epoch_staging;
+        sig_sizes[notify_count] = sizeof(uint64_t);
+        ++notify_count;
       }
       copy_engine_push(raw_comm_stream, sig_dsts, sig_srcs, sig_sizes, notify_count);
     }
@@ -1402,12 +1406,16 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
       void* sig_dsts[kMaxLsaRanks];
       const void* sig_srcs[kMaxLsaRanks];
       size_t sig_sizes[kMaxLsaRanks];
-      const size_t notify_count = plan.remote_notify_ranks.size();
-      for (size_t i = 0; i < notify_count; ++i) {
-        const int dst_r = plan.remote_notify_ranks[i];
-        sig_dsts[i] = SymmWorkspace::data_ready_epoch_ptr(ctx_->peer_workspace(dst_r), buf_idx_, s, plan.rank);
-        sig_srcs[i] = local_epoch_staging;
-        sig_sizes[i] = sizeof(uint64_t);
+      size_t notify_count = 0;
+      for (int dst_step = 0; dst_step < plan.world_size - 1; ++dst_step) {
+        const int dst_r = (plan.rank + 1 + dst_step) % plan.world_size;
+        if ((remote_notify_mask & static_cast<uint8_t>(1u << dst_r)) == 0u) {
+          continue;
+        }
+        sig_dsts[notify_count] = SymmWorkspace::data_ready_epoch_ptr(ctx_->peer_workspace(dst_r), buf_idx_, s, plan.rank);
+        sig_srcs[notify_count] = local_epoch_staging;
+        sig_sizes[notify_count] = sizeof(uint64_t);
+        ++notify_count;
       }
       copy_engine_push(raw_comm_stream, sig_dsts, sig_srcs, sig_sizes, notify_count);
     }

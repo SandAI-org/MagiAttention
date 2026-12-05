@@ -73,8 +73,9 @@ struct TransferPlan {
   std::vector<size_t> slot_bytes_per_rank;
   size_t max_slot_bytes = 0;
 
-  // True iff Copy Engine raw byte copies can execute the send phase without dtype conversion.
-  bool can_use_ce = true;
+  // True iff group_cast qualifies for 0-SM Copy Engine bulk transfers (bounded segment
+  // count and large average contiguous segment size without dtype conversion).
+  bool can_use_ce = false;
 
   // Peer handshake sets (strictly ascending remote LSA ranks in [0, world_size), excluding rank).
   bool has_self_target = false;
