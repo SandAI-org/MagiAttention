@@ -350,39 +350,47 @@ def select_short_rows_kernel(scratch, info, offsets, out_offsets, ids, scores):
 
 
 @triton.jit(do_not_specialize=["first", "rows", "width"])
-def score_wide_rows_kernel(
-    query,
-    key,
-    bitmap,
-    row_info,
-    pool_rows,
-    scratch,
-    first,
-    rows,
-    width,
+def score_varlen_rows_kernel(
+    query: tl.tensor,
+    key: tl.tensor,
+    bitmap: tl.tensor,
+    row_info: tl.tensor,
+    pool_rows: tl.tensor,
+    output: tl.tensor,
+    first: tl.tensor,
+    rows: tl.tensor,
+    width: tl.tensor,
     F: tl.constexpr,
     BLOCK_F: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
-):
+    offsets: tl.tensor = None,
+    thresholds: tl.tensor = None,
+    counts: tl.tensor = None,
+    CAPACITY: tl.constexpr = 0,
+    SAMPLE_KEYS: tl.constexpr = False,
+) -> None:
+    """Score ragged row tiles, optionally filtering scores into candidate records."""
     row_start = first + tl.program_id(0) * BLOCK_M
     row_stop = tl.minimum(row_start + BLOCK_M, first + rows)
     col_start = tl.program_id(1) * BLOCK_N
     row = row_start + tl.arange(0, BLOCK_M)
     col = col_start + tl.arange(0, BLOCK_N)
     feat = tl.arange(0, BLOCK_F)
-    # Rows are contiguous by pool. A CTA that crosses a pool boundary uses
-    # a separate dot for each segment and keeps the same output row stride.
+    # Use a common K base for all active Q rows of a dot product.
     start = row_start
     while start < row_stop:
         pool = tl.load(row_info + start * 6 + 4)
         stop = tl.minimum(tl.load(pool_rows + pool + 1), row_stop)
         mask = (row >= start) & (row < stop)
-        nkeys = tl.load(row_info + start * 6 + 1)
-        output = tl.full((BLOCK_M, BLOCK_N), -float("inf"), tl.float32)
-        if col_start < nkeys:
+        if SAMPLE_KEYS:
+            nkeys = width
+            base = pool.to(tl.int64) * width
+        else:
+            nkeys = tl.load(row_info + start * 6 + 1)
             base = tl.load(row_info + start * 6).to(tl.int64)
-            score = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+        score = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+        if col_start < nkeys:
             for f0 in range(triton.cdiv(F, BLOCK_F)):
                 f = f0 * BLOCK_F + feat
                 q = tl.load(
@@ -395,21 +403,47 @@ def score_wide_rows_kernel(
                     (col[None, :] < nkeys) & (f[:, None] < F),
                     other=0.0,
                 )
+                if q.dtype != k.dtype:
+                    q, k = q.to(tl.float32), k.to(tl.float32)
                 score = tl.dot(q, k, score, input_precision="tf32")
-            bitmap_offset = tl.load(row_info + row * 6 + 2, mask, other=0)
-            bit = tl.load(
-                bitmap + bitmap_offset[:, None] + col[None, :] // 32,
-                mask[:, None] & (col[None, :] < nkeys),
-                other=0,
-            )
-            keep = (col[None, :] < nkeys) & (((bit >> (col[None, :] % 32)) & 1) == 0)
-            output = tl.where(keep, score, output)
-        dst = (row - first).to(tl.int64) * width
-        tl.store(
-            scratch + dst[:, None] + col[None, :],
-            output,
-            mask[:, None] & (col[None, :] < width),
-        )
+            if not SAMPLE_KEYS:
+                bitmap_offset = tl.load(row_info + row * 6 + 2, mask, other=0)
+                bit = tl.load(
+                    bitmap + bitmap_offset[:, None] + col[None, :] // 32,
+                    mask[:, None] & (col[None, :] < nkeys),
+                    other=-1,
+                )
+                score = tl.where(
+                    ((bit >> (col[None, :] % 32)) & 1) == 0, score, -float("inf")
+                )
+            if CAPACITY:
+                threshold = tl.load(thresholds + row, mask, other=float("inf"))
+                keep = (
+                    mask[:, None]
+                    & (col[None, :] < nkeys)
+                    & (score >= threshold[:, None])
+                )
+                keep = keep & (score > -float("inf"))
+                increments = keep.to(tl.int32)
+                total = tl.sum(increments, 1)
+                begin = tl.atomic_add(
+                    counts + row - first, total, mask & (total > 0), sem="relaxed"
+                )
+                pos = begin[:, None] + tl.cumsum(increments, 1) - 1
+                record = (col[None, :].to(tl.uint64) << 32) | score.to(
+                    tl.uint32, bitcast=True
+                ).to(tl.uint64)
+                dst = (row - first).to(tl.int64) * width
+                tl.store(output + dst[:, None] + pos, record, keep & (pos < CAPACITY))
+        if not CAPACITY:
+            if offsets is None:
+                dst = (row - first).to(tl.int64) * width
+                score = tl.where(col[None, :] < nkeys, score, -float("inf"))
+                valid = col[None, :] < width
+            else:
+                dst = tl.load(offsets + row, mask, other=0).to(tl.int64)
+                valid = col[None, :] < nkeys
+            tl.store(output + dst[:, None] + col[None, :], score, mask[:, None] & valid)
         start = stop
 
 

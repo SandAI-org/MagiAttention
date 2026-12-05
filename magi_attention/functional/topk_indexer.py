@@ -590,37 +590,23 @@ def _select_wide_pools(
     scores: torch.Tensor | None,
 ) -> None:
     """Score and select groups whose candidate budget exceeds the fused capacity."""
-    """Exact radix selection when the candidate CTAs exceed shared memory."""
-    rows, features = query.shape
+    rows = len(query)
     topk = max(plan.widths)
     max_keys = max(plan.keys)
-    # The ordered candidate CTA keeps one int32 key per lane in shared
-    # memory; the 65536-lane variant cannot launch on SM100/SM103.
     slots = min(rows, max(1, (512 << 20) // (4 * max_keys)))
     scratch = query.new_empty((slots, max_keys), dtype=torch.float32)
     slot_rows = torch.arange(rows, dtype=torch.int32, device=query.device)
     count = torch.full((1,), rows, dtype=torch.int32, device=query.device)
-    block_m, block_n = 16, 128
     for first in range(0, rows, slots):
-        wave = min(slots, rows - first)
-        varlen_kernels.score_wide_rows_kernel[
-            (triton.cdiv(wave, block_m), triton.cdiv(max_keys, block_n))
-        ](
+        _score_varlen_rows(
             query,
             key,
             bitmap,
-            plan.row_info,
-            plan.cu_rows,
+            plan,
             scratch,
-            first,
-            wave,
-            max_keys,
-            features,
-            64,
-            block_m,
-            block_n,
-            num_warps=4,
-            num_stages=1,
+            width=max_keys,
+            first=first,
+            rows=min(slots, rows - first),
         )
         select_topk_from_queued_scores(
             scratch,
@@ -635,6 +621,55 @@ def _select_wide_pools(
         )
 
 
+def supports_varlen_fused_score_topk(device: torch.device) -> bool:
+    """Whether a packed score filter is available on the requested device."""
+    return device.type == "cuda" and (is_hopper(device) or is_blackwell(device))
+
+
+def _score_varlen_rows(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    bitmap: torch.Tensor,
+    plan: VarlenTopKLayout,
+    output: torch.Tensor,
+    *,
+    width: int,
+    first: int = 0,
+    rows: int | None = None,
+    offsets: torch.Tensor | None = None,
+    thresholds: torch.Tensor | None = None,
+    counts: torch.Tensor | None = None,
+    sample_keys: bool = False,
+) -> None:
+    """Launch one scored tile grid for a band of packed query rows."""
+    rows = len(query) if rows is None else rows
+    block_m, block_n = 16, 128
+    varlen_kernels.score_varlen_rows_kernel[
+        (triton.cdiv(rows, block_m), triton.cdiv(width, block_n))
+    ](
+        query,
+        key,
+        bitmap,
+        plan.row_info,
+        plan.cu_rows,
+        output,
+        first,
+        rows,
+        output.shape[-1] if counts is not None else width,
+        query.shape[-1],
+        64,
+        block_m,
+        block_n,
+        offsets,
+        thresholds,
+        counts,
+        plan.candidate_capacity if counts is not None else 0,
+        sample_keys,
+        num_warps=4,
+        num_stages=1,
+    )
+
+
 def varlen_fused_score_topk(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -642,8 +677,9 @@ def varlen_fused_score_topk(
     plan: VarlenTopKLayout,
     *,
     return_scores: bool = True,
+    backend: Literal["auto", "cutedsl", "triton"] = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Select keys for independent query/key groups on Blackwell.
+    """Select keys for independent groups with a fused score filter.
 
     Args:
         query: Feature rows concatenated in group order.
@@ -651,6 +687,7 @@ def varlen_fused_score_topk(
         bitmap: Packed per-query key exclusions for the plan.
         plan: Query and key group layout and flat output offsets.
         return_scores: Also return one FP32 score per selected index.
+        backend: Auto uses the native Blackwell filter or the Triton filter on Hopper.
 
     Returns:
         Flat int32 indices in group-local coordinates and optional flat scores.
@@ -659,8 +696,17 @@ def varlen_fused_score_topk(
     fp16 = query.dtype == torch.float16
     if query.device != key.device or query.device != bitmap.device:
         raise ValueError("Query, key, and exclusion bitmap must be on the same device")
-    if not query.is_cuda or not is_blackwell(query.device):
-        raise ValueError("Varlen fused score top-k requires Blackwell")
+    if not supports_varlen_fused_score_topk(query.device):
+        raise ValueError("Varlen fused score top-k requires Hopper or Blackwell")
+    match backend:
+        case "auto":
+            use_triton = is_hopper(query.device)
+        case "triton":
+            use_triton = True
+        case "cutedsl" if is_blackwell(query.device):
+            use_triton = False
+        case _:
+            raise ValueError(f"Unsupported varlen score filter backend {backend!r}")
 
     q = query if fp16 else tf32_round(query)
     f = q.shape[-1]
@@ -671,31 +717,38 @@ def varlen_fused_score_topk(
     if plan.small_scores is not None:
         panel_ids, offsets, size = plan.small_scores
         scratch = q.new_empty(size)
-        a = q.index_select(0, plan.panel_queries)
-        b = key.view(-1, plan.panel_width, f)
-        stripe = max(128, (16 * 1024**2 // (4 * f * len(b) * 128)) * 128)
-        for first in range(0, plan.panel_width, stripe):
-            width = min(stripe, plan.panel_width - first)
-            # Keep the exact SM100 tensor-core score accumulation at close cutoffs.
-            vals = gemm(
-                a,
-                b[:, first : first + width].float().mT,
-                cu_seqlens_m=plan.cu_panel_rows,
-                tuned=False,
+        if use_triton:
+            _score_varlen_rows(
+                q, key, bitmap, plan, scratch, width=max(plan.keys), offsets=offsets
             )
-            varlen_kernels.store_score_stripe_kernel[(len(a), triton.cdiv(width, 256))](
-                vals,
-                bitmap,
-                plan.row_info,
-                plan.panels,
-                panel_ids,
-                plan.panel_queries,
-                offsets,
-                scratch,
-                first,
-                width,
-                256,
-            )
+        else:
+            a = q.index_select(0, plan.panel_queries)
+            b = key.view(-1, plan.panel_width, f)
+            stripe = max(128, (16 * 1024**2 // (4 * f * len(b) * 128)) * 128)
+            for first in range(0, plan.panel_width, stripe):
+                width = min(stripe, plan.panel_width - first)
+                # Keep the exact SM100 tensor-core score accumulation at close cutoffs.
+                vals = gemm(
+                    a,
+                    b[:, first : first + width].float().mT,
+                    cu_seqlens_m=plan.cu_panel_rows,
+                    tuned=False,
+                )
+                varlen_kernels.store_score_stripe_kernel[
+                    (len(a), triton.cdiv(width, 256))
+                ](
+                    vals,
+                    bitmap,
+                    plan.row_info,
+                    plan.panels,
+                    panel_ids,
+                    plan.panel_queries,
+                    offsets,
+                    scratch,
+                    first,
+                    width,
+                    256,
+                )
         varlen_kernels.select_short_rows_kernel[(r,)](
             scratch, plan.row_info, offsets, plan.offsets, ids, scores, num_warps=8
         )
@@ -705,7 +758,18 @@ def varlen_fused_score_topk(
         return ids, scores
     rectangular = not return_scores and len(plan.keys) == 1
     sampled = key.index_select(0, plan.sampled_keys)
-    if rectangular:
+    if use_triton:
+        sample_scores = q.new_empty((r, plan.sample_count), dtype=torch.float32)
+        _score_varlen_rows(
+            q,
+            sampled,
+            bitmap,
+            plan,
+            sample_scores,
+            width=plan.sample_count,
+            sample_keys=True,
+        )
+    elif rectangular:
         sample_mm_kwargs = {"out_dtype": torch.float32} if fp16 else {}
         sample_scores = torch.mm(q, sampled.T, **sample_mm_kwargs)
     else:
@@ -738,14 +802,32 @@ def varlen_fused_score_topk(
         dtype=torch.int64,
         device=q.device,
     )
-    for wave, (output, tiles, qids, cu) in enumerate(plan.score_waves):
+    if use_triton:
+        rows = torch.arange(r, dtype=torch.int32, device=q.device)
+        waves = tuple((output, None, None, None) for output in rows.split(len(buf)))
+    else:
+        waves = plan.score_waves
+    first = 0
+    for output, tiles, qids, cu in waves:
         n = len(output)
         candidates = buf[:n]
         counts[:n].zero_()
-        if rectangular:
+        if use_triton:
+            _score_varlen_rows(
+                q,
+                key,
+                bitmap,
+                plan,
+                candidates,
+                width=max_keys,
+                first=first,
+                rows=n,
+                thresholds=thresholds,
+                counts=counts[:n],
+            )
+        elif rectangular:
             # A single pool has contiguous Q rows per wave and a contiguous
             # valid K prefix. Reuse the bounded candidate buffer across waves.
-            first = wave * r // len(plan.score_waves)
             rows = slice(first, first + n)
             fused_score_topk_sm100(
                 q[rows],
@@ -768,6 +850,7 @@ def varlen_fused_score_topk(
                 panels=tiles,
                 cu_rows=cu,
             )
+        first += n
         select_topk_from_candidates(
             candidates,
             counts[:n],

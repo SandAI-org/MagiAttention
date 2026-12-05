@@ -26,6 +26,9 @@ def _sum_selected_key_softmax(
     indices: tl.tensor,
     valid_queries: tl.tensor,
     output: tl.tensor,
+    row_offsets: tl.tensor,
+    key_offsets: tl.tensor,
+    NUM_GROUPS: tl.constexpr,
     query_cluster_stride: tl.tensor,
     query_token_stride: tl.tensor,
     query_head_stride: tl.tensor,
@@ -70,7 +73,17 @@ def _sum_selected_key_softmax(
         other=0,
     )
     vf = vrow.to(tl.float32)
-    idx_base = indices + c * index_cluster_stride + g * index_group_stride
+    if row_offsets is None:
+        idx_base = indices + c * index_cluster_stride + g * index_group_stride
+        out_base = output + c * output_cluster_stride + g * output_group_stride
+        key_base = 0
+    else:
+        row = c * NUM_GROUPS + g
+        offset = tl.load(row_offsets + row).to(tl.int64)
+        num_selected_keys = tl.load(row_offsets + row + 1) - offset
+        idx_base = indices + offset
+        out_base = output + offset
+        key_base = tl.load(key_offsets + row) if key_offsets is not None else 0
     for hb in tl.static_range(KEY_HEADS_PER_GROUP):
         kh = g * KEY_HEADS_PER_GROUP + hb
         qh = g * QUERY_HEADS_PER_GROUP + hb * QUERY_HEADS_PER_KEY_HEAD + hl
@@ -93,7 +106,7 @@ def _sum_selected_key_softmax(
                 sel = tl.load(idx_base + jcol * index_key_stride)
                 k_blk = tl.load(
                     keys
-                    + sel[:, None] * key_token_stride
+                    + (key_base + sel[:, None]).to(tl.int64) * key_token_stride
                     + kh * key_head_stride
                     + dcol[None, :] * key_feature_stride
                 )  # [KEY_BLOCK, HEAD_DIM]
@@ -101,7 +114,7 @@ def _sum_selected_key_softmax(
                 sel = tl.load(idx_base + jcol * index_key_stride, mask=jmask, other=0)
                 k_blk = tl.load(
                     keys
-                    + sel[:, None] * key_token_stride
+                    + (key_base + sel[:, None]).to(tl.int64) * key_token_stride
                     + kh * key_head_stride
                     + dcol[None, :] * key_feature_stride,
                     mask=jmask[:, None],
@@ -126,7 +139,7 @@ def _sum_selected_key_softmax(
                 sel = tl.load(idx_base + jcol * index_key_stride)
                 k_blk = tl.load(
                     keys
-                    + sel[:, None] * key_token_stride
+                    + (key_base + sel[:, None]).to(tl.int64) * key_token_stride
                     + kh * key_head_stride
                     + dcol[None, :] * key_feature_stride
                 )
@@ -134,7 +147,7 @@ def _sum_selected_key_softmax(
                 sel = tl.load(idx_base + jcol * index_key_stride, mask=jmask, other=0)
                 k_blk = tl.load(
                     keys
-                    + sel[:, None] * key_token_stride
+                    + (key_base + sel[:, None]).to(tl.int64) * key_token_stride
                     + kh * key_head_stride
                     + dcol[None, :] * key_feature_stride,
                     mask=jmask[:, None],
@@ -147,12 +160,7 @@ def _sum_selected_key_softmax(
             s = tl.where(jmask[None, :], s * scale, float("-inf"))
             p = tl.exp(s - m_i[:, None]) * w[:, None]
             col = tl.sum(p, 0)  # [KEY_BLOCK]
-            optr = (
-                output
-                + c * output_cluster_stride
-                + g * output_group_stride
-                + jcol * output_key_stride
-            )
+            optr = out_base + jcol * output_key_stride
             if FULL_KEY_BLOCKS:
                 if hb > 0:
                     col += tl.load(optr)
@@ -335,6 +343,10 @@ def selected_key_softmax_sums(
     valid_queries: torch.Tensor,
     keys: torch.Tensor,
     indices: torch.Tensor,
+    *,
+    row_offsets: torch.Tensor | None = None,
+    key_offsets: torch.Tensor | None = None,
+    aligned_widths: bool = False,
 ) -> torch.Tensor:
     """Sum per-query softmax probabilities over the selected keys.
 
@@ -343,7 +355,10 @@ def selected_key_softmax_sums(
         valid_queries: Boolean token mask of shape [clusters, query_tokens].
         keys: Key tensor of shape [key_tokens, key_heads, dim], with one head
             per group or one head per query head.
-        indices: Key indices of shape [clusters, groups, selected_keys].
+        indices: Rectangular key indices or flat varlen key indices.
+        row_offsets: Cumulative flat offsets in cluster/group order.
+        key_offsets: Optional base key index for every varlen row.
+        aligned_widths: Every varlen row contains a multiple of 256 keys.
 
     Returns:
         FP32 probability sums in the index layout.
@@ -351,7 +366,13 @@ def selected_key_softmax_sums(
     key_block = 64
     num_clusters, num_query_tokens, num_query_heads, head_dim = queries.shape
     num_key_heads = keys.shape[1]
-    num_groups, num_selected_keys = indices.shape[1:]
+    if row_offsets is None:
+        num_groups, num_selected_keys = indices.shape[1:]
+        index_strides = indices.stride()
+    else:
+        num_groups = (row_offsets.numel() - 1) // num_clusters
+        num_selected_keys = 0
+        index_strides = (0, 0, 1)
     query_heads_per_group = num_query_heads // num_groups
     key_heads_per_group = num_key_heads // num_groups
     if key_heads_per_group not in (1, query_heads_per_group):
@@ -373,11 +394,14 @@ def selected_key_softmax_sums(
         indices,
         mask,
         output,
+        row_offsets,
+        key_offsets,
+        num_groups,
         *queries.stride(),
         *keys.stride(),
-        *indices.stride(),
+        *index_strides,
         *mask.stride(),
-        *output.stride(),
+        *(output.stride() if row_offsets is None else (0, 0, 1)),
         num_query_tokens,
         num_selected_keys,
         head_dim**-0.5,
@@ -389,7 +413,11 @@ def selected_key_softmax_sums(
         HEAD_DIM=head_dim,
         KEY_BLOCK=key_block,
         ROUND_LOGITS=queries.dtype != torch.float32,
-        FULL_KEY_BLOCKS=num_selected_keys % key_block == 0,
+        FULL_KEY_BLOCKS=(
+            num_selected_keys % key_block == 0
+            if row_offsets is None
+            else aligned_widths
+        ),
         num_warps=4,
         num_stages=3,
     )

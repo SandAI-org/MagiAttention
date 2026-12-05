@@ -19,10 +19,12 @@ import unittest
 import torch
 
 from magi_attention.functional.indexer_kl import (
+    IndexedDotProductPanels,
     KLTargetBackend,
     build_selected_key_kl_target,
     normalize_kl_target_,
     selected_kl_loss_and_score_grad,
+    varlen_indexed_dot_product_backward,
 )
 from magi_attention.testing import parameterize
 from magi_attention.testing.precision import assert_close
@@ -71,8 +73,8 @@ class TestIndexerKL(unittest.TestCase):
         assert_close(reused_loss, loss)
         assert_close(reused_grad, grad)
 
-    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
-    def test_varlen_target_with_key_offsets(self) -> None:
+    @parameterize("backend", ["auto", "triton"])
+    def test_varlen_target_with_key_offsets(self, backend: str) -> None:
         queries = torch.randn(2, 3, 4, 128, device="cuda", dtype=torch.bfloat16)
         keys = torch.randn(32, 2, 128, device=queries.device, dtype=queries.dtype)
         valid = torch.tensor(
@@ -92,6 +94,7 @@ class TestIndexerKL(unittest.TestCase):
             keys,
             indices,
             normalize=False,
+            backend=backend,
             row_offsets=offsets,
             max_width=max(widths),
             key_offsets=torch.tensor(bases, dtype=torch.int32, device=queries.device),
@@ -111,6 +114,54 @@ class TestIndexerKL(unittest.TestCase):
                 ).flatten()
             )
         assert_close(output, torch.cat(expected), atol=1e-5, rtol=1e-5)
+
+    @parameterize("backend", ["auto", "triton"])
+    def test_varlen_indexed_feature_gradients(self, backend: str) -> None:
+        generator = torch.Generator(device="cuda").manual_seed(631)
+
+        def metadata(values: list[int] | list[list[int]]) -> torch.Tensor:
+            return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+        # Rows 0, 1 participate in two panels, and row 2 in a shorter group.
+        width, features = 2304, 128
+        query = torch.randn((3, features), device="cuda", generator=generator)
+        key = torch.randn((3, width, features), device="cuda", generator=generator)
+        grad = torch.randn(9, device="cuda", generator=generator)
+        indices = metadata([0, 1280, width, 2, width + 5, 10, 127, 1210, 2255])
+        offsets = metadata([0, 3, 5, 9])
+        panel_rows = metadata([0, 1, 0, 1, 2])
+        panels = IndexedDotProductPanels(
+            query_rows=panel_rows,
+            panel_indices=metadata([0, 0, 1, 1, 2]),
+            key_offsets=metadata([0, width, 0]),
+            query_indptr=metadata([0, 2, 4, 5]),
+            row_groups=metadata([0, 0, 1]),
+            row_group_starts=metadata([0, 0, 2]),
+            group_panel_ranges=metadata([[0, 2, 2], [4, 1, 1]]),
+        )
+        key_storage = key.clone()
+        dq, dk = varlen_indexed_dot_product_backward(
+            grad,
+            indices,
+            query,
+            key_storage,
+            row_offsets=offsets,
+            panels=panels,
+            max_selected_keys=4,
+            columns_per_chunk=1152,
+            out_key_grad=key_storage,
+            max_query_rows=2,
+            backend=backend,
+        )
+        expected_q, expected_k = torch.zeros_like(query), torch.zeros_like(key)
+        for row, (start, stop) in enumerate(((0, 3), (3, 5), (5, 9))):
+            col = indices[start:stop].long()
+            panel = col // width if row < 2 else torch.full_like(col, 2)
+            col = col % width
+            expected_q[row] = (grad[start:stop, None] * key[panel, col]).sum(0)
+            expected_k[panel, col] += grad[start:stop, None] * query[row]
+        assert_close(dq, expected_q, rtol=2e-3, atol=5e-3)
+        assert_close(dk, expected_k, rtol=2e-3, atol=5e-3)
 
     @parameterize("widths", [(3, 9), (65_537, 17)])
     def test_varlen_loss_reuses_target(self, widths: tuple[int, int]) -> None:

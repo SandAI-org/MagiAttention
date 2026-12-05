@@ -197,9 +197,9 @@ class TestTopKIndexer(unittest.TestCase):
         assert_equal(ids, expected_ids)
         assert_equal(values, scores.gather(-1, expected_ids))
 
-    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
+    @parameterize("backend", ["auto", "triton"])
     @parameterize("tied", [False, True])
-    def test_fp16_packed_selection_matches_exact_scores(self, tied):
+    def test_fp16_packed_selection_matches_exact_scores(self, tied, backend):
         rows, keys, topk = 257, 32775, 512
         plan = VarlenTopKLayout.build((rows,), (keys,), (topk,), torch.device("cuda"))
         self.assertIsNone(plan.small_scores)
@@ -225,11 +225,12 @@ class TestTopKIndexer(unittest.TestCase):
             ExcludedKeys(runs, keys, tile_width=128).words.flatten(),
             plan,
             return_scores=False,
+            backend=backend,
         )
         self.assertIsNone(values)
         assert_equal(indices.view_as(expected), expected)
 
-    @unittest.skipUnless(is_blackwell(), "requires Blackwell")
+    @parameterize("backend", ["auto", "triton"])
     @parameterize(
         "case",
         [
@@ -238,7 +239,7 @@ class TestTopKIndexer(unittest.TestCase):
             ((71,), (131073,), (1337,), False),
         ],
     )
-    def test_ragged_selection_scatter_preserves_each_pool_and_ties(self, case):
+    def test_ragged_selection_scatter_preserves_each_pool_and_ties(self, case, backend):
         rows, keys, widths, small_scores = case
         plan = VarlenTopKLayout.build(rows, keys, widths, torch.device("cuda"))
         self.assertEqual(plan.small_scores is not None, small_scores)
@@ -276,11 +277,13 @@ class TestTopKIndexer(unittest.TestCase):
             torch.cat(excluded),
             upload_table_to_device(interval_offsets, query.device),
         )
-        actual_ids, actual_scores = varlen_fused_score_topk(query, key, bitmap, plan)
+        actual_ids, actual_scores = varlen_fused_score_topk(
+            query, key, bitmap, plan, backend=backend
+        )
         assert_equal(actual_ids, torch.cat(expected_ids))
         assert_equal(actual_scores, torch.cat(expected_scores))
         indices_only, values = varlen_fused_score_topk(
-            query, key, bitmap, plan, return_scores=False
+            query, key, bitmap, plan, return_scores=False, backend=backend
         )
         self.assertIsNone(values)
         assert_equal(indices_only, actual_ids)

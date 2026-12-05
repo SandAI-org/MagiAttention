@@ -28,6 +28,7 @@ from magi_attention.kernel.cutedsl.selected_key_kl_target_sm100 import (
 )
 from magi_attention.kernel.triton.indexed_dot_product import (
     indexed_query_grad_kernel,
+    panel_feature_gradients,
     scatter_panel_score_grad_kernel,
     sum_panel_query_grad_kernel,
 )
@@ -37,6 +38,7 @@ from magi_attention.kernel.triton.indexer_kl import (
     selected_key_softmax_sums,
     varlen_kl,
 )
+from magi_attention.utils.arch import is_hopper
 
 # ---------------------------------------------------------------------------
 # Selected-key targets and KL loss
@@ -110,26 +112,54 @@ def build_selected_key_kl_target(
             or not key_offsets.is_contiguous()
         ):
             raise ValueError("Expected one contiguous int32 key offset per KL row")
-        if backend not in (
-            "auto",
-            "cutedsl",
-        ) or not supports_selected_key_kl_target_sm100(
-            queries, keys, indices, row_offsets=row_offsets
+        clusters, _, heads, _ = queries.shape
+        rows = row_offsets.numel() - 1
+        if (
+            not queries.is_cuda
+            or row_offsets.ndim != 1
+            or row_offsets.device != queries.device
+            or row_offsets.dtype not in (torch.int32, torch.int64)
+            or not row_offsets.is_contiguous()
+            or indices.ndim != 1
+            or not indices.is_contiguous()
+            or clusters == 0
+            or rows <= 0
+            or rows % clusters
         ):
             raise ValueError(
-                "Varlen KL targets require a supported Blackwell BF16 layout"
+                "Expected flat CUDA indices and one offset per cluster/group row"
             )
-
-        return selected_key_kl_target_sm100(
-            queries,
-            valid_queries,
-            keys,
-            indices.view(1, 1, -1),
-            row_offsets=row_offsets,
-            max_width=max_width,
-            key_bases=key_offsets,
-            aligned_widths=aligned_widths,
-        ).view_as(indices)
+        groups = rows // clusters
+        if heads % groups or keys.shape[1] not in (groups, heads):
+            raise ValueError("Expected one key head per group or per query head")
+        match backend:
+            case "auto" | "cutedsl" if supports_selected_key_kl_target_sm100(
+                queries, keys, indices, row_offsets=row_offsets
+            ):
+                return selected_key_kl_target_sm100(
+                    queries,
+                    valid_queries,
+                    keys,
+                    indices.view(1, 1, -1),
+                    row_offsets=row_offsets,
+                    max_width=max_width,
+                    key_bases=key_offsets,
+                    aligned_widths=aligned_widths,
+                ).view_as(indices)
+            case "auto" | "triton":
+                return selected_key_softmax_sums(
+                    queries,
+                    valid_queries,
+                    keys,
+                    indices,
+                    row_offsets=row_offsets,
+                    key_offsets=key_offsets,
+                    aligned_widths=aligned_widths,
+                )
+            case _:
+                raise ValueError(
+                    f"Unsupported varlen KL target backend or layout: {backend!r}"
+                )
 
     if max_width is not None or key_offsets is not None or aligned_widths:
         raise ValueError("Varlen target metadata requires row_offsets")
@@ -503,6 +533,8 @@ def varlen_indexed_dot_product_backward(
     max_selected_keys: int,
     columns_per_chunk: int,
     out_key_grad: torch.Tensor | None = None,
+    max_query_rows: int | None = None,
+    backend: Literal["auto", "cutedsl", "triton"] = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute feature gradients from varlen index rows and fixed-width key panels.
 
@@ -519,6 +551,9 @@ def varlen_indexed_dot_product_backward(
         out_key_grad: Optional output shaped like the panel tensor. Required with
             a loader. May alias key_features because each stripe is overwritten
             after the query-gradient matmul reads it.
+        max_query_rows: Host upper bound on queries in one panel. Used by the
+            Triton launch grid. Defaults to the total query rows.
+        backend: Auto uses grouped CuTeDSL GEMMs on Blackwell and Triton on Hopper.
 
     Returns:
         Query feature derivatives and key derivatives in the padded panel layout.
@@ -552,7 +587,18 @@ def varlen_indexed_dot_product_backward(
         raise ValueError("Key features and key gradients must share a panel layout")
 
     num_rows = panels.query_rows.numel()
-    query_partials = query_features.new_empty(num_rows, feature_width)
+    use_triton = backend == "triton" or (
+        backend == "auto" and is_hopper(query_features.device)
+    )
+    if backend not in ("auto", "triton", "cutedsl") or (
+        backend == "cutedsl" and is_hopper(query_features.device)
+    ):
+        raise ValueError(f"Unsupported packed feature gradient backend {backend!r}")
+    query_partials = (
+        query_features.new_zeros(num_rows, feature_width)
+        if use_triton
+        else query_features.new_empty(num_rows, feature_width)
+    )
     panel_queries = query_features.index_select(0, panels.query_rows)
     for first in range(0, panel_width, columns_per_chunk):
         end = min(first + columns_per_chunk, panel_width)
@@ -578,6 +624,18 @@ def varlen_indexed_dot_product_backward(
             if isinstance(key_features, torch.Tensor)
             else key_features(first, end)
         ).float()
+        if use_triton:
+            panel_feature_gradients(
+                workspace,
+                panel_queries,
+                keys,
+                panels.query_indptr,
+                query_partials,
+                out_key_grad[:, first:end],
+                max_query_rows=num_rows if max_query_rows is None else max_query_rows,
+            )
+            del workspace, keys
+            continue
         if first == 0:
             gemm(
                 workspace,
