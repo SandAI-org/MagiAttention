@@ -150,9 +150,7 @@ def prepare_dense_ffa_args(
         args = {
             "q_ranges": torch.tensor(cu_ranges, dtype=torch.int32, device=device),
             "k_ranges": torch.tensor(cu_ranges, dtype=torch.int32, device=device),
-            "attn_type_map": torch.ones(
-                len(cu_ranges), dtype=torch.int32, device=device
-            )
+            "mask_types": torch.ones(len(cu_ranges), dtype=torch.int32, device=device)
             if causal
             else torch.zeros(len(cu_ranges), dtype=torch.int32, device=device),
         }
@@ -168,7 +166,7 @@ def prepare_dense_ffa_args(
         args = {
             "q_ranges": torch.tensor([[0, sq]], dtype=torch.int32, device=device),
             "k_ranges": torch.tensor([[0, sk]], dtype=torch.int32, device=device),
-            "attn_type_map": torch.tensor(
+            "mask_types": torch.tensor(
                 [1 if causal else 0], dtype=torch.int32, device=device
             ),
         }
@@ -221,11 +219,11 @@ def prepare_block_sparse_ffa_args(
     q_ranges, k_ranges = generate_ranges_from_block_mask(
         flat_mask, q_block_size, k_block_size
     )
-    attn_type_map = torch.zeros(q_ranges.shape[0], dtype=torch.int32, device=device)
+    mask_types = torch.zeros(q_ranges.shape[0], dtype=torch.int32, device=device)
     args = {
         "q_ranges": q_ranges,
         "k_ranges": k_ranges,
-        "attn_type_map": attn_type_map,
+        "mask_types": mask_types,
         "range_merge": True,
         "block_sparse": block_sparse,
     }

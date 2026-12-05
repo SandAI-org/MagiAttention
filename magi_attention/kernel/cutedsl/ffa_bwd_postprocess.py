@@ -890,11 +890,11 @@ class FFABwdPostProcessRowMajor:
             grid = (cute.ceil_div(mOut.shape[0], self.rows_per_cta), 1, num_head)
         else:
             grid = (
-                cute.ceil_div(max_seqlen, self.rows_per_cta),
-                mRanges.shape[0],
+                cute.ceil_div(max_seqlen, self.rows_per_cta) * mRanges.shape[0],
+                1,
                 num_head,
             )
-        self.kernel(mAccum, mOut, mRanges, scale).launch(
+        self.kernel(mAccum, mOut, mRanges, max_seqlen, scale).launch(
             grid=grid, block=[self.num_threads, 1, 1], stream=stream
         )
 
@@ -904,6 +904,7 @@ class FFABwdPostProcessRowMajor:
         mAccum: cute.Tensor,
         mOut: cute.Tensor,
         mRanges: cute.Tensor,
+        max_seqlen: cutlass.Int32,
         scale: cutlass.Float32,
     ):
         tidx = cute.arch.thread_idx()[0]
@@ -912,6 +913,11 @@ class FFABwdPostProcessRowMajor:
             cute.arch.block_idx()[1],
             cute.arch.block_idx()[2],
         )
+        if const_expr(not self.accumulate):
+            # Range counts may exceed CUDA grid.y's 65,535 limit.
+            blocks_per_range = cute.ceil_div(max_seqlen, self.rows_per_cta)
+            range_idx = block // blocks_per_range
+            block = block % blocks_per_range
         lane_in_row = tidx % self.threads_per_row
         row_in_cta = tidx // self.threads_per_row
         row_offset = block * self.rows_per_cta + row_in_cta

@@ -54,7 +54,7 @@ std::tuple<Flash_fwd_params, at::Tensor, at::Tensor, std::optional<at::Tensor>> 
     std::optional<at::Tensor>& max_logits_,
     std::optional<const at::Tensor>& q_ranges_,
     std::optional<const at::Tensor>& k_ranges_,
-    std::optional<const at::Tensor>& attn_type_map_,
+    std::optional<const at::Tensor>& mask_types_,
     std::optional<const at::Tensor>& merge_q_ranges_,
     std::optional<const at::Tensor>& qk_map_,
     std::optional<const at::Tensor>& unique_count_,
@@ -127,16 +127,16 @@ std::tuple<Flash_fwd_params, at::Tensor, at::Tensor, std::optional<at::Tensor>> 
     CHECK_CONTIGUOUS(index_sparse_indices);
   }
 
-  // Init attn_type_map
-  at::Tensor attn_type_map;
-  bool const has_attn_type_map = attn_type_map_.has_value();
-  if (has_attn_type_map) {
-    // Check attn_type_map (dtype, device, layout)
-    attn_type_map = attn_type_map_.value();
-    CHECK_DEVICE(attn_type_map);
-    TORCH_CHECK(attn_type_map.dtype() == torch::kInt32);
-    CHECK_SHAPE(attn_type_map, batch_size);
-    CHECK_CONTIGUOUS(attn_type_map);
+  // Init mask_types
+  at::Tensor mask_types;
+  bool const has_mask_types = mask_types_.has_value();
+  if (has_mask_types) {
+    // Check mask_types (dtype, device, layout)
+    mask_types = mask_types_.value();
+    CHECK_DEVICE(mask_types);
+    TORCH_CHECK(mask_types.dtype() == torch::kInt32);
+    CHECK_SHAPE(mask_types, batch_size);
+    CHECK_CONTIGUOUS(mask_types);
   }
 
   // Check merge_q_ranges, fwd_qk_map (dtype, device, layout) if given
@@ -354,7 +354,7 @@ std::tuple<Flash_fwd_params, at::Tensor, at::Tensor, std::optional<at::Tensor>> 
       /*deterministic=*/Deterministic,
       /*determin_range_locks=*/Deterministic ? determin_range_locks.data_ptr() : nullptr,
       /*determin_conflict_state=*/Deterministic ? determin_conflict_state.data_ptr() : nullptr,
-      /*attn_type_map=*/has_attn_type_map ? attn_type_map.data_ptr() : nullptr,
+      /*mask_types=*/has_mask_types ? mask_types.data_ptr() : nullptr,
       /*merge_batch_size=*/merge_batch_size,
       /*merge_q_ranges=*/has_merge_q_ranges ? merge_q_ranges.data_ptr() : nullptr,
       /*qk_map=*/has_qk_map ? qk_map.data_ptr() : nullptr,

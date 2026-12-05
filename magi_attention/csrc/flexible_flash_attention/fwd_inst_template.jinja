@@ -88,7 +88,7 @@ std::vector<at::Tensor> mha_fwd(
     std::optional<at::Tensor>& max_logit_,
     std::optional<const at::Tensor>& q_ranges_,
     std::optional<const at::Tensor>& k_ranges_,
-    std::optional<const at::Tensor>& attn_type_map_,
+    std::optional<const at::Tensor>& mask_types_,
     std::optional<int> const max_outer_range_width,
     std::optional<const at::Tensor>& merge_q_ranges_,
     std::optional<const at::Tensor>& qk_map_,
@@ -106,7 +106,7 @@ std::vector<at::Tensor> mha_fwd(
   // Parameter preparation
   auto [params, out, softmax_lse, max_logit] = prepare_mha_fwd<kBlockM, kDeterministic, kDisableAtomic, kPackGQA, kReturnMaxLogits>(
       q, k, v, max_outer_range_width, sink_, out_, softmax_lse_, max_logit_,
-      q_ranges_, k_ranges_, attn_type_map_, 
+      q_ranges_, k_ranges_, mask_types_,
       merge_q_ranges_, qk_map_, unique_count_, 
       index_sparse_indices_, inner_indices_cnt,
       sparse_k_block_size,

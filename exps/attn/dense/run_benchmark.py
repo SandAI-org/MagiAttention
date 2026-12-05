@@ -198,7 +198,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
         k_ranges = torch.tensor(
             [[0, window_size], [0, seqlen]], dtype=torch.int32, device=device
         )
-        attn_type_map = torch.tensor([1, 3], dtype=torch.int32, device=device)
+        mask_types = torch.tensor([1, 3], dtype=torch.int32, device=device)
     elif "varlen" in mask_type:
         if "block_causal" in mask_type:
             assert not causal
@@ -230,7 +230,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
             k_ranges = torch.tensor(
                 k_ranges_.to_naive_ranges(), dtype=torch.int32, device=device
             )
-            attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
+            mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
 
             cu_seqlens_q = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
             cu_seqlens_k = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
@@ -266,7 +266,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
             cu_seqlens_q = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
             cu_seqlens_k = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
             cu_seqlens_kv = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-            attn_type_map = (
+            mask_types = (
                 torch.ones(len(cu_ranges), dtype=torch.int32, device=device)
                 if causal
                 else torch.zeros(len(cu_ranges), dtype=torch.int32, device=device)
@@ -292,7 +292,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
         cu_seqlens_q = torch.tensor([0, sq], dtype=torch.int32, device=device)
         cu_seqlens_k = torch.tensor([0, sq], dtype=torch.int32, device=device)
         cu_seqlens_kv = torch.tensor([0, sk], dtype=torch.int32, device=device)
-        attn_type_map = torch.tensor(
+        mask_types = torch.tensor(
             [1 if causal else 0], dtype=torch.int32, device=device
         )
 
@@ -372,13 +372,11 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
         elif "varlen" in mask_type or mask_type == "sliding_window_causal":
             try:
                 # sdpa_mask = make_varlen_causal_sdpa_mask(sq, sk, cu_ranges)
-                attn_type_mapping = [
-                    1 if mapping else 0 for mapping in is_causal_mapping_
-                ]
+                mask_types = [1 if mapping else 0 for mapping in is_causal_mapping_]
                 sdpa_mask = make_attn_mask_from_ffa_args(
                     q_ranges=q_ranges_,
                     k_ranges=k_ranges_,
-                    attn_type_map=attn_type_mapping,
+                    mask_types=mask_types,
                     total_seqlen_q=sq,
                     total_seqlen_k=sk,
                     device=torch.cuda.current_device(),
@@ -655,7 +653,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
                 v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
             )
 
         if wd == "bwd":
@@ -681,7 +679,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
             v,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             reuse_attn_arg=False,
         )
         torch.cuda.synchronize()  # Wait for warmup kernel to complete
@@ -694,7 +692,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, attn_impl):
                 v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 reuse_attn_arg=True,
             )
 

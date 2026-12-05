@@ -141,7 +141,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                         )
                         flops_S = topk
@@ -171,7 +171,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=False,
                         )
                         flops_S = topk
@@ -195,7 +195,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                         )
                         flops_S = topk
@@ -214,7 +214,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                             block_sparse=True,
                             sparse_k_block_size=KBS,
@@ -494,7 +494,7 @@ print("[DONE]")
 q_ranges = torch.tensor([[0, topk]], dtype=torch.int32, device=device)
 k_ranges = torch.tensor([[0, topk]], dtype=torch.int32, device=device)
 atm = torch.zeros(1, dtype=torch.int32, device=device)
-kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
+kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
 q = torch.randn(topk, NHQ, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 k = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 v = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)"""
@@ -507,7 +507,7 @@ q_r = torch.stack([q_starts, q_ends], dim=-1)
 k_r = torch.zeros(n_qblocks, 2, dtype=torch.int32, device=device)
 k_r[:, 1] = topk
 atm = torch.zeros(n_qblocks, dtype=torch.int32, device=device)
-kw = dict(q_ranges=q_r, k_ranges=k_r, attn_type_map=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
+kw = dict(q_ranges=q_r, k_ranges=k_r, mask_types=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
 q = torch.randn(topk, NHQ, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 k = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 v = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)"""
@@ -515,7 +515,7 @@ v = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_gra
     setup_bs = """\
 indices = _build_idx_kbs128(S, topk, device)
 q_ranges, k_ranges, atm = _indices_to_ranges(indices, S)
-kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm,
+kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm,
     pack_gqa=True, block_sparse=True, sparse_k_block_size=KBS, swap_bwd_qk_loop={SWAP_QK})"""
 
     setup_is = """\

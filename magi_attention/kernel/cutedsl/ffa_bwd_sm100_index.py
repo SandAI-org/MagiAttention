@@ -16,44 +16,7 @@
 
 # pyright: reportInvalidTypeForm=false
 
-"""SM100 FFA backward for index-sparse (DSA) attention.
-
-Q tiles are the outer loop and gathered K tiles the inner loop.
-
-Sparsity semantics:
-
-- q block ``b`` covers q tokens
-  ``[b * q_block_size, min((b + 1) * q_block_size, total_q))`` of every q head;
-  there are no q/k ranges.
-- ``index_sparse_indices[b, h_kv, :]`` lists the global K token ids in
-  ``[0, total_k)`` attended by q block ``b`` for kv head ``h_kv`` (shared by all
-  q heads of that group). Valid ids come first and are pairwise distinct; the
-  tail is padded with -1, and ``topk_len[b, h_kv]`` counts the valid ids.
-- A Q tile is always ``tile_m`` consecutive q tokens of one q head. With
-  ``q_block_size < tile_m`` (or not a multiple of it) the tile overlaps several
-  q blocks ("segments"): its K loop runs every segment's gathered K tiles in
-  turn, and rows outside the current segment get P = dS = 0.
-
-Single CTA, CLC-persistent, warp specialized (20 warps / 640 threads):
-
-- warp 0-3   ``load_KV``: cp.async gather of the indexed K/V rows per K tile
-  (the V rows complete asynchronously when ``gather_V_async``, see ``load_KV``)
-- warp 4-7   ``compute``: T2R S/dP, softmax -> P / dS into smem, dQ epilogue per Q tile
-- warp 8-11  ``reduce`` dV: T2R dV^T, stage rows in smem, TMA reduce-add into the indexed fp32 dV rows
-- warp 12-15 ``reduce`` dK: T2R dK^T, stage rows in smem, TMA reduce-add into the indexed fp32 dK rows
-- warp 16    ``mma``: all tcgen05 GEMMs, TMEM alloc/free
-- warp 17    ``load``: TMA Q/dO and per-lane LSE/dPsum once per Q tile
-- warp 18    CLC scheduler producer
-- warp 19    empty (register donor)
-
-Per K tile the MMA warp issues S = Q @ K^T, dP = dO @ V^T, dV^T = dO^T @ P,
-dQ += dS @ K (then releases K), dK^T = Q^T @ dS, software pipelined by one
-K tile: S of tile n + 1 is issued before dQ / dK of tile n.
-
-S and dP read their A operand (Q / dO) from TMEM, copied there by tcgen05.cp
-once per Q tile: an N = tile_n = 64 MMA with both operands in smem is bound
-by the smem operand reads, not by the tensor core.
-"""
+"""Compute Q, K and V gradients for indexed KV tiles on SM100."""
 
 import math
 from functools import partial
@@ -76,7 +39,9 @@ from quack.cute_dsl_utils import ParamsBase
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
 from magi_attention.utils.dtype import to_cute_dtype
 from magi_attention.utils.index_sparse_utils import (
+    normalize_index_sparse_lengths,
     partition_index_sparse_rows_by_k_chunk,
+    sorted_prefix_pass_bounds,
 )
 
 from . import cutedsl_utils
@@ -93,7 +58,7 @@ from .dsl_compat import (
 )
 from .ffa_bwd_postprocess import bwd_postprocess_rowmajor
 from .ffa_bwd_preprocess import bwd_preprocess
-from .ffa_utils import maybe_contiguous
+from .ffa_utils import maybe_contiguous, validate_index_rows
 from .named_barrier import NamedBarrierBwdSm100Index
 from .seqlen_info import SeqlenInfoQK
 from .tile_scheduler import (
@@ -2720,6 +2685,70 @@ def num_k_passes_default(
     return num_passes
 
 
+def _plan_index_sparse_passes(
+    indices: torch.Tensor,
+    lengths: torch.Tensor | None,
+    chunk_size: int,
+    num_passes: int,
+    tile_width: int,
+    rows_sorted: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Partition the valid indices by K pass and keep single-pass rows intact."""
+    if lengths is not None:
+        indices = indices.contiguous()
+    if num_passes == 1:
+        if lengths is None:
+            lengths = (indices >= 0).sum(dim=-1, dtype=torch.int32)
+        return indices, None, lengths.unsqueeze(0)
+    if lengths is not None:
+        starts, lens = sorted_prefix_pass_bounds(
+            indices, lengths, chunk_size, num_passes, tile_width
+        )
+        return indices, starts, lens
+    indices, starts, lens = partition_index_sparse_rows_by_k_chunk(
+        indices, chunk_size, num_passes, rows_sorted=rows_sorted
+    )
+    # A partial tile joins the next pass, avoiding padding in every pass.
+    ends = (starts + lens) // tile_width * tile_width
+    ends[-1] = starts[-1] + lens[-1]
+    starts = torch.cat([torch.zeros_like(ends[:1]), ends[:-1]])
+    return indices, starts, ends - starts
+
+
+def _validate_backward_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    dout: torch.Tensor,
+    lse: torch.Tensor,
+    dlse: torch.Tensor | None,
+    index_sparse_indices: torch.Tensor,
+    q_block_size: int,
+) -> None:
+    head_dim = FFABwdSm100Index.head_dim
+    assert (
+        q.shape[-1] == k.shape[-1] == v.shape[-1] == head_dim
+    ), f"only head_dim == {head_dim} is supported"
+    assert q.ndim == k.ndim == v.ndim == 3
+    assert out.shape == dout.shape == q.shape
+    assert q.dtype in (torch.float16, torch.bfloat16)
+    assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype
+    assert all(
+        t.device == q.device for t in (k, v, out, dout, lse, index_sparse_indices)
+    )
+    assert lse.shape == (q.shape[0], q.shape[1]) and lse.dtype == torch.float32
+    assert lse.stride(-1) == 1
+    if dlse is not None:
+        assert dlse.shape == lse.shape and dlse.dtype == torch.float32
+        assert dlse.device == q.device
+    total_q, num_head, _ = q.shape
+    num_head_kv = v.shape[1]
+    assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
+    assert q_block_size >= 1
+    validate_index_rows(index_sparse_indices, total_q, num_head_kv, q_block_size)
+
+
 def ffa_bwd_sm100_index(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2740,6 +2769,7 @@ def ffa_bwd_sm100_index(
     num_k_passes: Optional[int] = None,
     dlse: Optional[torch.Tensor] = None,
     index_sparse_rows_sorted: bool = False,
+    index_sparse_lengths: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Backward pass of index-sparse (DSA) attention on SM100.
 
@@ -2768,26 +2798,20 @@ def ffa_bwd_sm100_index(
             K-chunked passes then read the rows as they are instead of
             regrouping them by chunk; unsorted rows passed as sorted give wrong
             gradients.
+        index_sparse_lengths: int32 row lengths of valid prefixes, with lengths
+            in ``[0, topk]``. Only K-chunked execution also requires
+            ``index_sparse_rows_sorted=True``. The suffix is ignored.
 
     Returns:
         A tuple of (dQ, dK, dV) with the same shapes and dtypes as q, k, v.
     """
-    head_dim = FFABwdSm100Index.head_dim
-    assert (
-        q.shape[-1] == k.shape[-1] == v.shape[-1] == head_dim
-    ), f"only head_dim == {head_dim} is supported"
-    assert q.ndim == k.ndim == v.ndim == 3
-    assert out.shape == dout.shape == q.shape
-    assert q.dtype in (torch.float16, torch.bfloat16)
-    assert q.dtype == k.dtype == v.dtype == out.dtype == dout.dtype
-    assert all(
-        t.device == q.device for t in (k, v, out, dout, lse, index_sparse_indices)
+    if q_block_size is None:
+        q_block_size = tile_m
+    _validate_backward_inputs(
+        q, k, v, out, dout, lse, dlse, index_sparse_indices, q_block_size
     )
-    assert lse.shape == (q.shape[0], q.shape[1]) and lse.dtype == torch.float32
-    assert lse.stride(-1) == 1
+    head_dim = FFABwdSm100Index.head_dim
     if dlse is not None:
-        assert dlse.shape == lse.shape and dlse.dtype == torch.float32
-        assert dlse.device == q.device
         dlse = dlse.contiguous()
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
@@ -2797,22 +2821,12 @@ def ffa_bwd_sm100_index(
     ]
     total_q, num_head, _ = q.shape
     total_k, num_head_kv, _ = v.shape
-    assert num_head % num_head_kv == 0, "num_head must be divisible by num_head_kv"
     qhead_per_kvhead = num_head // num_head_kv
-    if q_block_size is None:
-        q_block_size = tile_m
-    assert q_block_size >= 1
     num_q_tiles = (total_q + tile_m - 1) // tile_m
-    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
-    assert index_sparse_indices.dtype == torch.int32
-    assert index_sparse_indices.ndim == 3 and index_sparse_indices.shape[:2] == (
-        num_q_blocks,
-        num_head_kv,
-    ), (
-        f"index_sparse_indices must be (num_q_blocks={num_q_blocks}, "
-        f"num_heads_kv={num_head_kv}, topk), got {tuple(index_sparse_indices.shape)}"
-    )
     device = q.device
+    index_sparse_lengths = normalize_index_sparse_lengths(
+        index_sparse_indices, index_sparse_lengths, device
+    )
     dtype = to_cute_dtype(q.dtype)
     # The third K/V stage's smem goes to the dK/dV reduce staging instead
     kv_stage = 2
@@ -2830,31 +2844,26 @@ def ffa_bwd_sm100_index(
     assert num_k_passes >= 1
     k_chunk_size = (total_k + num_k_passes - 1) // num_k_passes
     k_chunk_pass = num_k_passes > 1
+    if (
+        k_chunk_pass
+        and index_sparse_lengths is not None
+        and not index_sparse_rows_sorted
+    ):
+        raise ValueError("IndexSparse backward with K passes requires sorted prefixes")
     if gather_v_async is None:
         # each pass gathers from one K chunk only
         gather_v_async = gather_v_async_default(
             k_chunk_size, num_head_kv, head_dim, k.element_size(), l2_bytes
         )
 
-    if k_chunk_pass:
-        indices, chunk_starts, chunk_lens = partition_index_sparse_rows_by_k_chunk(
-            index_sparse_indices,
-            k_chunk_size,
-            num_k_passes,
-            rows_sorted=index_sparse_rows_sorted,
-        )
-        # Pass c reads ids [topk_starts[c], topk_starts[c] + topk_lens[c]) of
-        # every row. It ends at the last whole K tile of chunk c: the < tile_n ids
-        # left over join pass c + 1 (where they miss L2) instead of every pass
-        # padding a partial K tile.
-        pass_ends = (chunk_starts + chunk_lens) // tile_n * tile_n
-        pass_ends[-1] = chunk_starts[-1] + chunk_lens[-1]
-        topk_starts = torch.cat([torch.zeros_like(pass_ends[:1]), pass_ends[:-1]])
-        topk_lens = pass_ends - topk_starts
-    else:
-        indices = index_sparse_indices
-        # Valid ids precede the -1 padding, so the count is the per-row inner length
-        topk_lens = (index_sparse_indices >= 0).sum(dim=-1, dtype=torch.int32)[None]
+    indices, topk_starts, topk_lens = _plan_index_sparse_passes(
+        index_sparse_indices,
+        index_sparse_lengths,
+        k_chunk_size,
+        num_k_passes,
+        tile_n,
+        index_sparse_rows_sorted,
+    )
 
     # One range over every token: the scheduler, dPsum preprocess, dQ epilogue
     # and dK/dV postprocess all run their full-mask single-batch paths.
@@ -2974,7 +2983,7 @@ def ffa_bwd_sm100_index(
                 for t in (q_ranges, indices, topk_lens[0])
             ]
             topk_start_tensor, dq_accum_tensor = None, None
-            if k_chunk_pass:
+            if topk_starts is not None:
                 topk_start_tensor = to_cute_tensor(topk_starts[0], assumed_align=4)
                 dq_accum_tensor = to_cute_tensor(dq_accum)
             compile_cache[compile_key] = cute.compile(
@@ -3011,7 +3020,7 @@ def ffa_bwd_sm100_index(
             q_ranges,
             indices,
             topk_lens[k_pass],
-            topk_starts[k_pass] if k_chunk_pass else None,
+            topk_starts[k_pass] if topk_starts is not None else None,
             dq_accum,
         )
 

@@ -129,7 +129,7 @@ def _phase7_bench(force=False):
                     kw = dict(
                         q_ranges=q_ranges,
                         k_ranges=k_ranges,
-                        attn_type_map=atm,
+                        mask_types=atm,
                         pack_gqa=True,
                         disable_fwd_atomic_reduction=True,
                         **extra_kw,

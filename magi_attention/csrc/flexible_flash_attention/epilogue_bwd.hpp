@@ -563,24 +563,7 @@ struct CollectiveEpilogueBwd {
       // so no atomic reduction needed.
       BarrierManager::sync<NumEpilogueThreads>(resv_barrier::EpilogueBarrier);
 
-      GmemTiledCopydQ gmem_tiled_copy_dQ;
-      auto gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_thread_slice(thread_idx);
-
-      int const offset_q_scaled = offset_q * PackGQAFactor;
-      Tensor mdQ = make_tensor(make_gmem_ptr(params.ptr_dQ), params.shape_dQ, params.stride_dQ)(_, _, bidh);
-      Tensor gdQ = local_tile(domain_offset(make_coord(offset_q_scaled, _0{}), mdQ), select<0, 2>(TileShape_MNK{}), make_coord(m_block, _0{})); // (M, K)
-
-      Tensor tdQgdQ = gmem_thr_copy_dQ.partition_D(gdQ);
-      Tensor tdQsdQ_e = gmem_thr_copy_dQ.partition_S(sdQ);
-      int residual_m = get_batch_range(params.q_ranges, bidb).y * PackGQAFactor - offset_q_scaled - m_block * kBlockM;
-
-      flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-          gmem_tiled_copy_dQ,
-          tdQsdQ_e,
-          tdQgdQ,
-          gmem_thr_copy_dQ.partition_D(make_identity_tensor(select<0, 2>(TileShape_MNK{}))),
-          gmem_thr_copy_dQ.partition_D(make_tensor<bool>(make_shape(Int<kBlockM>{}, Int<kHeadDim>{}))),
-          residual_m);
+      store_dq_direct<false>(params, thread_idx, block_coord, sdQ);
     } else {
       // TMA atomic reduce-add: multiple CTAs may contribute to the same outer Q position.
       cutlass::arch::fence_view_async_shared(); // ensure smem writes are visible to TMA
@@ -648,11 +631,36 @@ struct CollectiveEpilogueBwd {
     }
   }
 
-  // Write 0 to dQ
-  // q for outer-loop and k for inner-loop
+  template <bool Zero, typename Source>
+  CUTLASS_DEVICE void store_dq_direct(Params const& params, int thread_idx, BlockCoordType const& block_coord, Source const& source) {
+    auto [m_block, bidh, bidb] = block_coord;
+    auto const q_range = get_batch_range(params.q_ranges, bidb);
+    int const offset_q = q_range.x * PackGQAFactor;
+    int const residual_m = q_range.y * PackGQAFactor - offset_q - m_block * kBlockM;
+    auto const tile_shape = select<0, 2>(TileShape_MNK{});
+    Tensor mdQ = make_tensor(make_gmem_ptr(params.ptr_dQ), params.shape_dQ, params.stride_dQ)(_, _, bidh);
+    Tensor gdQ = local_tile(domain_offset(make_coord(offset_q, _0{}), mdQ), tile_shape, make_coord(m_block, _0{}));
+
+    GmemTiledCopydQ tiled_copy;
+    auto thr_copy = tiled_copy.get_thread_slice(thread_idx);
+    Tensor dst = thr_copy.partition_D(gdQ);
+    Tensor coords = thr_copy.partition_D(make_identity_tensor(tile_shape));
+    Tensor pred = thr_copy.partition_D(make_tensor<bool>(tile_shape));
+    if constexpr (Zero) {
+      Tensor zero = make_tensor_like<ElementDq>(dst);
+      clear(zero);
+      flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(tiled_copy, zero, dst, coords, pred, residual_m);
+    } else {
+      flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/true, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
+          tiled_copy, thr_copy.partition_S(source), dst, coords, pred, residual_m);
+    }
+  }
+
   CUTLASS_DEVICE void store_zero_dq(Params const& params, int thread_idx, BlockCoordType const& block_coord) {
-    if constexpr (Deterministic) {
-      static_assert(!Deterministic, "Deterministic mode is not supported yet");
+    static_assert(!Deterministic, "Deterministic mode is not supported yet");
+    // An empty reduction contributes nothing, but direct stores own the output tile.
+    if constexpr (kOuterStoreMode != OuterStoreMode::Tma) {
+      store_dq_direct<true>(params, thread_idx, block_coord, nullptr);
     }
   }
 };

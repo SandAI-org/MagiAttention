@@ -257,7 +257,7 @@ class TestFunctools(TestCase):
                 "name": "testcase1",
                 "q_ranges": [[0, 1024]],
                 "k_ranges": [[0, 1024]],
-                "attn_type_map": [0],
+                "mask_types": [0],
                 "total_seqlen": 1024,
                 "pad_size": 200,
                 "ref_q_ranges": [
@@ -268,7 +268,7 @@ class TestFunctools(TestCase):
                     [0, 1024],
                     [0, 0],
                 ],
-                "ref_attn_type_map": [0, 0],
+                "ref_mask_types": [0, 0],
             },
             {
                 "name": "testcase2",
@@ -282,7 +282,7 @@ class TestFunctools(TestCase):
                     [1024, 2048],
                     [0, 2048],
                 ],
-                "attn_type_map": [0, 1, 2],
+                "mask_types": [0, 1, 2],
                 "total_seqlen": 3100,
                 "pad_size": 580,
                 "ref_q_ranges": [
@@ -297,7 +297,7 @@ class TestFunctools(TestCase):
                     [0, 2048],
                     [0, 0],
                 ],
-                "ref_attn_type_map": [0, 1, 2, 0],
+                "ref_mask_types": [0, 1, 2, 0],
             },
             {
                 "name": "testcase3",
@@ -311,7 +311,7 @@ class TestFunctools(TestCase):
                     [30000, 70000],
                     [40000, 60000],
                 ],
-                "attn_type_map": [3, 2, 0],
+                "mask_types": [3, 2, 0],
                 "total_seqlen": 80000,
                 "pad_size": 10000,
                 "ref_q_ranges": [
@@ -326,7 +326,7 @@ class TestFunctools(TestCase):
                     [40000, 60000],
                     [0, 0],
                 ],
-                "ref_attn_type_map": [3, 2, 0, 0],
+                "ref_mask_types": [3, 2, 0, 0],
             },
         ],
     )
@@ -337,19 +337,19 @@ class TestFunctools(TestCase):
         name: str = testcase["name"]
         q_ranges: AttnRanges = AttnRanges.from_ranges(testcase["q_ranges"])
         k_ranges: AttnRanges = AttnRanges.from_ranges(testcase["k_ranges"])
-        attn_type_map: list[int] = testcase["attn_type_map"]
+        mask_types: list[int] = testcase["mask_types"]
         total_seqlen: int = testcase["total_seqlen"]
         pad_size: int = testcase["pad_size"]
 
         ref_q_ranges: AttnRanges = AttnRanges.from_ranges(testcase["ref_q_ranges"])
         ref_k_ranges: AttnRanges = AttnRanges.from_ranges(testcase["ref_k_ranges"])
-        ref_attn_type_map: list[int] = testcase["ref_attn_type_map"]
+        ref_mask_types: list[int] = testcase["ref_mask_types"]
 
         attn_mask_type: list[AttnMaskType] = list(
-            map(AttnMaskType.from_int_type, attn_type_map)
+            map(AttnMaskType.from_int_type, mask_types)
         )
         ref_attn_mask_type: list[AttnMaskType] = list(
-            map(AttnMaskType.from_int_type, ref_attn_type_map)
+            map(AttnMaskType.from_int_type, ref_mask_types)
         )
 
         q_ranges_padded, k_ranges_padded, attn_mask_type_padded = apply_padding(

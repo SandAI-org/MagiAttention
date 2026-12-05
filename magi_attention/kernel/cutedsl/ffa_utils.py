@@ -41,6 +41,19 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 
+def validate_index_rows(
+    indices: torch.Tensor, query_tokens: int, kv_heads: int, query_block_size: int
+) -> None:
+    """Check the int32 key lists indexed by query block and KV head."""
+    assert query_block_size >= 1
+    blocks = (query_tokens + query_block_size - 1) // query_block_size
+    assert indices.dtype == torch.int32
+    assert indices.ndim == 3 and indices.shape[:2] == (
+        blocks,
+        kv_heads,
+    ), f"expected indices ({blocks}, {kv_heads}, topk), got {tuple(indices.shape)}"
+
+
 @dataclass(frozen=True)
 class _MaskTypeMap:
     """Immutable int keys identifying the attention mask types.

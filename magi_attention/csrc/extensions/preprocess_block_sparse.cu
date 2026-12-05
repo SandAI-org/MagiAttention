@@ -36,7 +36,7 @@
 __global__ void compute_block_sparse_kernel(
     const int* k_ranges,
     const int* cu_k_ranges_num,
-    const int* attn_type_map,
+    const int* mask_types,
     int* block_sparse_inner_iters,
     uint8_t* last_loop_invalid_count,
     int* is_equal, // Global consistency flag
@@ -66,8 +66,8 @@ __global__ void compute_block_sparse_kernel(
       int2 range = k_ranges_vec[k_idx];
       int len = range.y - range.x;
 
-      if (attn_type_map != nullptr) {
-        int type = attn_type_map[k_idx];
+      if (mask_types != nullptr) {
+        int type = mask_types[k_idx];
         CUDA_KERNEL_ASSERT(type == 0 && "Sparse load only supports full attention in Q/K ranges!");
       }
 
@@ -121,7 +121,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_block_sparse_met
     torch::Tensor k_ranges, // (n, 2)
     torch::Tensor cu_k_ranges_num, // (unique_count + 1, )
     torch::Tensor unique_count,
-    torch::optional<torch::Tensor> attn_type_map,
+    torch::optional<torch::Tensor> mask_types,
     int tile_size) {
   // Validate inputs
   TORCH_CHECK(k_ranges.is_cuda(), "k_ranges must be a CUDA tensor");
@@ -135,13 +135,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_block_sparse_met
   TORCH_CHECK(cu_k_ranges_num.is_contiguous(), "cu_k_ranges_num must be contiguous");
   TORCH_CHECK(tile_size > 0, "tile_size must be positive");
 
-  const int* attn_type_map_ptr = nullptr;
-  if (attn_type_map.has_value() && attn_type_map.value().defined()) {
-    auto t = attn_type_map.value();
-    TORCH_CHECK(t.is_cuda(), "attn_type_map must be a CUDA tensor");
-    TORCH_CHECK(t.scalar_type() == torch::kInt32, "attn_type_map must be int32");
-    TORCH_CHECK(t.is_contiguous(), "attn_type_map must be contiguous");
-    attn_type_map_ptr = t.data_ptr<int>();
+  const int* mask_types_ptr = nullptr;
+  if (mask_types.has_value() && mask_types.value().defined()) {
+    auto t = mask_types.value();
+    TORCH_CHECK(t.is_cuda(), "mask_types must be a CUDA tensor");
+    TORCH_CHECK(t.scalar_type() == torch::kInt32, "mask_types must be int32");
+    TORCH_CHECK(t.is_contiguous(), "mask_types must be contiguous");
+    mask_types_ptr = t.data_ptr<int>();
   }
 
   int num_ranges = k_ranges.size(0);
@@ -165,7 +165,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_block_sparse_met
   compute_block_sparse_kernel<<<numBlocks, threadsPerBlock>>>(
       k_ranges.data_ptr<int>(),
       cu_k_ranges_num.data_ptr<int>(),
-      attn_type_map_ptr,
+      mask_types_ptr,
       block_sparse_inner_iters.data_ptr<int>(),
       last_loop_invalid_count.data_ptr<uint8_t>(),
       is_equal_tensor.data_ptr<int>(),

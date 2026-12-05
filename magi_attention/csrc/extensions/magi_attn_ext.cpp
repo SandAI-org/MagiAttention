@@ -26,12 +26,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> compute_block_sparse_met
     torch::Tensor k_ranges,
     torch::Tensor cu_k_ranges_num,
     torch::Tensor unique_count,
-    torch::optional<torch::Tensor> attn_type_map,
+    torch::optional<torch::Tensor> mask_types,
     int tile_size);
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_attn_type_maps(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_mask_types(
     torch::Tensor outer_ranges,
     torch::Tensor inner_ranges,
-    torch::optional<torch::Tensor> attn_type_map,
+    torch::optional<torch::Tensor> mask_types,
     torch::Tensor sorted_idx,
     torch::Tensor is_sorted);
 std::tuple<torch::Tensor, torch::Tensor> argsort_ranges(torch::Tensor outer_ranges);
@@ -613,7 +613,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // ==========================================
   m.def("unique_consecutive_pairs", &unique_consecutive_pairs_ext, "Find unique (int, int) pairs from a pre-sorted [N,2] int32 CUDA tensor");
   m.def("compute_block_sparse_metadata", &compute_block_sparse_metadata, "Compute sparse load metadata (loop count and invalid count) for each unique Q range");
-  m.def("reorder_ranges_and_attn_type_maps", &reorder_ranges_and_attn_type_maps, "Reorder [N,2] int32 ranges using vectorized int2 loads");
+  m.def("reorder_ranges_and_mask_types", &reorder_ranges_and_mask_types, "Reorder [N,2] int32 ranges using vectorized int2 loads");
   m.def("argsort_ranges", &argsort_ranges, "Argsort [N,2] int32 tensor by first column, returning int32 indices");
   m.def("start_event", &MagiEvents::start, "");
   m.def("stop_event", &MagiEvents::stop, "");

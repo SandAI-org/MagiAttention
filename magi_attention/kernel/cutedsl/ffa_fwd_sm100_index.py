@@ -16,25 +16,7 @@
 
 # pyright: reportInvalidTypeForm=false
 
-"""SM100 forward for index-sparse (DSA) attention, ``ffa_fwd_sm100_index``.
-
-* All 512 TMEM columns: S0 uses 0-127, S1 128-255, O0 256-383, O1 384-511.
-  BF16 P aliases each S at +64 columns.
-
-Roles:
-
-* Warps 0-3: read S0 from TMEM; write P0 and softmax statistics.
-* Warps 4-7: read S1 from TMEM; write P1 and softmax statistics.
-* Warps 8-11: read O0/O1 and statistics; write sO, TMA output and LSE.
-* Warp 12: reads Q/K/V from shared memory and P0/P1; writes S0/S1 and O0/O1.
-* Warps 13-15: read index rows from global memory; gather K/V into shared memory.
-
-Invalid slots (``-1``, an out-of-range id, ``slot >= topk_eff``) are zero-filled by the copy's
-``ignore-src`` predicate and masked to ``-inf`` by the softmax warps from validity words read off
-the index row.
-
-I/O: see ``ffa_fwd_sm100_index`` (the Python entry point) for shapes, dtypes and alignment.
-"""
+"""Gather selected KV tiles and compute grouped-query attention on SM100."""
 
 import math
 from dataclasses import dataclass
@@ -47,7 +29,6 @@ import cutlass.cute as cute
 import cutlass.utils.blackwell_helpers as sm100_utils_basic
 import torch
 from cutlass import Boolean, Float32, Int32, Int64, Uint32, const_expr, pipeline
-from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cutlass_dsl import Arch, BaseDSL, T, dsl_user_op
@@ -59,12 +40,19 @@ from quack.cute_dsl_utils import ParamsBase
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
 from magi_attention.utils.dtype import to_cute_dtype
+from magi_attention.utils.index_sparse_utils import normalize_index_sparse_lengths
 
 from . import cutedsl_utils
 from . import pipeline as ffa_pipeline
 from . import sm100_utils
 from .cache_utils import get_jit_cache
-from .cutedsl_utils import ThreadCooperativeGroup, cp_async_16_zfill, to_cute_tensor
+from .cutedsl_utils import (
+    ThreadCooperativeGroup,
+    cp_async_16_zfill,
+    get_device_capacity,
+    opaque_u32,
+    to_cute_tensor,
+)
 from .dsl_compat import (
     LayoutEnum,
     SmemAllocator,
@@ -72,7 +60,7 @@ from .dsl_compat import (
     TmemAllocator,
     make_trivial_tiled_mma,
 )
-from .ffa_utils import aligned_rows, maybe_contiguous
+from .ffa_utils import aligned_rows, maybe_contiguous, validate_index_rows
 from .mask import mask_r2p_lambda
 from .named_barrier import NamedBarrierFwdSm100
 from .pack_gqa import pack_gqa_layout
@@ -91,9 +79,9 @@ FFMA_MAX_SCALED_ABS = 2048.0
 LN2 = math.log(2.0)
 
 
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Register splits
-# =============================================================================
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class _RegisterSplit:
     softmax: int  # Per thread in each softmax warpgroup, multiple of 8.
@@ -111,35 +99,9 @@ _TUNING_CONFIG = {
 }
 
 
-# =============================================================================
-# Low-level bridges: opaque mov, barrier subsets
-# =============================================================================
-@dsl_user_op
-def opaque_u32(
-    value: cutlass.Uint32,
-    *,
-    loc: Optional[ir.Location] = None,
-    ip: Optional[ir.InsertionPoint] = None,
-) -> cutlass.Uint32:
-    """Return ``value`` through a ``mov.b32`` the optimizer cannot see through.
-
-    Used once per kernel on the gather's row pitch so the 64-bit product with the row id is a single
-    ``mul.wide.u32`` (``IMAD.WIDE.U32`` with the base as addend) instead of a 64 x 64 multiply.
-    """
-    res = llvm.inline_asm(
-        T.i32(),
-        [cutlass.Uint32(value).ir_value(loc=loc, ip=ip)],
-        "mov.b32 $0, $1;",
-        "=r,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return cutlass.Uint32(res)
-
-
+# ---------------------------------------------------------------------------
+# Subset barriers and vector loads
+# ---------------------------------------------------------------------------
 class _SubsetNamedBarrier(ffa_pipeline.NamedBarrier):
     """CTA named barrier whose participants occupy only selected warp roles (non-aligned flavour).
 
@@ -209,9 +171,9 @@ def _ldg_indices_int4(
     return tuple(Int32(llvm.extractvalue(T.i32(), out, [i])) for i in range(4))
 
 
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Softmax helpers
-# =============================================================================
+# ---------------------------------------------------------------------------
 @cute.jit
 def scale_subtract_rowmax_guarded(
     softmax: SoftmaxSm100, acc_S_row: cute.Tensor, row_max: Float32
@@ -260,9 +222,9 @@ def apply_valid_mask(
     )
 
 
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Public Kernel Class
-# =============================================================================
+# ---------------------------------------------------------------------------
 class FFAFwdSm100Index:
     head_dim = 128
     tile_m = 128
@@ -284,6 +246,7 @@ class FFAFwdSm100Index:
         qhead_per_kvhead: cutlass.Constexpr[int] = 1,
         debug_print: bool = False,
         ids_all_valid: cutlass.Constexpr[bool] = False,
+        ids_prefix_valid: cutlass.Constexpr[bool] = False,
     ):
         assert (
             head_dim == self.head_dim
@@ -379,6 +342,7 @@ class FFAFwdSm100Index:
         ) * 128 <= 64 * 1024
         # Skip the per-warp index scan and softmax mask when all slots are valid.
         self.ids_all_valid = ids_all_valid
+        self.ids_prefix_valid = ids_prefix_valid
 
         self.buffer_align_bytes = 1024
         self.debug_print = debug_print
@@ -1420,9 +1384,12 @@ class FFAFwdSm100Index:
                 if const_expr(self.ids_all_valid):
                     m_wg = Int32(0)
                 else:
-                    t_mask = self.first_masked_tile(
-                        mIndices, m_block, head_idx, topk_eff, seqlen_k, lane_idx
-                    )
+                    if const_expr(self.ids_prefix_valid):
+                        t_mask = topk_eff // self.tile_n
+                    else:
+                        t_mask = self.first_masked_tile(
+                            mIndices, m_block, head_idx, topk_eff, seqlen_k, lane_idx
+                        )
                     # This WG's tiles are logical_first - 2 k; the masked ones are those >= t_mask.
                     m_wg = cutlass.min(
                         cutlass.max(
@@ -2368,9 +2335,42 @@ class FFAFwdSm100Index:
                 )
 
 
-# =============================================================================
+# ---------------------------------------------------------------------------
 # Python entry point
-# =============================================================================
+# ---------------------------------------------------------------------------
+def _validate_forward_inputs(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    indices: torch.Tensor,
+    q_block_size: int,
+) -> tuple[int, int]:
+    """Check the fixed head dimension and one index row per query block."""
+    assert q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+    total_q, num_heads_q, head_dim = q.shape
+    total_k, num_heads_kv, _ = k.shape
+    assert (
+        head_dim == FFAFwdSm100Index.head_dim
+    ), f"only head_dim == {FFAFwdSm100Index.head_dim} is supported"
+    assert k.shape == v.shape == (total_k, num_heads_kv, head_dim)
+    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+    assert (
+        num_heads_q % num_heads_kv == 0
+    ), "num_heads_q must be divisible by num_heads_kv"
+    group = num_heads_q // num_heads_kv
+    assert q_block_size * group == FFAFwdSm100Index.tile_m, (
+        f"q_block_size * (num_heads_q / num_heads_kv) must be {FFAFwdSm100Index.tile_m}, "
+        f"got {q_block_size} * {group}"
+    )
+    validate_index_rows(indices, total_q, num_heads_kv, q_block_size)
+    topk = indices.shape[2]
+    assert (
+        topk > 0 and topk % FFAFwdSm100Index.topk_align == 0
+    ), f"topk must be a positive multiple of {FFAFwdSm100Index.topk_align}"
+    assert total_k * num_heads_kv < 2**31, "total_k * num_heads_kv must fit in int32"
+    return group, topk
+
+
 def ffa_fwd_sm100_index(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2382,6 +2382,8 @@ def ffa_fwd_sm100_index(
     out: Optional[torch.Tensor] = None,
     lse: Optional[torch.Tensor] = None,
     assume_valid_ids: bool = False,
+    index_sparse_lengths: Optional[torch.Tensor] = None,
+    assume_valid_prefix: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward pass of index-sparse (DSA) attention on SM100.
 
@@ -2406,40 +2408,21 @@ def ffa_fwd_sm100_index(
             the per-warp index scan and the softmax mask. The promise is not checked; a violated
             promise silently attends the wrong tokens.
 
+        index_sparse_lengths: optional int32 (num_q_blocks, num_heads_kv)
+            counts limiting each index row to its valid prefix. The -1 suffix
+            is still accepted, including when lengths are omitted.
+        assume_valid_prefix: with explicit row lengths, the caller guarantees that
+            every ID before the length is in `[0, total_k)`. The kernel skips
+            the masking scan for full tiles in that prefix. IDs after the length
+            are ignored. This promise is not checked on the GPU.
+
     Returns:
         ``(out, lse)``: ``lse`` is the natural-log logsumexp of the scaled scores; a row
         that attends no valid token gets ``out = 0`` and ``lse = -inf``.
     """
-    assert q.ndim == 3 and k.ndim == 3 and v.ndim == 3
+    group, topk = _validate_forward_inputs(q, k, v, index_sparse_indices, q_block_size)
     total_q, num_heads_q, head_dim = q.shape
-    total_k, num_heads_kv, _ = k.shape
-    assert (
-        head_dim == FFAFwdSm100Index.head_dim
-    ), f"only head_dim == {FFAFwdSm100Index.head_dim} is supported"
-    assert k.shape == v.shape == (total_k, num_heads_kv, head_dim)
-    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
-    assert (
-        num_heads_q % num_heads_kv == 0
-    ), "num_heads_q must be divisible by num_heads_kv"
-    group = num_heads_q // num_heads_kv
-    assert q_block_size * group == FFAFwdSm100Index.tile_m, (
-        f"q_block_size * (num_heads_q / num_heads_kv) must be {FFAFwdSm100Index.tile_m}, "
-        f"got {q_block_size} * {group}"
-    )
-    num_q_blocks = (total_q + q_block_size - 1) // q_block_size
-    assert index_sparse_indices.dtype == torch.int32
-    assert index_sparse_indices.ndim == 3 and index_sparse_indices.shape[:2] == (
-        num_q_blocks,
-        num_heads_kv,
-    ), (
-        f"index_sparse_indices must be (num_q_blocks={num_q_blocks}, "
-        f"num_heads_kv={num_heads_kv}, topk), got {tuple(index_sparse_indices.shape)}"
-    )
-    topk = index_sparse_indices.shape[2]
-    assert (
-        topk > 0 and topk % FFAFwdSm100Index.topk_align == 0
-    ), f"topk must be a positive multiple of {FFAFwdSm100Index.topk_align}"
-    assert total_k * num_heads_kv < 2**31, "total_k * num_heads_kv must fit in int32"
+    num_heads_kv = k.shape[1]
     if softmax_scale is None:
         softmax_scale = 1.0 / math.sqrt(head_dim)
     # Positive scaling preserves score ordering for online softmax.
@@ -2448,6 +2431,13 @@ def ffa_fwd_sm100_index(
     ), f"softmax_scale must be finite and positive, got {softmax_scale}"
 
     q, k, v = [maybe_contiguous(t) for t in (q, k, v)]
+    if assume_valid_prefix and index_sparse_lengths is None:
+        raise ValueError(
+            "assume_valid_prefix requires explicit IndexSparse row lengths"
+        )
+    index_sparse_lengths = normalize_index_sparse_lengths(
+        index_sparse_indices, index_sparse_lengths, q.device
+    )
     # Index vector loads require 16 B row alignment.
     index_sparse_indices = aligned_rows(index_sparse_indices)
     if out is None:
@@ -2462,13 +2452,19 @@ def ffa_fwd_sm100_index(
 
     dtype = to_cute_dtype(q.dtype)
     # A multiple of two tiles guarantees no phantom tile.
-    ids_all_valid = bool(assume_valid_ids) and topk % (2 * FFAFwdSm100Index.tile_n) == 0
+    ids_all_valid = (
+        bool(assume_valid_ids)
+        and index_sparse_lengths is None
+        and topk % (2 * FFAFwdSm100Index.tile_n) == 0
+    )
     compile_key = (
         dtype,
         group,
-        torch.cuda.get_device_capability(q.device),
+        get_device_capacity(q.device),
         magiattn_cutedsl.is_ffa_debug_mode_enabled(),
         ids_all_valid,
+        index_sparse_lengths is not None,
+        assume_valid_prefix,
     )
     compile_cache = ffa_fwd_sm100_index.compile_cache  # type: ignore[attr-defined]
     if compile_key not in compile_cache:
@@ -2477,6 +2473,7 @@ def ffa_fwd_sm100_index(
             qhead_per_kvhead=group,
             debug_print=magiattn_cutedsl.is_ffa_debug_mode_enabled(),
             ids_all_valid=ids_all_valid,
+            ids_prefix_valid=assume_valid_prefix,
         )
         q_tensor, k_tensor, v_tensor, out_tensor = [
             to_cute_tensor(t) for t in (q, k, v, out)
@@ -2492,7 +2489,9 @@ def ffa_fwd_sm100_index(
             lse_tensor,
             float(softmax_scale),
             indices_tensor,
-            None,  # topk_len: the padding -1 marks the unused slots
+            to_cute_tensor(index_sparse_lengths, assumed_align=4)
+            if index_sparse_lengths is not None
+            else None,
             cutlass.Int32(num_heads_kv),
             cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
             options="--enable-tvm-ffi --ptxas-options=--opt-level=2",
@@ -2505,7 +2504,7 @@ def ffa_fwd_sm100_index(
         lse,
         float(softmax_scale),
         index_sparse_indices,
-        None,
+        index_sparse_lengths,
         cutlass.Int32(num_heads_kv),
     )
     return out, lse

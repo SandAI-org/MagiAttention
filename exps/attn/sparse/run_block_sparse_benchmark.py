@@ -64,13 +64,13 @@ def build_block_sparse_inputs(S, device, requires_grad=False):
     q_ranges, k_ranges = generate_ranges_from_block_mask_triton(
         block_mask, q_block_size, k_block_size
     )
-    attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
+    mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
 
     q = torch.randn(S, nhq, hd, device=device, dtype=dtype, requires_grad=requires_grad)
     k = torch.randn(S, nhk, hd, device=device, dtype=dtype, requires_grad=requires_grad)
     v = torch.randn(S, nhk, hd, device=device, dtype=dtype, requires_grad=requires_grad)
 
-    return q, k, v, q_ranges, k_ranges, attn_type_map
+    return q, k, v, q_ranges, k_ranges, mask_types
 
 
 def bench_fwd(S):
@@ -81,9 +81,7 @@ def bench_fwd(S):
     sparse_flops = 4 * S * actual_eff_kv * nhq * hd
 
     try:
-        q, k, v, q_ranges, k_ranges, attn_type_map = build_block_sparse_inputs(
-            S, device
-        )
+        q, k, v, q_ranges, k_ranges, mask_types = build_block_sparse_inputs(S, device)
         torch.cuda.empty_cache()
 
         def fn():
@@ -93,7 +91,7 @@ def bench_fwd(S):
                 v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 block_sparse=True,
                 range_merge=True,
                 pack_gqa=True,
@@ -121,7 +119,7 @@ def bench_bwd(S, swap_bwd_qk_loop=True):
     sparse_flops = 4 * S * actual_eff_kv * nhq * hd * 2.5
 
     try:
-        q, k, v, q_ranges, k_ranges, attn_type_map = build_block_sparse_inputs(
+        q, k, v, q_ranges, k_ranges, mask_types = build_block_sparse_inputs(
             S, device, requires_grad=True
         )
         torch.cuda.empty_cache()
@@ -132,7 +130,7 @@ def bench_bwd(S, swap_bwd_qk_loop=True):
             v,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             block_sparse=True,
             range_merge=True,
             pack_gqa=True,

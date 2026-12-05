@@ -383,7 +383,7 @@ class TestBackendRequirements(TestCase):
                 "        fa4_utils, 'COMPILED_META_DICT')",
                 "    ranges = AttnRanges.from_ranges([[0, 128]])",
                 "    record('FA4AttnArg', lambda: calc_meta.FA4AttnArg(",
-                "        q_ranges=ranges, k_ranges=ranges, attn_type_map=[0]))",
+                "        q_ranges=ranges, k_ranges=ranges, mask_types=[0]))",
                 "    record('load_precompiled_ffa_fa4', fa4_utils.load_precompiled_ffa_fa4)",
                 "    record('fa4_fwd', lambda: fa4.fa4_fwd(None, None, None, None, None))",
                 "    record('fa4_bwd', lambda: fa4.fa4_bwd(",

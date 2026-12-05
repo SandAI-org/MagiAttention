@@ -453,7 +453,7 @@ def _phase4_bench(force=False):
             kw = dict(
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=atm,
+                mask_types=atm,
                 pack_gqa=True,
                 swap_bwd_qk_loop=not is_loopq,
             )
@@ -1112,7 +1112,7 @@ q_ranges = torch.tensor([[0, S]], dtype=torch.int32, device="cuda")
 k_ranges = torch.tensor([[0, S]], dtype=torch.int32, device="cuda")
 atm = torch.zeros(1, dtype=torch.int32, device="cuda")
 out, _ = flex_flash_attn_func(q, k, v, q_ranges=q_ranges, k_ranges=k_ranges,
-    attn_type_map=atm, pack_gqa=True, swap_bwd_qk_loop={swap_qk})
+    mask_types=atm, pack_gqa=True, swap_bwd_qk_loop={swap_qk})
 do = torch.randn_like(out)
 out.backward(do)
 torch.cuda.synchronize()
@@ -1310,7 +1310,7 @@ def _phase4_iss_bench(force=False):
                 kw = dict(
                     q_ranges=q_ranges,
                     k_ranges=k_ranges,
-                    attn_type_map=atm,
+                    mask_types=atm,
                     pack_gqa=True,
                     block_sparse=True,
                     sparse_k_block_size=KBS,

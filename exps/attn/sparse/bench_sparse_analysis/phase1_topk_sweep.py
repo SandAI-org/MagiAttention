@@ -56,7 +56,7 @@ def _phase1_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=torch.tensor([[0, S_FULL]], dtype=torch.int32, device=device),
             k_ranges=torch.tensor([[0, topk]], dtype=torch.int32, device=device),
-            attn_type_map=torch.zeros(1, dtype=torch.int32, device=device),
+            mask_types=torch.zeros(1, dtype=torch.int32, device=device),
             pack_gqa=pg,
         )
         if pass_type != "fwd":
@@ -96,7 +96,7 @@ def _phase1_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=q_r,
             k_ranges=k_r,
-            attn_type_map=atm,
+            mask_types=atm,
             block_sparse=False,
             pack_gqa=pg,
         )
@@ -144,7 +144,7 @@ def _phase1_bench(force=False, rerun_filter=None):
         kw = dict(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=atm,
+            mask_types=atm,
             block_sparse=True,
             range_merge=True,
             pack_gqa=True,

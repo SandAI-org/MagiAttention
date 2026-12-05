@@ -202,7 +202,7 @@ def sdpa_fwd(
     attn_mask = make_attn_mask_from_ffa_args(
         q_ranges=attn_arg.q_ranges,
         k_ranges=attn_arg.k_ranges,
-        attn_type_map=attn_arg.attn_type_map,
+        mask_types=attn_arg.mask_types,
         total_seqlen_q=q.shape[-2],
         total_seqlen_k=k.shape[-2],
         device=torch.cuda.current_device(),
@@ -457,7 +457,7 @@ def sdpa_bwd(
     attn_mask = make_attn_mask_from_ffa_args(
         q_ranges=attn_arg.q_ranges_bwd,
         k_ranges=attn_arg.k_ranges_bwd,
-        attn_type_map=attn_arg.attn_type_map_bwd,
+        mask_types=attn_arg.bwd_mask_types,
         total_seqlen_q=q.shape[-2],
         total_seqlen_k=k.shape[-2],
         device=torch.cuda.current_device(),

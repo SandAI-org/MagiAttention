@@ -1157,5 +1157,23 @@ class TestCppAttnRanges(TestAttnRanges):
     backend = "cpp"
 
 
+class TestAttnRangeTensor(unittest.TestCase):
+    @parameterize(
+        "case",
+        [
+            ([], True),
+            ([(0, 3)], True),
+            ([(0, 3), (3, 3), (3, 7), (9, 10)], True),
+            ([(0, 3), (2, 7)], False),
+            ([(3, 7), (0, 3)], False),
+            ([(0, 3), (1, 1), (3, 7)], False),
+        ],
+    )
+    def test_is_sorted_non_overlap_tensor(self, case):
+        ranges, expected = case
+        tensor = torch.tensor(ranges, dtype=torch.int32).reshape(-1, 2)
+        self.assertIs(PyAttnRanges.is_sorted_non_overlap_tensor(tensor), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

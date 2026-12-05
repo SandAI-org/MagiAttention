@@ -134,26 +134,10 @@ msgstr ""
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:45 of
 msgid ""
-"Attention type map tensor with dtype=torch.int32, Defaults to ``None`` to"
-" apply full attention for all ranges. The values specify the attention "
-"type for each token:      - 0: full attention     - 1: causal attention"
-"     - 2: inverse causal attention     - 3: bidirectional causal "
-"attention  More information about the attention type map can be found in "
-"the ``Note`` below."
+"One int32 mask type per range pair. Defaults to ``None`` to apply full "
+"attention for all ranges:"
 msgstr ""
-"注意力类型映射张量，dtype=torch.int32，默认为 ``None``，即对所有 range 应用全注意力。取值指定每个 token "
-"的注意力类型：      - 0：full attention     - 1：causal attention     - 2：inverse "
-"causal attention     - 3：bidirectional causal attention  "
-"关于注意力类型映射的更多信息见下方 ``Note``。"
-
-#: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:45 of
-msgid ""
-"Attention type map tensor with dtype=torch.int32, Defaults to ``None`` to"
-" apply full attention for all ranges. The values specify the attention "
-"type for each token:"
-msgstr ""
-"注意力类型映射张量，dtype=torch.int32，默认为 ``None``，即对所有 range 应用全注意力。取值指定每个 token "
-"的注意力类型："
+"每组 Q/K range 对应一个 int32 掩码类型。默认为 ``None``，即对所有 range 使用全注意力："
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:49 of
 msgid "0: full attention"
@@ -173,9 +157,10 @@ msgstr "3：bidirectional causal attention（双向因果注意力）"
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:54 of
 msgid ""
-"More information about the attention type map can be found in the "
-"``Note`` below."
-msgstr "关于注意力类型映射的更多信息见下方 ``Note``。"
+"See the ``Note`` below for mask semantics. CuTeDSL also accepts a "
+"scalar 0 or 1 for a uniform mask."
+msgstr ""
+"掩码语义见下方 ``Note``。所有 range 使用同一掩码时，CuTeDSL 也接受标量 0 或 1。"
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:56 of
 msgid ""
@@ -508,8 +493,8 @@ msgid "k_ranges: (num_ranges, 2)"
 msgstr "k_ranges: (num_ranges, 2)"
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:173 of
-msgid "attn_type_map: (num_ranges,)"
-msgstr "attn_type_map: (num_ranges,)"
+msgid "mask_types: (num_ranges,)"
+msgstr "mask_types: (num_ranges,)"
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:174 of
 msgid "out: (num_tokens_q, num_heads_q, head_dim)"
@@ -525,12 +510,11 @@ msgstr "max_logits: (num_heads_q,)"
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:180 of
 msgid ""
-"The ``attn_type_map`` explains the semantics of different attention mask "
-"types. In addition to the descriptions below, see our blog for a visual "
+"Each entry in ``mask_types`` defines the mask for one Q/K range pair. In addition to the descriptions below, see our blog for a visual "
 "explanation: https://sandai-org.github.io/MagiAttention/blog/#flex-flash-"
 "attn"
 msgstr ""
-"``attn_type_map`` 解释了不同注意力掩码类型的语义。除下方说明外，可参见我们的博客获取可视化说明：https://sandai-"
+"``mask_types`` 中每个条目定义一组 Q/K range 的掩码。除下方说明外，可参见我们的博客获取可视化说明：https://sandai-"
 "org.github.io/MagiAttention/blog/#flex-flash-attn"
 
 #: magi_attention.functional.flex_flash_attn.flex_flash_attn_func:184 of

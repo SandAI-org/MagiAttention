@@ -37,7 +37,7 @@ void set_params_fprop(
     bool deterministic,
     void* determin_range_locks_d,
     void* determin_conflict_state_d,
-    void* attn_type_map_d,
+    void* mask_types_d,
     int merge_batch_size,
     void* merge_q_ranges_d,
     void* qk_map_d,
@@ -103,7 +103,7 @@ void set_params_fprop(
   // Set other pointers
   params.q_ranges = static_cast<int2*>(q_ranges_d);
   params.k_ranges = static_cast<int2*>(k_ranges_d);
-  params.attn_type_map = static_cast<int*>(attn_type_map_d);
+  params.mask_types = static_cast<int*>(mask_types_d);
 
   // Set auto range merge
   params.merge_q_ranges = static_cast<int2*>(merge_q_ranges_d);
@@ -170,7 +170,7 @@ void set_params_dgrad(
     at::Tensor dsink_reduce_cnt,
     void* q_ranges_d,
     void* k_ranges_d,
-    void* attn_type_map_d,
+    void* mask_types_d,
     int merge_batch_size,
     void* merge_k_ranges_d,
     void* bwd_kq_map_d,
@@ -210,7 +210,7 @@ void set_params_dgrad(
       /*deterministic=*/deterministic,
       /*determin_range_locks_d=*/determin_range_locks_d,
       /*determin_conflict_state_d=*/determin_conflict_state_d,
-      /*attn_type_map_d=*/attn_type_map_d,
+      /*mask_types_d=*/mask_types_d,
       /*merge_batch_size=*/merge_batch_size,
       /*merge_q_ranges_d=*/nullptr,
       /*qk_map_d=*/nullptr,

@@ -13,9 +13,11 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+from typing import get_args
 
 from magi_attention import env
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
+from magi_attention.common.enum import SinkGradReduceOp
 from magi_attention.meta.solver.dispatch_solver import (
     BSDispatchAlg,
     DispatchAlg,
@@ -63,8 +65,17 @@ class DistAttnConfig:
     # NOTE: for now, grpcoll_config is only used when enabling native grpcoll
     # by toggling the env variable ``MAGI_ATTENTION_NATIVE_GRPCOLL`` to ``1``
     grpcoll_config: GrpCollConfig = GrpCollConfig()
+    # None delegates to the package-wide default for existing library callers.
+    dsink_all_reduce_op: SinkGradReduceOp | None = None
 
     def __post_init__(self):
+        if (
+            self.dsink_all_reduce_op is not None
+            and self.dsink_all_reduce_op not in get_args(SinkGradReduceOp)
+        ):
+            raise ValueError(
+                f"Unsupported attention sink gradient reduction: {self.dsink_all_reduce_op!r}"
+            )
         if env.comm.is_qo_comm_enable():
             # HACK: for now, if enabling qo comm,
             # we does NOT support multi-stage overlap

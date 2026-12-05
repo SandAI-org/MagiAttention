@@ -16,7 +16,7 @@ export CUDA_VISIBLE_DEVICES=0
 
 # If running on Blackwell, enable the following environment variables.
 
-# export MAGI_ATTENTION_FA4_BACKEND=1
+# export MAGI_ATTENTION_KERNEL_BACKEND=fa4
 # export MAGI_ATTENTION_FA4_HSFU_MAX_NUM_FUNCS=3
 
 export PYTHONPATH=../../../

@@ -146,10 +146,10 @@ __global__ void reorder_ranges_kernel(
   }
 }
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_attn_type_maps(
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_mask_types(
     torch::Tensor outer_ranges,
     torch::Tensor inner_ranges,
-    torch::optional<torch::Tensor> attn_type_map,
+    torch::optional<torch::Tensor> mask_types,
     torch::Tensor sorted_idx,
     torch::Tensor is_sorted) {
   TORCH_CHECK(outer_ranges.is_cuda() && inner_ranges.is_cuda() && sorted_idx.is_cuda(), "All tensors must be on CUDA");
@@ -174,10 +174,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> reorder_ranges_and_attn_
   int* attn_dst_ptr = nullptr;
   bool has_attn = false;
 
-  if (attn_type_map.has_value() && attn_type_map.value().defined()) {
-    const auto& attn_t = attn_type_map.value();
-    TORCH_CHECK(attn_t.is_cuda(), "attn_type_map must be on CUDA");
-    TORCH_CHECK(attn_t.scalar_type() == torch::kInt32, "attn_type_map must be Int32");
+  if (mask_types.has_value() && mask_types.value().defined()) {
+    const auto& attn_t = mask_types.value();
+    TORCH_CHECK(attn_t.is_cuda(), "mask_types must be on CUDA");
+    TORCH_CHECK(attn_t.scalar_type() == torch::kInt32, "mask_types must be Int32");
 
     has_attn = true;
     attn_dst = torch::empty_like(attn_t);

@@ -13,12 +13,15 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from einops import rearrange
 from torch.testing._internal.common_utils import run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.testing import parameterize
 from magi_attention.testing.cutedsl_utils import (
     GQA_HD128,
@@ -35,6 +38,8 @@ from magi_attention.testing.cutedsl_utils import (
     to_ranges_tensor,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 
 @dataclass(frozen=True)
@@ -132,7 +137,7 @@ class TestFlexFlashAttn(CuteDSLDistTestBase):
             ),
             q_ranges=ranges_from_lengths([seq_config.seqlen_q] * batch_size),
             k_ranges=ranges_from_lengths([seq_config.seqlen_k] * batch_size),
-            attn_type_map=[mask_type] * batch_size,
+            mask_types=[mask_type] * batch_size,
             test_case=test_case,
         )
 
@@ -184,7 +189,7 @@ class TestFlexFlashAttn(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=[mask_type] * len(q_ranges),
+            mask_types=[mask_type] * len(q_ranges),
             test_case=test_case,
         )
 

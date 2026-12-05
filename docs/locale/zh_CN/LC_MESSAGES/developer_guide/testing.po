@@ -243,27 +243,22 @@ msgid "Kernel Backend"
 msgstr "Kernel backend"
 
 #: ../../source/developer_guide/testing.md:98
-msgid ""
-"`test_pipeline.py` parameterizes over **all five kernel backends** (`ffa`, `sdpa`, `sdpa_ol`, "
-"`fa4`, `cutedsl`). Each `attn_config` is tagged with the set of backends it applies to, so "
-"incompatible (backend, config) pairs are automatically skipped."
-msgstr ""
-"`test_pipeline.py` 对 **五种 kernel backend**（`ffa`、`sdpa`、`sdpa_ol`、`fa4`、`cutedsl`）进行参数化。各 "
-"`attn_config` 标注适用 backend，自动跳过不兼容的组合。"
+msgid "`test_pipeline.py` parameterizes over **four kernel backends** (`ffa`, `sdpa`, `sdpa_ol`, `fa4`). Each `attn_config` is tagged with the set of backends it applies to, so incompatible (backend, config) pairs are automatically skipped."
+msgstr "`test_pipeline.py` 对 **四种 kernel backend**（`ffa`、`sdpa`、`sdpa_ol`、`fa4`）进行参数化。各 `attn_config` 标注适用 backend，自动跳过不兼容的组合。"
 
 #: ../../source/developer_guide/testing.md:100
 msgid ""
-"`ffa` / `fa4` / `cutedsl` -- run large-seqlen configs with fp16/bf16, using norm-based + "
+"`ffa` / `fa4` -- run large-seqlen configs with fp16/bf16, using norm-based + "
 "mismatch-based tolerance checks."
-msgstr "`ffa` / `fa4` / `cutedsl`：使用 fp16/bf16 运行较长序列配置，以 norm 和 mismatch 容差判定。"
+msgstr "`ffa` / `fa4`：使用 fp16/bf16 运行较长序列配置，以 norm 和 mismatch 容差判定。"
 
 #: ../../source/developer_guide/testing.md:101
 msgid "`sdpa` / `sdpa_ol` -- run small-seqlen configs with fp64, using exact (EPSILON) tolerance checks."
 msgstr "`sdpa` / `sdpa_ol`：使用 fp64 运行较短序列配置，以精确的 EPSILON 容差判定。"
 
 #: ../../source/developer_guide/testing.md:103
-msgid "The backend is controlled by `MAGI_ATTENTION_KERNEL_BACKEND` (see below)."
-msgstr "Backend 通过 `MAGI_ATTENTION_KERNEL_BACKEND` 控制，见下文。"
+msgid "The backend is controlled by `MAGI_ATTENTION_KERNEL_BACKEND` (see below). FFA uses the device-selected implementation unless `MAGI_ATTENTION_FFA_BACKEND` is set explicitly."
+msgstr "通过 `MAGI_ATTENTION_KERNEL_BACKEND` 选择 kernel backend。FFA 默认按设备选用实现，也可通过 `MAGI_ATTENTION_FFA_BACKEND` 显式指定。"
 
 #: ../../source/developer_guide/testing.md:105
 msgid "Test Case Filtering"
@@ -361,8 +356,8 @@ msgid "`backend`"
 msgstr "`backend`"
 
 #: ../../source/developer_guide/testing.md:118
-msgid "Canonical `.value`, e.g. `ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl`"
-msgstr "规范 `.value`，例如 `ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl`"
+msgid "Canonical `.value`, e.g. `ffa` / `sdpa` / `sdpa_ol` / `fa4`"
+msgstr "规范 `.value`，例如 `ffa` / `sdpa` / `sdpa_ol` / `fa4`"
 
 #: ../../source/developer_guide/testing.md:120
 msgid ""
@@ -451,8 +446,17 @@ msgid "kernel backend"
 msgstr "kernel backend"
 
 #: ../../source/developer_guide/testing.md:197
-msgid "`ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl`"
-msgstr "`ffa` / `sdpa` / `sdpa_ol` / `fa4` / `cutedsl`"
+msgid "`ffa` / `sdpa` / `sdpa_ol` / `fa4`"
+msgstr "`ffa` / `sdpa` / `sdpa_ol` / `fa4`"
+
+msgid "`MAGI_ATTENTION_FFA_BACKEND`"
+msgstr "`MAGI_ATTENTION_FFA_BACKEND`"
+
+msgid "native FFA implementation"
+msgstr "原生 FFA 实现"
+
+msgid "`auto` / `cutlass` / `cutedsl` / `triton`"
+msgstr "`auto` / `cutlass` / `cutedsl` / `triton`"
 
 #: ../../source/developer_guide/testing.md:197
 msgid "`MAGI_ATTENTION_DETERMINISTIC_MODE`"
@@ -524,15 +528,6 @@ msgstr "`MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE`"
 #: ../../source/developer_guide/testing.md:205
 msgid "`bwd_hide_tail_reduce`"
 msgstr "`bwd_hide_tail_reduce`"
-
-#: ../../source/developer_guide/testing.md:207
-msgid ""
-"**Note:** The legacy env vars `MAGI_ATTENTION_SDPA_BACKEND` and `MAGI_ATTENTION_FA4_BACKEND` are "
-"still supported for backward compatibility, but must **not** be set together with "
-"`MAGI_ATTENTION_KERNEL_BACKEND`."
-msgstr ""
-"**注意：** 保留旧环境变量 `MAGI_ATTENTION_SDPA_BACKEND` 和 `MAGI_ATTENTION_FA4_BACKEND` 的兼容性，但**不能**与 "
-"`MAGI_ATTENTION_KERNEL_BACKEND` 同时设置。"
 
 #: ../../source/developer_guide/testing.md:209
 msgid "Flag Combination Generator"

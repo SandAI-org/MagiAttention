@@ -109,6 +109,7 @@ class FlashAttnBwdPreprocess {
     float const* ptr_LSE;
     ShapeLSE const shape_LSE;
     StrideLSE const stride_LSE;
+    float const* ptr_dLSE;
     // LSE_log2
     float* ptr_LSE_log2;
     StridedPsum const stride_LSE_log2;
@@ -145,6 +146,7 @@ class FlashAttnBwdPreprocess {
     float const* ptr_LSE;
     ShapeLSE const shape_LSE;
     StrideLSE const stride_LSE;
+    float const* ptr_dLSE;
     // LSE_log2
     float* ptr_LSE_log2;
     StridedPsum const stride_LSE_log2;
@@ -187,6 +189,7 @@ class FlashAttnBwdPreprocess {
         args.ptr_LSE,
         args.shape_LSE,
         args.stride_LSE,
+        args.ptr_dLSE,
         // LSE_log2
         args.ptr_LSE_log2,
         args.stride_LSE_log2,
@@ -357,6 +360,11 @@ class FlashAttnBwdPreprocess {
       for (int mi = 0; mi < size(dP_sum); ++mi) {
         int const row_idx = get<0>(tOcO(_0{}, mi, _0{})); // row_idx
         float dPsum_mi = row_idx < remain_valid_seqlen_q ? dP_sum(mi) : 0; // NOTE: we make OOB dPsum as 0
+        // dS = P * (dP - (sum(dO * O) - dLSE)), also for sink logits.
+        if (params.ptr_dLSE != nullptr && row_idx < remain_valid_seqlen_q && gLSE(row_idx) != -INFINITY) {
+          int const token = m_block * kBlockM + row_idx;
+          dPsum_mi -= params.ptr_dLSE[static_cast<int64_t>(token) * get<1>(params.shape_LSE) + bidh];
+        }
         gdPsum(row_idx) = dPsum_mi; // NOTE: the OOB part had better be set to 0
 
         // Compute `dsink = p_sink * -dPsum`

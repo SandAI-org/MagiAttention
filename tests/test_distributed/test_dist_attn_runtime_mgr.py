@@ -47,7 +47,7 @@ from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.dist_common import DistTestBase, with_comms
 from magi_attention.testing.precision import EPSILON
-from magi_attention.testing.utils import switch_sdpa_backend_decorator
+from magi_attention.testing.utils import switch_kernel_backend_decorator
 from magi_attention.utils import make_attn_mask_from_ffa_args
 from magi_attention.utils.arch import is_hopper
 
@@ -491,7 +491,7 @@ class TestDistAttnRuntimeMgr(DistTestBase):
             v=xattn_v,
             q_ranges=xattn_q_ranges.to_tensor(device=torch.cuda.current_device()),
             k_ranges=xattn_k_ranges.to_tensor(device=torch.cuda.current_device()),
-            attn_type_map=torch.zeros(
+            mask_types=torch.zeros(
                 len(xattn_q_ranges),
                 dtype=torch.int32,
                 device=torch.cuda.current_device(),
@@ -533,7 +533,7 @@ class TestDistAttnRuntimeMgr(DistTestBase):
             test_case="cross-attn forward out",
         )
 
-    @switch_sdpa_backend_decorator
+    @switch_kernel_backend_decorator(enable_value="sdpa")
     @skip_if_lt_x_gpu(4)
     @with_comms
     @parameterize(
@@ -857,12 +857,12 @@ class TestDistAttnRuntimeMgr(DistTestBase):
             grad_total_v = None
             grad_total_out = None
 
-        attn_type_map: list[int] = list(map(AttnMaskType.to_int_type, attn_mask_type))
+        mask_types: list[int] = list(map(AttnMaskType.to_int_type, attn_mask_type))
 
         self._assert_close_to_torch_ref(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=total_seqlen_q,
             total_seqlen_k=total_seqlen_k,
             total_q=total_q,
@@ -881,7 +881,7 @@ class TestDistAttnRuntimeMgr(DistTestBase):
         self,
         q_ranges: AttnRanges,
         k_ranges: AttnRanges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         total_seqlen_q: int,
         total_seqlen_k: int,
         total_q: torch.Tensor,
@@ -914,7 +914,7 @@ class TestDistAttnRuntimeMgr(DistTestBase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=total_seqlen_q,
             total_seqlen_k=total_seqlen_k,
             device=self.device,

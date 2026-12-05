@@ -31,6 +31,7 @@ from magi_attention.common.enum import (
     AttnMaskType,
     AttnOverlapMode,
     AttnSinkLayout,
+    FFABackend,
     MagiAttentionKernelBackend,
 )
 from magi_attention.common.ranges import AttnRanges
@@ -43,6 +44,7 @@ from magi_attention.config import (
     UniformOverlapAlg,
 )
 from magi_attention.dist_attn_runtime_mgr import DistAttnRuntimeMgr
+from magi_attention.functional.utils import resolve_ffa_backend
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.dist_common import (
     NAME,
@@ -443,7 +445,8 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         ``overlap_config`` and ``random_type_mapping`` live inside
         ``flag_comb`` (not ``test_config``).  ``test_config`` carries
-        ``attn_config`` fields and ``backend``.
+        ``attn_config`` fields, the kernel ``backend``, and its resolved
+        ``ffa_backend`` when applicable.
         """
         overlap_cfg = flag_comb.get("overlap_config", {})
         overlap_name = overlap_cfg.get(NAME, "")
@@ -523,10 +526,13 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             if deterministic or fwd_hp or bwd_hp or qo_comm:
                 return False
 
-        if backend == MagiAttentionKernelBackend.CUTEDSL:
-            # CuteDSL backend: deterministic+ranges is NotImplementedError.
-            if deterministic:
-                return False
+        if (
+            backend == MagiAttentionKernelBackend.FFA
+            and test_config.get("ffa_backend") == FFABackend.CUTEDSL
+            and deterministic
+        ):
+            # CuTeDSL true-range kernels do not support deterministic mode.
+            return False
 
         if backend in (
             MagiAttentionKernelBackend.SDPA,
@@ -551,11 +557,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges([[0, 14336]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 14336]]),
-                "attn_type_mapping": [0],
+                "mask_types": [0],
                 "total_seqlen_q": 14336,
                 "total_seqlen_k": 14336,
                 "total_seqlen_sink": 1,
@@ -586,7 +591,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [10240, 12288],
                     ]
                 ),
-                "attn_type_mapping": [0] * 6,
+                "mask_types": [0] * 6,
                 "total_seqlen_q": 12288,
                 "total_seqlen_k": 12288,
                 "chunk_size": 512,
@@ -599,7 +604,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [
@@ -623,7 +627,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [12288, 15360],
                     ]
                 ),
-                "attn_type_mapping": [0] * 7,
+                "mask_types": [0] * 7,
                 "total_seqlen_q": 15360,
                 "total_seqlen_k": 15360,
                 "total_seqlen_sink": 4,
@@ -654,7 +658,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [10240, 12288],
                     ]
                 ),
-                "attn_type_mapping": [0] * 6,
+                "mask_types": [0] * 6,
                 "total_seqlen_q": 12288,
                 "total_seqlen_k": 12288,
                 "chunk_size": 512,
@@ -667,7 +671,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [
@@ -693,7 +696,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [0, 5000],
                     ]
                 ),
-                "attn_type_mapping": [3] * 8,
+                "mask_types": [3] * 8,
                 "total_seqlen_q": 12288,
                 "total_seqlen_k": 12288,
                 "total_seqlen_sink": 8,
@@ -737,7 +740,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [6144, 10240],
                     ]
                 ),
-                "attn_type_mapping": [2, 0, 1, 3, 2, 1, 2, 1, 2, 0, 1, 3],
+                "mask_types": [2, 0, 1, 3, 2, 1, 2, 1, 2, 0, 1, 3],
                 "total_seqlen_q": 10240,
                 "total_seqlen_k": 10240,
                 "chunk_size": 512,
@@ -752,7 +755,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 "k_ranges": AttnRanges.from_ranges(
                     [[i * 1024, (i + 1) * 1024] for _ in range(16) for i in range(8)]
                 ),
-                "attn_type_mapping": [0] * 128,
+                "mask_types": [0] * 128,
                 "total_seqlen_q": 8192,
                 "total_seqlen_k": 8192,
                 "chunk_size": 512,
@@ -764,7 +767,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 SKIP_WORLD_SIZE: [5, 6, 7],
                 "q_ranges": AttnRanges.from_ranges([[0, 10000]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 10000]]),
-                "attn_type_mapping": [0],
+                "mask_types": [0],
                 "total_seqlen_q": 10000,
                 "total_seqlen_k": 10000,
                 "chunk_size": 512,
@@ -794,7 +797,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [8000, 11021],
                     ]
                 ),
-                "attn_type_mapping": [0, 1, 2, 3, 2, 1],
+                "mask_types": [0, 1, 2, 3, 2, 1],
                 "total_seqlen_q": 11021,
                 "total_seqlen_k": 11021,
                 "chunk_size": 1111,
@@ -807,7 +810,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 BACKENDS: {
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.FA4,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 NAME: "full_attn_144k",
                 SKIP_WORLD_SIZE: [],
@@ -821,7 +823,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [0, 147456],
                     ]
                 ),
-                "attn_type_mapping": [0],
+                "mask_types": [0],
                 "total_seqlen_q": 147456,
                 "total_seqlen_k": 147456,
                 "chunk_size": 2048,
@@ -833,7 +835,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 BACKENDS: {
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.FA4,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 NAME: "varlen_block_causal_144k",
                 SKIP_WORLD_SIZE: [],
@@ -859,7 +860,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [122880, 147456],
                     ]
                 ),
-                "attn_type_mapping": [0] * 7,
+                "mask_types": [0] * 7,
                 "total_seqlen_q": 147456,
                 "total_seqlen_k": 147456,
                 "chunk_size": 4096,
@@ -872,11 +873,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges([[0, 1024]]),
                 "k_ranges": AttnRanges.from_ranges([[0, 1024]]),
-                "attn_type_mapping": [0],
+                "mask_types": [0],
                 "total_seqlen_q": 1024,
                 "total_seqlen_k": 1024,
                 "total_seqlen_sink": 1,
@@ -909,7 +909,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [768, 1050],
                     ]
                 ),
-                "attn_type_mapping": [0] * 7,
+                "mask_types": [0] * 7,
                 "total_seqlen_q": 1050,
                 "total_seqlen_k": 1050,
                 "chunk_size": 5,
@@ -939,7 +939,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [768, 960],
                     ]
                 ),
-                "attn_type_mapping": [0] * 7,
+                "mask_types": [0] * 7,
                 "total_seqlen_q": 960,
                 "total_seqlen_k": 960,
                 "chunk_size": 16,
@@ -951,7 +951,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [
@@ -975,7 +974,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                         [768, 840],
                     ]
                 ),
-                "attn_type_mapping": [0] * 7,
+                "mask_types": [0] * 7,
                 "total_seqlen_q": 840,
                 "total_seqlen_k": 840,
                 "total_seqlen_sink": 3,
@@ -990,7 +989,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     MagiAttentionKernelBackend.FFA,
                     MagiAttentionKernelBackend.SDPA,
                     MagiAttentionKernelBackend.SDPA_OL,
-                    MagiAttentionKernelBackend.CUTEDSL,
                 },
                 "q_ranges": AttnRanges.from_ranges(
                     [[0, 1024], [128, 256], [256, 512], [512, 1024]]
@@ -998,7 +996,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 "k_ranges": AttnRanges.from_ranges(
                     [[0, 128], [128, 256], [256, 512], [512, 1024]]
                 ),
-                "attn_type_mapping": [0] * 4,
+                "mask_types": [0] * 4,
                 "total_seqlen_q": 1024,
                 "total_seqlen_k": 1024,
                 "total_seqlen_sink": 6,
@@ -1022,7 +1020,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 "k_ranges": AttnRanges.from_ranges(
                     [[0, 150], [0, 300], [0, 450], [0, 600], [600, 750], [600, 900]]
                 ),
-                "attn_type_mapping": [1, 0, 2, 3, 2, 1],
+                "mask_types": [1, 0, 2, 3, 2, 1],
                 "total_seqlen_q": 900,
                 "total_seqlen_k": 900,
                 "chunk_size": 63,
@@ -1163,7 +1161,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             MagiAttentionKernelBackend.SDPA,
             MagiAttentionKernelBackend.SDPA_OL,
             MagiAttentionKernelBackend.FA4,
-            MagiAttentionKernelBackend.CUTEDSL,
         ],
     )
     def test_pipeline(
@@ -1178,19 +1175,8 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         dtype: torch.dtype = shape_cfg["dtype"]
         head_dim, head_dim_v = head_dims
 
-        if backend == MagiAttentionKernelBackend.FFA and (
-            torch.cuda.get_device_capability() != (9, 0)
-        ):
-            return
-
         # Extended head dimensions are covered by FFA_FA4 only.
         if head_dim > 128 and backend != MagiAttentionKernelBackend.FA4:
-            return
-
-        # CUTEDSL True-range kernels are SM100/SM110 only.
-        if backend == MagiAttentionKernelBackend.CUTEDSL and (
-            torch.cuda.get_device_capability()[0] not in (10, 11)
-        ):
             return
 
         # -----    skip if this attn_config is not for the current backend   ---- #
@@ -1206,13 +1192,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             and attn_config["total_seqlen_q"] > _SDPA_OFFLINE_MAX_SEQLEN
         ):
             return
-
-        # -----    set kernel backend env var   ---- #
-
-        old_backend_env = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND")
-        old_sdpa_env = os.environ.pop("MAGI_ATTENTION_SDPA_BACKEND", None)
-        old_fa4_env = os.environ.pop("MAGI_ATTENTION_FA4_BACKEND", None)
-        os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = backend.value
 
         # for sdpa / sdpa_ol, always use fp64 for high-precision testing
         if backend in (
@@ -1255,6 +1234,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         ):
             return
 
+        ffa_backend = None
+        if backend == MagiAttentionKernelBackend.FFA:
+            ffa_backend = resolve_ffa_backend(self.device, layout="distributed")
+
         # -----    get flag combo (includes overlap_config & random_type_mapping)   ---- #
 
         flag_comb_test_case = ""
@@ -1262,6 +1245,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             test_config = {
                 **attn_config,
                 "backend": backend,
+                "ffa_backend": ffa_backend,
                 "num_heads": num_heads,
                 "head_dim": head_dim,
                 "head_dim_v": head_dim_v,
@@ -1274,6 +1258,22 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             flag_comb = FlagCombGenerator.sync_group(flag_comb, self.nccl_group)
             flag_comb_test_case = FlagCombGenerator.to_test_case(flag_comb)
 
+        else:
+            flag_comb = {
+                "overlap_config": self.overlap_configs_profile[0],
+                "random_type_mapping": False,
+            }
+
+        overlap_config: dict[str, Any] = flag_comb["overlap_config"]
+        random_type_mapping: bool = flag_comb["random_type_mapping"]
+
+        if self.profile_mode ^ overlap_config.get(PROFILE_ONLY, False):
+            return
+
+        old_backend_env = os.environ.get("MAGI_ATTENTION_KERNEL_BACKEND")
+        os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = backend.value
+
+        if not self.profile_mode:
             switch_back = switch_envvars(
                 envvar_name_list=list(self.flag_to_envvar.values()),
                 enable_dict={
@@ -1288,17 +1288,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     if not isinstance(flag_comb[flag], bool)
                 },
             )
-        else:
-            flag_comb = {
-                "overlap_config": self.overlap_configs_profile[0],
-                "random_type_mapping": False,
-            }
-
-        overlap_config: dict[str, Any] = flag_comb["overlap_config"]
-        random_type_mapping: bool = flag_comb["random_type_mapping"]
-
-        if self.profile_mode ^ overlap_config.get(PROFILE_ONLY, False):
-            return
 
         # -----    construct test case name   ---- #
 
@@ -1306,9 +1295,10 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             NAME in attn_config and NAME in overlap_config
         ), f"{attn_config=} | \n\n{overlap_config=}"
 
+        ffa_case = f"ffa_backend=[{ffa_backend.value}] x " if ffa_backend else ""
         test_case = (
             f"world_size=[{self.world_size}] x "
-            f"backend=[{backend.value}] x "
+            f"backend=[{backend.value}] x {ffa_case}"
             f"attn_config=[{attn_config[NAME]}] x "
             f"dtype=[{dtype}] x (nh,hd,hdv)=[({num_heads},{head_dim},{head_dim_v})] x "
             f"has_sink=[{attn_config.get('total_seqlen_sink', 0) > 0}] x "
@@ -1322,25 +1312,20 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         q_ranges: AttnRanges = attn_config["q_ranges"]
         k_ranges: AttnRanges = attn_config["k_ranges"]
-        attn_type_mapping: list[int] = attn_config["attn_type_mapping"]
+        mask_types: list[int] = attn_config["mask_types"]
         if random_type_mapping:
-            # NOTE: to test causal mapping, we design a mode to just use random `attn_type_mapping`
+            # NOTE: to test causal mapping, we design a mode to just use random `mask_types`
             # instead of hard-coded config in the test cases
             with sync_rng(seed=test_case_seed):
-                attn_type_mapping = [
-                    random.choice([0, 1, 2, 3]) for _ in attn_type_mapping
-                ]
+                mask_types = [random.choice([0, 1, 2, 3]) for _ in mask_types]
 
                 # BiCausal + equal seqlen degenerates to diagonal attention (P=identity),
                 # making reference dk/dq exactly zero. Kernel's BWD WGMMA accumulation
                 # (SdP_swapAB) differs from FWD by ~1e-6, producing dk~3e-6 which exceeds
                 # atol=1e-8. This is a hardware precision floor, not a correctness bug.
                 for i in range(len(q_ranges)):
-                    if (
-                        attn_type_mapping[i] == 3
-                        and q_ranges[i].seqlen == k_ranges[i].seqlen
-                    ):
-                        attn_type_mapping[i] = random.choice([0, 1, 2])
+                    if mask_types[i] == 3 and q_ranges[i].seqlen == k_ranges[i].seqlen:
+                        mask_types[i] = random.choice([0, 1, 2])
 
         # -----    skip for overlapped q_range with causal mask  ---- #
 
@@ -1396,7 +1381,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         # -----   init attn_mask_type ----- #
 
         attn_mask_type: list[AttnMaskType] = list(
-            map(AttnMaskType.from_int_type, attn_type_mapping)
+            map(AttnMaskType.from_int_type, mask_types)
         )
 
         # -----    run pipeline test   ---- #
@@ -1562,7 +1547,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                 self._assert_close_to_torch_ref(
                     q_ranges=q_ranges,
                     k_ranges=k_ranges,
-                    attn_type_map=attn_type_mapping,
+                    mask_types=mask_types,
                     total_seqlen_q=total_seqlen_q,
                     total_seqlen_k=total_seqlen_k,
                     softmax_scale=softmax_scale,
@@ -1605,10 +1590,6 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
             os.environ["MAGI_ATTENTION_KERNEL_BACKEND"] = old_backend_env
         else:
             os.environ.pop("MAGI_ATTENTION_KERNEL_BACKEND", None)
-        if old_sdpa_env is not None:
-            os.environ["MAGI_ATTENTION_SDPA_BACKEND"] = old_sdpa_env
-        if old_fa4_env is not None:
-            os.environ["MAGI_ATTENTION_FA4_BACKEND"] = old_fa4_env
 
         if self.rank == 0:
             print(f"[test_pipeline] PASSED: {test_case}", flush=True)
@@ -1617,7 +1598,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         self,
         q_ranges: AttnRanges,
         k_ranges: AttnRanges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         total_seqlen_q: int,
         total_seqlen_k: int,
         softmax_scale: float | None,
@@ -1729,7 +1710,7 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=total_seqlen_q,
             total_seqlen_k=total_seqlen_k,
             device=self.device,

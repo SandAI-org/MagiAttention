@@ -54,7 +54,7 @@ sink = torch.randn(seqlen_sink, num_heads_q, dtype=torch.float32, device=device,
 #  (q)
 q_ranges_tensor = torch.tensor([[0, 1024], [1024, 2048]], dtype=torch.int32, device=device)
 k_ranges_tensor = torch.tensor([[0, 1024], [0, 2048]], dtype=torch.int32, device=device)
-attn_type_map_tensor = torch.tensor([0, 1], dtype=torch.int32, device=device) # full mask for 1st slice, causal mask for 2nd
+mask_types_tensor = torch.tensor([0, 1], dtype=torch.int32, device=device) # full mask for 1st slice, causal mask for 2nd
 
 # --- Attention computation --- #
 
@@ -64,7 +64,7 @@ out, meta = flex_flash_attn_func(
     v=v,
     q_ranges=q_ranges_tensor,
     k_ranges=k_ranges_tensor,
-    attn_type_map=attn_type_map_tensor,
+    mask_types=mask_types_tensor,
     sink=sink, # Defaults to None to not apply attention sink
     softmax_scale=None, # Defaults to 1/sqrt(head_dim)
     softcap=0, # Defaults to 0

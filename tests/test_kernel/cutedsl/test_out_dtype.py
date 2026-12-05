@@ -14,32 +14,36 @@
 
 import unittest
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch.testing._internal.common_utils import run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
     _flex_flash_attn_fwd,
 )
-from magi_attention.testing import parameterize
+from magi_attention.testing import assert_close, assert_equal, parameterize
 from magi_attention.testing.cutedsl_utils import (
     GQA_HD128,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     AttnTensors,
     CuteDSLDistTestBase,
     HeadConfig,
     Ranges,
     assert_close_to_torch_ref,
-    is_sm100_family,
     make_qkv,
     ranges_from_lengths,
     seed_test_case,
     to_ranges_tensor,
 )
 from magi_attention.testing.dist_common import with_run_in_mp
+from magi_attention.utils.arch import is_blackwell
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 DTYPE = torch.bfloat16
 
@@ -104,8 +108,34 @@ def _max_len(ranges: Ranges) -> int:
     return max(end - start for start, end in ranges)
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestOutDtype(CuteDSLDistTestBase):
+    @with_run_in_mp
+    def test_output_without_lse(self):
+        q, k, v = make_qkv((2 * SPAN,), (2 * SPAN,), GQA_HD128, DTYPE, self.device)
+        ranges = to_ranges_tensor(ranges_from_lengths([SPAN] * 2), self.device)
+        common = dict(
+            q_ranges=ranges,
+            k_ranges=ranges,
+            disable_fwd_atomic_reduction=True,
+            pack_gqa=False,
+        )
+        ref, meta = flex_flash_attn_func(q, k, v, **common)
+        out, hidden = flex_flash_attn_func(q, k, v, **common, return_lse=False)
+        self.assertIsNotNone(meta.lse)
+        self.assertIsNone(hidden.lse)
+        assert_equal(out, ref)
+
+        inputs = tuple(t.requires_grad_() for t in (q, k, v))
+        ref, _ = flex_flash_attn_func(*inputs, **common)
+        out, hidden = flex_flash_attn_func(*inputs, **common, return_lse=False)
+        self.assertIsNone(hidden.lse)
+        for actual, expected in zip(
+            torch.autograd.grad(out, inputs, torch.ones_like(out)),
+            torch.autograd.grad(ref, inputs, torch.ones_like(ref)),
+        ):
+            assert_close(actual, expected, atol=0.0, rtol=0.0)
+
     @with_run_in_mp
     @parameterize("path", STORE_PATHS)
     def test_fwd_out_dtype(self, path: StorePath):
@@ -146,7 +176,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=path.q_ranges,
             k_ranges=path.k_ranges,
-            attn_type_map=[MT_MAP.full] * len(path.q_ranges),
+            mask_types=[MT_MAP.full] * len(path.q_ranges),
             test_case=test_case,
         )
 
@@ -205,7 +235,7 @@ class TestOutDtype(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=GRAD_RANGES,
             k_ranges=GRAD_RANGES,
-            attn_type_map=[MT_MAP.full] * len(GRAD_RANGES),
+            mask_types=[MT_MAP.full] * len(GRAD_RANGES),
             test_case=test_case,
         )
 

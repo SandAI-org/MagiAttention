@@ -66,10 +66,6 @@ _BACKEND_SUPPORTED_PRECISIONS: dict[
         MagiAttentionPrecision.FP32,
         MagiAttentionPrecision.FP64,
     },
-    MagiAttentionKernelBackend.CUTEDSL: {
-        MagiAttentionPrecision.BF16,
-        MagiAttentionPrecision.FP16,
-    },
 }
 
 

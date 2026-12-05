@@ -32,9 +32,13 @@ from cutlass import (
     const_expr,
     pipeline,
 )
+from cutlass._mlir import ir
+from cutlass._mlir.dialects import arith as _arith
 from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import NumericMeta, T, dsl_user_op
+
+from magi_attention.utils.arch import get_dev_cap_num
 
 from .dsl_compat import FastDivmodDivisor
 
@@ -56,9 +60,8 @@ def get_max_active_clusters(cluster_size):
     )
 
 
-@lru_cache
-def get_device_capacity(device: torch.device = None) -> Tuple[int, int]:
-    return torch.cuda.get_device_capability(device)
+def get_device_capacity(device: torch.device | None = None) -> tuple[int, int]:
+    return divmod(get_dev_cap_num(device), 10)
 
 
 def assume_strides_aligned(t):
@@ -750,6 +753,39 @@ def cvt_f16x2_f32(
     )
 
 
+@dsl_user_op
+def round_bf16x2_f32(
+    a: Float32,
+    b: Float32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> tuple[Float32, Float32]:
+    """Round two FP32 values to BF16 with ties to even, returning them as FP32."""
+    out = llvm.inline_asm(
+        llvm.StructType.get_literal([T.f32(), T.f32()]),
+        [Float32(a).ir_value(loc=loc, ip=ip), Float32(b).ir_value(loc=loc, ip=ip)],
+        "{\n\t"
+        ".reg .b32 pk, r0, r1;\n\t"
+        "cvt.rn.bf16x2.f32 pk, $3, $2;\n\t"
+        "shl.b32 r0, pk, 16;\n\t"
+        "and.b32 r1, pk, 0xffff0000;\n\t"
+        "mov.b32 $0, r0;\n\t"
+        "mov.b32 $1, r1;\n\t"
+        "}",
+        "=f,=f,f,f",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Float32(llvm.extractvalue(T.f32(), out, [0], loc=loc, ip=ip)),
+        Float32(llvm.extractvalue(T.f32(), out, [1], loc=loc, ip=ip)),
+    )
+
+
 @overload
 def cvt_f16(src: cute.Tensor, dst: cute.Tensor) -> None:
     ...
@@ -962,6 +998,170 @@ def ssa_to_scalar(val):
     return val[0]
 
 
+# ---------------------------------------------------------------------------
+# Bit operations
+# ---------------------------------------------------------------------------
+
+
+@dsl_user_op
+def count_trailing_zeros(
+    value: Int32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
+) -> Int32:
+    """Count trailing zeros, returning 32 for a zero input."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [value.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 reversed; brev.b32 reversed, $1; clz.b32 $0, reversed; }",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def or_if_less(
+    w: Int32,
+    a: Float32,
+    t: Float32,
+    imm: int,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Int32:
+    """w | imm if a < t else w, as setp + a predicated or (two instructions)."""
+
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int32(w).ir_value(loc=loc, ip=ip),
+                Float32(a).ir_value(loc=loc, ip=ip),
+                Float32(t).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\tmov.b32 $0, $1;\n\tsetp.lt.f32 p, $2, $3;\n\t@p or.b32 $0, $0, %d;\n\t}"
+            % imm,
+            "=r,r,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def or_if_less_s32(
+    w: Int32,
+    a: Int32,
+    t: Int32,
+    imm: int,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Int32:
+    """Set bits in ``w`` from ``imm`` when signed ``a < t``."""
+
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Int32(w).ir_value(loc=loc, ip=ip),
+                Int32(a).ir_value(loc=loc, ip=ip),
+                Int32(t).ir_value(loc=loc, ip=ip),
+            ],
+            "{\n\t.reg .pred p;\n\tmov.b32 $0, $1;\n\tsetp.lt.s32 p, $2, $3;\n\t@p or.b32 $0, $0, %d;\n\t}"
+            % imm,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def shift_right_u32(
+    a: Int32,
+    s: Int32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Int32:
+    """Logically right-shift a 32-bit register by an amount below 32."""
+    return Int32(
+        _arith.ShRUIOp(
+            a.ir_value(loc=loc, ip=ip),
+            Int32(s).ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ).result
+    )
+
+
+@dsl_user_op
+def clz_u32(
+    a: Int32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
+) -> Int32:
+    """Count leading zeros in a 32-bit register."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(a).ir_value(loc=loc, ip=ip)],
+            "clz.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def div_u32(
+    a: Int32,
+    b: int,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> Int32:
+    """a // b for a >= 0 and a compile-time b (unsigned: a multiply-shift, no floor fix-up)."""
+
+    return Int32(
+        _arith.DivUIOp(
+            a.ir_value(loc=loc, ip=ip),
+            Int32(b).ir_value(loc=loc, ip=ip),
+            loc=loc,
+            ip=ip,
+        ).result
+    )
+
+
+@dsl_user_op
+def bits_to_f32(
+    a: Int32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
+) -> Float32:
+    """Reinterpret an Int32 register as Float32."""
+    return Float32(
+        _arith.BitcastOp(T.f32(), a.ir_value(loc=loc, ip=ip), loc=loc, ip=ip).result
+    )
+
+
+@dsl_user_op
+def f32_to_bits(
+    a: Float32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
+) -> Int32:
+    """Reinterpret a Float32 register as Int32."""
+    return Int32(
+        _arith.BitcastOp(T.i32(), a.ir_value(loc=loc, ip=ip), loc=loc, ip=ip).result
+    )
+
+
 @cute.jit
 def clz(x: Int32) -> Int32:
     res = Int32(32)
@@ -1107,6 +1307,11 @@ def mbar_arrive(addr: Int32, *, loc=None, ip=None) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Asynchronous copies
+# ---------------------------------------------------------------------------
+
+
 @dsl_user_op
 def cp_async_mbar_arrive_noinc(addr: Int32, *, loc=None, ip=None) -> None:
     """Arrive on the mbarrier once all prior cp.async of this thread have landed."""
@@ -1163,6 +1368,63 @@ def cp_async_16_zfill(
         True,
         loc,
         ip,
+    )
+
+
+@dsl_user_op
+def cp_async_16_pred(
+    dst_smem: Int32,
+    src_gmem: Int64,
+    valid: Boolean,
+    imm_off: int = 0,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """16-byte cp.async; zero-fills the destination when ``valid`` is false."""
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst_smem).ir_value(loc=loc, ip=ip),
+            Int64(src_gmem).ir_value(loc=loc, ip=ip),
+            Int32(valid).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t"
+        ".reg .pred p;\n\t"
+        "setp.eq.b32 p, $2, 0;\n\t"
+        f"cp.async.cg.shared.global [$0 + {imm_off}], [$1], 16, p;\n\t"
+        "}",
+        "r,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def cp_async_16_unpred(
+    dst_smem: Int32,
+    src_gmem: Int64,
+    imm_off: int = 0,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    llvm.inline_asm(
+        None,
+        [
+            Int32(dst_smem).ir_value(loc=loc, ip=ip),
+            Int64(src_gmem).ir_value(loc=loc, ip=ip),
+        ],
+        f"cp.async.cg.shared.global [$0 + {imm_off}], [$1], 16;",
+        "r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
     )
 
 
@@ -1376,6 +1638,32 @@ def lg2_approx(x: Float32, *, loc=None, ip=None) -> Float32:
 
 
 @dsl_user_op
+def opaque_u32(
+    value: cutlass.Uint32,
+    *,
+    loc: Optional[ir.Location] = None,
+    ip: Optional[ir.InsertionPoint] = None,
+) -> cutlass.Uint32:
+    """Hide a 32-bit value from the optimizer while preserving its bits.
+
+    For example, this keeps a gather stride in ``mul.wide.u32`` instead of
+    allowing it to be folded into a wider address calculation.
+    """
+    res = llvm.inline_asm(
+        T.i32(),
+        [cutlass.Uint32(value).ir_value(loc=loc, ip=ip)],
+        "mov.b32 $0, $1;",
+        "=r,r",
+        has_side_effects=False,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return cutlass.Uint32(res)
+
+
+@dsl_user_op
 def opaque_i32(value: Int32, *, loc=None, ip=None) -> Int32:
     """Return ``value`` through a ``mov.b32`` the optimizer cannot see through.
 
@@ -1572,6 +1860,33 @@ def st_global_b64(addr: Int64, value: Int64, *, loc=None, ip=None) -> None:
 
 
 @dsl_user_op
+def st_global_b64_if_nonzero(
+    ptr: cute.Pointer,
+    val: cutlass.Int64,
+    cond: Int32,
+    *,
+    loc: ir.Location | None = None,
+    ip: ir.InsertionPoint | None = None,
+) -> None:
+    """Store a 64-bit value to global memory when ``cond`` is nonzero."""
+
+    llvm.inline_asm(
+        None,
+        [
+            ptr.toint(loc=loc, ip=ip).ir_value(loc=loc, ip=ip),
+            cutlass.Int64(val).ir_value(loc=loc, ip=ip),
+            Int32(cond).ir_value(loc=loc, ip=ip),
+        ],
+        "{\n\t.reg .pred p;\n\tsetp.ne.s32 p, $2, 0;\n\t@p st.global.b64 [$0], $1;\n\t}",
+        "l,l,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def mbar_arrive_expect_tx(addr: Int32, nbytes: Int32, *, loc=None, ip=None) -> None:
     """Arrive on the mbarrier at ``addr`` and add ``nbytes`` to its expected transaction bytes."""
     _asm(
@@ -1705,6 +2020,31 @@ def bf16_to_ordered16(val: BFloat16, *, loc=None, ip=None) -> Int16:
         _arith.ShRSIOp(bits.ir_value(loc=loc, ip=ip), fifteen, loc=loc, ip=ip).result
     )
     return bits ^ (sign_mask | Int16(-32768))
+
+
+@dsl_user_op
+def packed_float16_to_ordered16(
+    w: Int32, *, loc: ir.Location | None = None, ip: ir.InsertionPoint | None = None
+) -> Int32:
+    """Map each packed FP16 or BF16 lane to an ascending integer key with a shared zero."""
+    return Int32(
+        _asm(
+            T.i32(),
+            [Int32(w).ir_value(loc=loc, ip=ip)],
+            "{\n\t.reg .b32 s, m;\n\t"
+            "shr.u32 s, $1, 15;\n\t"  # sign bits to bits 0 and 16
+            "and.b32 s, s, 0x00010001;\n\t"  # one 1 per negative half
+            "mul.lo.u32 m, s, 0x7FFF;\n\t"  # 0x7FFF in each negative half
+            "xor.b32 m, m, 0x80008000;\n\t"  # 0xFFFF if negative, else 0x8000
+            "xor.b32 m, $1, m;\n\t"  # b | 0x8000 if positive, else ~b
+            # ~b + 1 cannot carry into the other half: ~b is below 0x8000.
+            "add.u32 $0, m, s;\n\t}",  # negative: ~b + 1 = 0x10000 - b
+            "=r,r",
+            False,
+            loc,
+            ip,
+        )
+    )
 
 
 @dsl_user_op
