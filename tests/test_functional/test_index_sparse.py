@@ -56,7 +56,7 @@ from torch.testing._internal.common_utils import run_tests
 from magi_attention.common.enum import FFABackend
 from magi_attention.functional import flex_flash_attn_func
 from magi_attention.functional.flex_flash_attn import _flex_flash_attn_backward
-from magi_attention.testing import parameterize
+from magi_attention.testing import assert_close, assert_equal, parameterize
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
 from magi_attention.testing.index_sparse import (
     index_sparse_ref_bwd,
@@ -904,9 +904,13 @@ class TestIndexSparseReference(unittest.TestCase):
             disable_bwd_dq_atomic_reduction=True,
             ffa_backend=FFABackend.CUTLASS,
         )[:3]
-        torch.testing.assert_close(grads[0][0], torch.zeros_like(q[0]), atol=0, rtol=0)
-        for actual, ref in zip(grads, expected, strict=True):
-            torch.testing.assert_close(actual.float(), ref, atol=0.02, rtol=0.025)
+        assert_equal(grads[0][0], torch.zeros_like(q[0]), test_case="empty LoopK dQ")
+        for grad_name, actual, ref in zip(
+            ("dQ", "dK", "dV"), grads, expected, strict=True
+        ):
+            assert_close(
+                actual.float(), ref, atol=0.02, rtol=0.025, test_case=grad_name
+            )
 
     def test_partial_blocks_and_invalid_indices(self) -> None:
         q = torch.zeros(5, 4, 4)
