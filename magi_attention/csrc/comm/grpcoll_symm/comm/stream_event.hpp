@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,6 +42,8 @@ class EventPool;
 // Move-only RAII handle for a timing-disabled CUDA event leased from EventPool.
 class PooledCudaEvent {
  public:
+  using DeferredWaitHook = std::function<bool(cudaStream_t, bool)>;
+
   PooledCudaEvent() noexcept = default;
   PooledCudaEvent(cudaEvent_t event, int device_id, std::weak_ptr<EventPool> pool) noexcept : event_(event), device_id_(device_id), pool_(std::move(pool)) {}
 
@@ -57,6 +60,14 @@ class PooledCudaEvent {
   void synchronize() const;
   bool query() const;
   void release() noexcept;
+
+  void set_deferred_wait_hook(DeferredWaitHook hook) const {
+    deferred_wait_hook_ = std::move(hook);
+  }
+
+  void clear_deferred_wait_hook() const noexcept {
+    deferred_wait_hook_ = nullptr;
+  }
 
   cudaEvent_t event() const noexcept {
     return event_;
@@ -79,6 +90,7 @@ class PooledCudaEvent {
   int device_id_ = -1;
   std::weak_ptr<EventPool> pool_;
   mutable bool recorded_ = false;
+  mutable DeferredWaitHook deferred_wait_hook_{};
 };
 
 // Per-device pool of reusable cudaEventDisableTiming events to avoid per-step event creation.

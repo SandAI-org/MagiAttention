@@ -26,6 +26,132 @@ namespace magi_attn_comm::grpcoll_symm {
 
 namespace {
 
+template <typename OutT, typename CommT, bool kWaitPerChunk>
+void launch_reduce_owner_sum_avg_wait(
+    uint32_t grid_x,
+    cudaStream_t stream,
+    const ReduceSplitDesc* d_splits,
+    size_t num_splits,
+    const ReduceSrcEntry* d_entries,
+    const uint8_t* local_slot_base,
+    const SymmWorkspace* local_ws,
+    const ReduceOutputPtrs& dev_output_ptrs,
+    int num_groups,
+    size_t out_num_tokens,
+    size_t elems_per_token,
+    uint32_t group_stride_units,
+    uint32_t macro_chunk_tokens,
+    bool is_avg,
+    bool acc_reduce,
+    bool deterministic,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    uint64_t epoch,
+    uint64_t timeout_ms) {
+  constexpr size_t kSmemBytes = sizeof(ReduceOwnerSumAvgSmem<kReduceOwnerWarpsPerBlock, kWaitPerChunk>);
+  static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerSumAvgSmem must fit within default 48 KiB dynamic shared memory");
+
+  if constexpr (std::is_same_v<OutT, float>) {
+    if (!deterministic && acc_reduce && !is_avg) {
+      reduce_owner_sum_avg_kernel<OutT, CommT, kWaitPerChunk, true, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          num_groups,
+          out_num_tokens,
+          elems_per_token,
+          group_stride_units,
+          macro_chunk_tokens,
+          is_avg,
+          acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+      CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  } else {
+    (void)deterministic;
+  }
+
+  reduce_owner_sum_avg_kernel<OutT, CommT, kWaitPerChunk, false, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
+      d_splits,
+      num_splits,
+      d_entries,
+      local_slot_base,
+      local_ws,
+      dev_output_ptrs,
+      num_groups,
+      out_num_tokens,
+      elems_per_token,
+      group_stride_units,
+      macro_chunk_tokens,
+      is_avg,
+      acc_reduce,
+      buf_idx,
+      slot_idx,
+      self_rank,
+      epoch,
+      timeout_ms);
+  CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename OutT, typename CommT, typename LseT, bool kWaitPerChunk>
+void launch_reduce_owner_lse_wait(
+    uint32_t grid_x,
+    cudaStream_t stream,
+    const ReduceSplitDesc* d_splits,
+    size_t num_splits,
+    const ReduceSrcEntry* d_entries,
+    const uint8_t* local_slot_base,
+    const SymmWorkspace* local_ws,
+    const ReduceOutputPtrs& dev_output_ptrs,
+    LseT* output_lse_ptr,
+    int num_groups,
+    size_t out_num_tokens,
+    size_t num_heads,
+    size_t head_dim,
+    uint32_t group_stride_units,
+    uint32_t macro_chunk_tokens,
+    bool acc_reduce,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    uint64_t epoch,
+    uint64_t timeout_ms) {
+  constexpr size_t kColsPerPass = static_cast<size_t>(kWarpSize * 4);
+  constexpr size_t kSmemBytes = sizeof(ReduceOwnerLseSmem<OutT, kReduceOwnerWarpsPerBlock, kColsPerPass, kWaitPerChunk>);
+  static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerLseSmem must fit within default 48 KiB dynamic shared memory");
+
+  reduce_owner_lse_kernel<OutT, CommT, LseT, kWaitPerChunk, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
+      d_splits,
+      num_splits,
+      d_entries,
+      local_slot_base,
+      local_ws,
+      dev_output_ptrs,
+      output_lse_ptr,
+      num_groups,
+      out_num_tokens,
+      num_heads,
+      head_dim,
+      group_stride_units,
+      macro_chunk_tokens,
+      acc_reduce,
+      buf_idx,
+      slot_idx,
+      self_rank,
+      epoch,
+      timeout_ms);
+  CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 template <typename OutT, typename CommT>
 void dispatch_reduce_owner_typed(
     cudaStream_t stream,
@@ -41,13 +167,16 @@ void dispatch_reduce_owner_typed(
     size_t elems_per_token,
     size_t num_heads,
     size_t head_dim,
+    uint32_t group_stride_units,
+    uint32_t macro_chunk_tokens,
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    bool wait_per_chunk,
+    bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
-    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms,
     int max_ctas) {
@@ -62,25 +191,54 @@ void dispatch_reduce_owner_typed(
     const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceOwnerWarpsPerBlock));
     const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(max_ctas)));
 
-    reduce_owner_sum_avg_kernel<OutT, CommT, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, 0, stream>>>(
-        d_splits,
-        num_splits,
-        d_entries,
-        local_slot_base,
-        local_ws,
-        dev_output_ptrs,
-        num_groups,
-        out_num_tokens,
-        elems_per_token,
-        reduce_op == SymmReduceOp::kAvg,
-        acc_reduce,
-        buf_idx,
-        slot_idx,
-        self_rank,
-        world_size,
-        epoch,
-        timeout_ms);
-    CUDA_KERNEL_LAUNCH_CHECK();
+    const bool is_avg = (reduce_op == SymmReduceOp::kAvg);
+    if (wait_per_chunk) {
+      launch_reduce_owner_sum_avg_wait<OutT, CommT, true>(
+          grid_x,
+          stream,
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          num_groups,
+          out_num_tokens,
+          elems_per_token,
+          group_stride_units,
+          macro_chunk_tokens,
+          is_avg,
+          acc_reduce,
+          deterministic,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+    } else {
+      launch_reduce_owner_sum_avg_wait<OutT, CommT, false>(
+          grid_x,
+          stream,
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          num_groups,
+          out_num_tokens,
+          elems_per_token,
+          group_stride_units,
+          macro_chunk_tokens,
+          is_avg,
+          acc_reduce,
+          deterministic,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+    }
     return;
   }
 
@@ -94,49 +252,103 @@ void dispatch_reduce_owner_typed(
   const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(max_ctas)));
 
   if (lse_dtype == SymmDType::kFloat32) {
-    reduce_owner_lse_kernel<OutT, CommT, float, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, 0, stream>>>(
-        d_splits,
-        num_splits,
-        d_entries,
-        local_slot_base,
-        local_ws,
-        dev_output_ptrs,
-        static_cast<float*>(output_lse_ptr),
-        num_groups,
-        out_num_tokens,
-        num_heads,
-        head_dim,
-        acc_reduce,
-        buf_idx,
-        slot_idx,
-        self_rank,
-        world_size,
-        epoch,
-        timeout_ms);
-    CUDA_KERNEL_LAUNCH_CHECK();
+    if (wait_per_chunk) {
+      launch_reduce_owner_lse_wait<OutT, CommT, float, true>(
+          grid_x,
+          stream,
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          static_cast<float*>(output_lse_ptr),
+          num_groups,
+          out_num_tokens,
+          num_heads,
+          head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
+          acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+    } else {
+      launch_reduce_owner_lse_wait<OutT, CommT, float, false>(
+          grid_x,
+          stream,
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          static_cast<float*>(output_lse_ptr),
+          num_groups,
+          out_num_tokens,
+          num_heads,
+          head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
+          acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+    }
     return;
   }
   if (lse_dtype == SymmDType::kFloat64) {
-    reduce_owner_lse_kernel<OutT, CommT, double, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, 0, stream>>>(
-        d_splits,
-        num_splits,
-        d_entries,
-        local_slot_base,
-        local_ws,
-        dev_output_ptrs,
-        static_cast<double*>(output_lse_ptr),
-        num_groups,
-        out_num_tokens,
-        num_heads,
-        head_dim,
-        acc_reduce,
-        buf_idx,
-        slot_idx,
-        self_rank,
-        world_size,
-        epoch,
-        timeout_ms);
-    CUDA_KERNEL_LAUNCH_CHECK();
+    if (wait_per_chunk) {
+      launch_reduce_owner_lse_wait<OutT, CommT, double, true>(
+          grid_x,
+          stream,
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          static_cast<double*>(output_lse_ptr),
+          num_groups,
+          out_num_tokens,
+          num_heads,
+          head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
+          acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+    } else {
+      launch_reduce_owner_lse_wait<OutT, CommT, double, false>(
+          grid_x,
+          stream,
+          d_splits,
+          num_splits,
+          d_entries,
+          local_slot_base,
+          local_ws,
+          dev_output_ptrs,
+          static_cast<double*>(output_lse_ptr),
+          num_groups,
+          out_num_tokens,
+          num_heads,
+          head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
+          acc_reduce,
+          buf_idx,
+          slot_idx,
+          self_rank,
+          epoch,
+          timeout_ms);
+    }
     return;
   }
   SYMM_HOST_ASSERT(false, "launch_reduce_owner LSE requires float32 or float64 lse_dtype");
@@ -158,13 +370,16 @@ void dispatch_reduce_owner_comm(
     size_t elems_per_token,
     size_t num_heads,
     size_t head_dim,
+    uint32_t group_stride_units,
+    uint32_t macro_chunk_tokens,
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    bool wait_per_chunk,
+    bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
-    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms,
     int max_ctas) {
@@ -184,13 +399,16 @@ void dispatch_reduce_owner_comm(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -210,13 +428,16 @@ void dispatch_reduce_owner_comm(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -236,13 +457,16 @@ void dispatch_reduce_owner_comm(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -262,13 +486,16 @@ void dispatch_reduce_owner_comm(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -294,15 +521,18 @@ void launch_reduce_owner(
     size_t elems_per_token,
     size_t num_heads,
     size_t head_dim,
+    uint32_t group_stride_units,
+    uint32_t macro_chunk_tokens,
     SymmDType output_dtype,
     SymmDType comm_dtype,
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
+    bool wait_per_chunk,
+    bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
-    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms,
     int max_ctas) {
@@ -314,6 +544,7 @@ void launch_reduce_owner(
 
   SYMM_HOST_ASSERT(d_splits != nullptr, "d_splits must not be null when num_splits > 0");
   SYMM_HOST_ASSERT(num_entries == 0 || d_entries != nullptr, "d_entries must not be null when num_entries > 0");
+  SYMM_HOST_ASSERT(!wait_per_chunk || num_entries == 0 || macro_chunk_tokens > 0, "macro_chunk_tokens must be > 0 when wait_per_chunk is true");
   SYMM_HOST_ASSERT(local_slot_base != nullptr && local_ws != nullptr, "local_slot_base and local_ws must not be null");
 
   ReduceOutputPtrs dev_output_ptrs{};
@@ -341,13 +572,16 @@ void launch_reduce_owner(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -368,13 +602,16 @@ void launch_reduce_owner(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -395,13 +632,16 @@ void launch_reduce_owner(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);
@@ -422,13 +662,16 @@ void launch_reduce_owner(
           elems_per_token,
           num_heads,
           head_dim,
+          group_stride_units,
+          macro_chunk_tokens,
           lse_dtype,
           reduce_op,
           acc_reduce,
+          wait_per_chunk,
+          deterministic,
           buf_idx,
           slot_idx,
           self_rank,
-          world_size,
           epoch,
           timeout_ms,
           max_ctas);

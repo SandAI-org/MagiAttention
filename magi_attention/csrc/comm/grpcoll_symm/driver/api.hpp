@@ -41,4 +41,7 @@ void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, si
 // Enqueues a single CU_STREAM_MEM_OP_WRITE_VALUE_64 (CU_STREAM_WRITE_VALUE_DEFAULT) on stream.
 void stream_write_value64(CUstream stream, uint64_t* local_addr, uint64_t value);
 
+// Returns the cached hardware SM count (CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) for device_ordinal.
+int get_device_sm_count(int device_ordinal);
+
 } // namespace magi_attn_comm::grpcoll_symm

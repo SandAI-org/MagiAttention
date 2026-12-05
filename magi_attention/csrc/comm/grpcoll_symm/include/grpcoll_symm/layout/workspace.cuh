@@ -83,10 +83,10 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
   // the final CTA resets this counter to 0 before publishing data_ready_epoch.
   SymmCounterCell cta_done_counter[kNumBuffers];
 
-  // Incremented atomically per destination rank by each CTA in per-peer notifying
-  // group_reduce send kernels on comm_stream[b]; reset to 0 by the final CTA for dst
-  // before publishing data_ready_epoch[b][s][self_rank] on dst.
-  SymmCounterCell cta_peer_done_counter[kNumBuffers][kMaxLsaRanks];
+  // Written remotely by each single-CTA macro-chunk sender via st.release.sys.global.u64
+  // into receiver's LSA mapping when macro-chunk `chunk_idx` finishes staging into slot (b, s);
+  // polled locally by reduce_owner via ld.acquire.sys.global.u64.
+  SymmSignalCell reduce_chunk_ready[kNumBuffers][kMaxSlots][kMaxReduceMacroChunks];
 
   static __host__ __device__ __forceinline__ constexpr size_t data_ready_epoch_offset(int buf_idx, int slot_idx, int lsa_rank) noexcept {
     return offsetof(SymmWorkspace, data_ready_epoch) +
@@ -104,6 +104,11 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
   static __host__ __device__ __forceinline__ constexpr size_t cta_done_counter_offset(int buf_idx) noexcept {
     return offsetof(SymmWorkspace, cta_done_counter) + static_cast<size_t>(buf_idx) * sizeof(SymmCounterCell);
+  }
+
+  static __host__ __device__ __forceinline__ constexpr size_t reduce_chunk_ready_offset(int buf_idx, int slot_idx, size_t chunk_idx) noexcept {
+    return offsetof(SymmWorkspace, reduce_chunk_ready) +
+        ((static_cast<size_t>(buf_idx) * kMaxSlots + static_cast<size_t>(slot_idx)) * kMaxReduceMacroChunks + chunk_idx) * sizeof(SymmSignalCell);
   }
 
   __host__ __device__ __forceinline__ uint64_t* data_ready_epoch_ptr(int buf_idx, int slot_idx, int lsa_rank) noexcept {
@@ -138,12 +143,12 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
     return cta_done_counter[buf_idx].ptr();
   }
 
-  __host__ __device__ __forceinline__ SymmCounterCell* cta_peer_done_counter_row(int buf_idx) noexcept {
-    return cta_peer_done_counter[buf_idx];
+  __host__ __device__ __forceinline__ uint64_t* reduce_chunk_ready_ptr(int buf_idx, int slot_idx, size_t chunk_idx) noexcept {
+    return reduce_chunk_ready[buf_idx][slot_idx][chunk_idx].ptr();
   }
 
-  __host__ __device__ __forceinline__ const SymmCounterCell* cta_peer_done_counter_row(int buf_idx) const noexcept {
-    return cta_peer_done_counter[buf_idx];
+  __host__ __device__ __forceinline__ const uint64_t* reduce_chunk_ready_ptr(int buf_idx, int slot_idx, size_t chunk_idx) const noexcept {
+    return reduce_chunk_ready[buf_idx][slot_idx][chunk_idx].ptr();
   }
 
   static __host__ __device__ __forceinline__ uint64_t* data_ready_epoch_ptr(void* ws_base, int buf_idx, int slot_idx, int lsa_rank) noexcept {
@@ -153,11 +158,16 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
   static __host__ __device__ __forceinline__ uint64_t* released_from_ptr(void* ws_base, int buf_idx, int slot_idx, int lsa_rank) noexcept {
     return advance_ptr<uint64_t>(ws_base, static_cast<ptrdiff_t>(released_from_offset(buf_idx, slot_idx, lsa_rank)));
   }
+
+  static __host__ __device__ __forceinline__ uint64_t* reduce_chunk_ready_ptr(void* ws_base, int buf_idx, int slot_idx, size_t chunk_idx) noexcept {
+    return advance_ptr<uint64_t>(ws_base, static_cast<ptrdiff_t>(reduce_chunk_ready_offset(buf_idx, slot_idx, chunk_idx)));
+  }
 };
 
 SYMM_STATIC_ASSERT(alignof(SymmWorkspace) == kSlotAlignBytes, "SymmWorkspace must be 4096-byte aligned");
 SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) % kSlotAlignBytes == 0, "SymmWorkspace size must be a multiple of 4096 bytes");
-SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) == 4 * kSlotAlignBytes, "SymmWorkspace must occupy 16384 bytes");
+SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) == 388 * kSlotAlignBytes, "SymmWorkspace must occupy 1589248 bytes");
+SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) <= kWinAlignBytes, "SymmWorkspace must fit within a single 2 MiB symmetric allocation page");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<SymmWorkspace>, "SymmWorkspace must have standard layout");
 SYMM_STATIC_ASSERT(std::is_trivially_copyable_v<SymmWorkspace>, "SymmWorkspace must be trivially copyable");
 
@@ -176,8 +186,8 @@ SYMM_STATIC_ASSERT(
     "cta_done_counter must immediately follow epoch_staging");
 SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, cta_done_counter) % kSymmWorkspaceCellBytes == 0, "cta_done_counter must be 64-byte aligned");
 SYMM_STATIC_ASSERT(
-    offsetof(SymmWorkspace, cta_peer_done_counter) == offsetof(SymmWorkspace, cta_done_counter) + sizeof(SymmCounterCell) * kNumBuffers,
-    "cta_peer_done_counter must immediately follow cta_done_counter");
-SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, cta_peer_done_counter) % kSymmWorkspaceCellBytes == 0, "cta_peer_done_counter must be 64-byte aligned");
+    offsetof(SymmWorkspace, reduce_chunk_ready) == offsetof(SymmWorkspace, cta_done_counter) + sizeof(SymmCounterCell) * kNumBuffers,
+    "reduce_chunk_ready must immediately follow cta_done_counter");
+SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, reduce_chunk_ready) % kSymmWorkspaceCellBytes == 0, "reduce_chunk_ready must be 64-byte aligned");
 
 } // namespace magi_attn_comm::grpcoll_symm

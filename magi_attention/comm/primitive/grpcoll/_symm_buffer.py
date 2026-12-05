@@ -508,8 +508,10 @@ class SymmGrpCollBuffer:
         async_op: bool = False,
         force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
+        deterministic: bool = False,
+        defer_epilogue: bool | None = None,
     ) -> WorkWithPostProcessFn:
-        """Compile or fetch the cached ``TransferPlan`` and run dual-stream symmetric ``group_reduce``."""
+        """Compile or fetch the cached ``TransferPlan`` and run symmetric ``group_reduce``."""
         input_tb = self._compute_input_tb(inputs)
         in0 = inputs[0]
         num_inputs = len(inputs)
@@ -568,6 +570,14 @@ class SymmGrpCollBuffer:
             requires_dtype_cast=requires_dtype_cast,
         )
         debug_timeout_ms = env.comm.grpcoll_symm_debug_wait_timeout_ms()
+        eff_defer_epilogue = (
+            bool(async_op) if defer_epilogue is None else bool(defer_epilogue)
+        )
+        eff_deterministic = (
+            bool(deterministic)
+            or torch.are_deterministic_algorithms_enabled()
+            or env.general.is_deterministic_mode_enable()
+        )
 
         reduced_outputs, reduced_lse, done_ev = self._buffer.group_reduce(
             inputs=inputs,
@@ -583,6 +593,8 @@ class SymmGrpCollBuffer:
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=debug_timeout_ms,
             pre_staged_descriptors=pre_staged_descs,
+            defer_epilogue=eff_defer_epilogue,
+            deterministic=eff_deterministic,
         )
 
         ret_x: torch.Tensor | list[torch.Tensor] = (
@@ -590,7 +602,7 @@ class SymmGrpCollBuffer:
         )
 
         if async_op:
-            work_obj: GeneralWork = GeneralWork(SymmEventWork(done_ev))
+            work_obj: GeneralWork = SymmEventWork(done_ev)
         else:
             done_ev.release()
             work_obj = GeneralWork(work=None)

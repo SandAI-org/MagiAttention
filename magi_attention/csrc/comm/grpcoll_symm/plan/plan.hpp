@@ -73,8 +73,8 @@ struct TransferPlan {
   std::vector<size_t> slot_bytes_per_rank;
   size_t max_slot_bytes = 0;
 
-  // True iff group_cast qualifies for 0-SM Copy Engine bulk transfers (bounded segment
-  // count and large average contiguous segment size without dtype conversion).
+  // True iff the plan qualifies for 0-SM Copy Engine bulk transfers (bounded segment
+  // count and large average contiguous segment size without dtype conversion or LSE).
   bool can_use_ce = false;
 
   // Peer handshake sets (strictly ascending remote LSA ranks in [0, world_size), excluding rank).
@@ -86,9 +86,10 @@ struct TransferPlan {
   // Sender transfer descriptors on this rank.
   std::vector<CeSegment> ce_segments;
   std::vector<ChunkTask> chunk_tasks;
-  SendTargetSchedule send_schedule{};
+  std::vector<SendMacroChunkDesc> send_macro_chunks;
 
   // Owner reduction descriptors on this rank (populated when kind == TransferPlanKind::kReduce).
+  uint32_t reduce_macro_chunk_tokens = 0;
   std::vector<ReduceSplitDesc> reduce_splits;
   std::vector<ReduceSrcEntry> reduce_src_entries;
 };

@@ -32,6 +32,7 @@
 #include <grpcoll_symm/layout/descriptors.cuh>
 
 #include "../comm/context.hpp"
+#include "../kernels/api.hpp"
 #include "../plan/plan.hpp"
 #include "kernel_barrier.cuh"
 
@@ -39,11 +40,11 @@ namespace magi_attn_comm::grpcoll_symm {
 
 class SymmBuffer;
 
-// Opaque handle to immutable [chunk_tasks, reduce_splits, reduce_src_entries]
+// Opaque handle to immutable [chunk_tasks, send_macro_chunks, reduce_splits, reduce_src_entries]
 // uploaded asynchronously onto the producing SymmBuffer's comm_stream(buf_idx_).
 // Bound to (buffer_instance_id, plan_id) so first-use GPU stream ordering on
-// comm_stream(buf_idx_) (-> ev_reduce_ready_ -> reduce_stream) and descriptor layout
-// integrity are enforced before window sizing or epoch advancement.
+// comm_stream(buf_idx_) and descriptor layout integrity are enforced before window sizing
+// or epoch advancement.
 class PreStagedDescriptors {
  public:
   uint64_t buffer_instance_id() const noexcept {
@@ -66,6 +67,10 @@ class PreStagedDescriptors {
     return tasks_bytes_;
   }
 
+  size_t macro_chunks_bytes() const noexcept {
+    return macro_chunks_bytes_;
+  }
+
   size_t splits_bytes() const noexcept {
     return splits_bytes_;
   }
@@ -75,7 +80,7 @@ class PreStagedDescriptors {
   }
 
   size_t total_bytes() const noexcept {
-    return tasks_bytes_ + splits_bytes_ + entries_bytes_;
+    return tasks_bytes_ + macro_chunks_bytes_ + splits_bytes_ + entries_bytes_;
   }
 
  private:
@@ -92,6 +97,7 @@ class PreStagedDescriptors {
       int device_id,
       TransferPlanKind kind,
       size_t tasks_bytes,
+      size_t macro_chunks_bytes,
       size_t splits_bytes,
       size_t entries_bytes)
       : buffer_(std::move(buffer)),
@@ -100,6 +106,7 @@ class PreStagedDescriptors {
         device_id_(device_id),
         kind_(kind),
         tasks_bytes_(tasks_bytes),
+        macro_chunks_bytes_(macro_chunks_bytes),
         splits_bytes_(splits_bytes),
         entries_bytes_(entries_bytes) {}
 
@@ -109,6 +116,7 @@ class PreStagedDescriptors {
   int device_id_ = -1;
   TransferPlanKind kind_ = TransferPlanKind::kCast;
   size_t tasks_bytes_ = 0;
+  size_t macro_chunks_bytes_ = 0;
   size_t splits_bytes_ = 0;
   size_t entries_bytes_ = 0;
 };
@@ -190,11 +198,11 @@ class SymmBuffer {
       int64_t debug_wait_timeout_ms = 0,
       const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt);
 
-  // Executes pipelined dual-stream symmetric group_reduce across comm_stream and
-  // reduce_stream bridged by ev_reduce_ready_ and ev_sent_, returning (outputs, output_lse,
-  // done_event). When pre_staged_descriptors is supplied, it must originate from
-  // upload_plan_descriptors(plan) on this SymmBuffer so comm_stream(buf_idx_) ->
-  // ev_reduce_ready_ -> reduce_stream orders H2D upload before owner reduction.
+  // Executes pipelined dual-stream or deferred-epilogue symmetric group_reduce, returning
+  // (outputs, output_lse, done_event). When defer_epilogue is true (requires async_op=true),
+  // only the send phase is enqueued on comm_stream at issue time, and owner reduction +
+  // slot release execute at full device SM count when done_event->wait(stream) runs (or
+  // auto-flush onto reduce_stream on slot contention, window growth, or destruction).
   ReduceReturnTuple group_reduce(
       const std::vector<at::Tensor>& inputs,
       const TransferPlan& plan,
@@ -208,7 +216,9 @@ class SymmBuffer {
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
-      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt);
+      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt,
+      bool defer_epilogue = false,
+      bool deterministic = false);
 
   // Releases a zero-copy receive slot on release_stream (including legacy NULL stream 0)
   // and pushes released_from = expected_epoch to all world_size - 1 remote peers.
@@ -228,8 +238,42 @@ class SymmBuffer {
 
   struct StagedReduceDescriptors {
     const ChunkTask* d_tasks = nullptr;
+    const SendMacroChunkDesc* d_macro_chunks = nullptr;
     const ReduceSplitDesc* d_splits = nullptr;
     const ReduceSrcEntry* d_entries = nullptr;
+  };
+
+  struct DeferredReduceState {
+    bool pending = false;
+    uint64_t epoch = 0;
+    std::weak_ptr<PooledCudaEvent> done_ev_weak;
+    std::optional<at::cuda::CUDAStream> caller_cuda_stream;
+    cudaStream_t caller_raw_stream = nullptr;
+    std::vector<at::Tensor> result_outputs;
+    std::optional<at::Tensor> result_output_lse;
+    std::optional<at::Tensor> keepalive_pre_staged;
+    const ReduceSplitDesc* d_splits = nullptr;
+    size_t num_splits = 0;
+    const ReduceSrcEntry* d_entries = nullptr;
+    size_t num_entries = 0;
+    uint8_t* local_slot_base = nullptr;
+    int num_groups = 0;
+    size_t out_num_tokens = 0;
+    size_t elems_per_token = 0;
+    size_t num_heads = 0;
+    size_t head_dim = 0;
+    uint32_t group_stride_units = 0;
+    uint32_t macro_chunk_tokens = 0;
+    SymmDType out_symm_dtype = SymmDType::kBFloat16;
+    SymmDType comm_symm_dtype = SymmDType::kBFloat16;
+    SymmDType lse_symm_dtype = SymmDType::kFloat32;
+    SymmReduceOp symm_op = SymmReduceOp::kSum;
+    bool acc_reduce = false;
+    bool deterministic = false;
+    int rank = 0;
+    int64_t debug_wait_timeout_ms = 0;
+    std::array<int, kMaxLsaRanks> remote_wait_ranks{};
+    size_t num_remote_wait_ranks = 0;
   };
 
   void check_alive() const {
@@ -241,6 +285,9 @@ class SymmBuffer {
   }
 
   void destroy_impl(bool from_dtor);
+  bool flush_deferred_reduce_slot(int slot_idx, cudaStream_t wait_stream, bool prefer_wait_stream, bool from_release);
+  bool flush_deferred_reduce_up_to(uint64_t target_epoch, cudaStream_t target_wait_stream, bool prefer_wait_stream_for_target, bool from_release);
+  void flush_all_deferred_reduces(bool from_release);
   size_t acquire_pinned_staging(size_t nbytes);
   void reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStream_t stream);
   void* stage_descriptors(int slot_idx, size_t pinned_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
@@ -249,6 +296,8 @@ class SymmBuffer {
       size_t pinned_idx,
       const ChunkTask* host_tasks,
       size_t tasks_bytes,
+      const SendMacroChunkDesc* host_macro_chunks,
+      size_t macro_chunks_bytes,
       const ReduceSplitDesc* host_splits,
       size_t splits_bytes,
       const ReduceSrcEntry* host_entries,
@@ -257,22 +306,27 @@ class SymmBuffer {
   void release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream);
 
   std::shared_ptr<SymmContext> ctx_;
+  std::shared_ptr<bool> alive_token_;
   uint64_t buffer_instance_id_ = 0;
   int buf_idx_ = -1;
   int num_slots_ = 0;
+  int device_num_sms_ = 0;
   uint64_t epoch_ = 0;
   size_t slot_stride_bytes_ = 0;
   bool destroyed_ = true;
 
-  PooledCudaEvent ev_in_;
-  PooledCudaEvent ev_reduce_ready_;
-  PooledCudaEvent ev_sent_;
+  PooledCudaEvent last_reduce_epilogue_event_;
+  cudaStream_t last_reduce_epilogue_stream_ = nullptr;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
+  std::array<PooledCudaEvent, kMaxSlots> slot_ev_in_{};
+  std::array<PooledCudaEvent, kMaxSlots> slot_ev_reduce_ready_{};
+  std::array<PooledCudaEvent, kMaxSlots> slot_ev_sent_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};
   std::array<PooledCudaEvent, kMaxSlots> recv_ready_event_{};
   std::array<SlotDeviceStaging, kMaxSlots> slot_staging_{};
+  std::array<DeferredReduceState, kMaxSlots> deferred_reduce_{};
   std::vector<PinnedStagingBuffer> pinned_staging_pool_;
 
   // Reusable host scratch vectors for Copy Engine batch assembly without per-step heap churn.
