@@ -23,6 +23,7 @@ OutMaybeWithLSE: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 AttnSinkLayout: TypeAlias = Literal["sh", "shd", "ssh"]
 SinkGradReduceOp: TypeAlias = Literal["none", "sum", "avg"]
+IndexerKernelBackend: TypeAlias = Literal["auto", "cutedsl", "triton"]
 
 
 class AttnType(Enum):

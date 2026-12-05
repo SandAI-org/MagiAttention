@@ -26,6 +26,7 @@ import torch
 import triton
 from quack.gemm_interface import gemm
 
+from magi_attention.common.enum import IndexerKernelBackend
 from magi_attention.kernel.cutedsl.candidate_topk import (
     row_kth_largest,
     select_topk_from_candidates,
@@ -677,7 +678,7 @@ def varlen_fused_score_topk(
     plan: VarlenTopKLayout,
     *,
     return_scores: bool = True,
-    backend: Literal["auto", "cutedsl", "triton"] = "auto",
+    backend: IndexerKernelBackend = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Select keys for independent groups with a fused score filter.
 

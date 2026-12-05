@@ -22,6 +22,7 @@ import torch
 import triton
 from quack.gemm_interface import gemm, gemm_add_inplace
 
+from magi_attention.common.enum import IndexerKernelBackend
 from magi_attention.kernel.cutedsl.selected_key_kl_target_sm100 import (
     selected_key_kl_target_sm100,
     supports_selected_key_kl_target_sm100,
@@ -45,7 +46,7 @@ from magi_attention.utils.arch import is_hopper
 # ---------------------------------------------------------------------------
 
 
-KLTargetBackend: TypeAlias = Literal["auto", "cutedsl", "triton", "torch"]
+KLTargetBackend: TypeAlias = Literal[IndexerKernelBackend, "torch"]
 
 
 @torch.no_grad
@@ -85,53 +86,18 @@ def build_selected_key_kl_target(
         FP32 targets in the same layout as indices. Rows with no valid queries
         have zero mass.
     """
-    if (
-        queries.ndim != 4
-        or keys.ndim != 3
-        or queries.shape[-1] != keys.shape[-1]
-        or valid_queries.shape != queries.shape[:2]
-        or valid_queries.dtype != torch.bool
-    ):
-        raise ValueError(
-            "Mismatched query, key, or valid-query shapes for the KL target"
-        )
-    if indices.dtype not in (torch.int32, torch.int64) or any(
-        t.device != queries.device for t in (keys, valid_queries, indices)
-    ):
-        raise ValueError("Expected integer key indices and inputs on the same device")
+    _validate_kl_target_inputs(queries, valid_queries, keys, indices)
 
     if row_offsets is not None:
-        if normalize:
-            raise ValueError("Varlen KL targets require normalize=False")
-        if max_width is None or max_width <= 0:
-            raise ValueError("Expected a positive max_width for varlen KL targets")
-        if key_offsets is not None and (
-            key_offsets.shape != (row_offsets.numel() - 1,)
-            or key_offsets.device != queries.device
-            or key_offsets.dtype != torch.int32
-            or not key_offsets.is_contiguous()
-        ):
-            raise ValueError("Expected one contiguous int32 key offset per KL row")
-        clusters, _, heads, _ = queries.shape
-        rows = row_offsets.numel() - 1
-        if (
-            not queries.is_cuda
-            or row_offsets.ndim != 1
-            or row_offsets.device != queries.device
-            or row_offsets.dtype not in (torch.int32, torch.int64)
-            or not row_offsets.is_contiguous()
-            or indices.ndim != 1
-            or not indices.is_contiguous()
-            or clusters == 0
-            or rows <= 0
-            or rows % clusters
-        ):
-            raise ValueError(
-                "Expected flat CUDA indices and one offset per cluster/group row"
-            )
-        groups = rows // clusters
-        if heads % groups or keys.shape[1] not in (groups, heads):
-            raise ValueError("Expected one key head per group or per query head")
+        max_width = _validate_varlen_kl_target_layout(
+            queries,
+            keys,
+            indices,
+            row_offsets=row_offsets,
+            max_width=max_width,
+            key_offsets=key_offsets,
+            normalize=normalize,
+        )
         match backend:
             case "auto" | "cutedsl" if supports_selected_key_kl_target_sm100(
                 queries, keys, indices, row_offsets=row_offsets
@@ -161,19 +127,14 @@ def build_selected_key_kl_target(
                     f"Unsupported varlen KL target backend or layout: {backend!r}"
                 )
 
-    if max_width is not None or key_offsets is not None or aligned_widths:
-        raise ValueError("Varlen target metadata requires row_offsets")
-    if indices.ndim != 3 or indices.shape[0] != queries.shape[0]:
-        raise ValueError(
-            "Expected key indices of shape [clusters, groups, selected_keys]"
-        )
-    num_groups = indices.shape[1]
-    if (
-        not num_groups
-        or queries.shape[2] % num_groups
-        or keys.shape[1] not in (num_groups, queries.shape[2])
-    ):
-        raise ValueError("Expected one key head per group or per query head")
+    _validate_fixed_kl_target_layout(
+        queries,
+        keys,
+        indices,
+        max_width=max_width,
+        key_offsets=key_offsets,
+        aligned_widths=aligned_widths,
+    )
 
     if backend == "auto" and not queries.is_cuda:
         backend = "torch"
@@ -249,14 +210,7 @@ def selected_kl_loss_and_score_grad(
         Row losses and derivatives with respect to logits, before weighting
         the loss across rows. An all-zero target gives zero loss and gradient.
     """
-    if logits.shape != target.shape or logits.device != target.device:
-        raise ValueError("KL logits and target must have the same shape and device")
-    if out_score_grad is not None and (
-        out_score_grad.shape != logits.shape
-        or out_score_grad.device != logits.device
-        or out_score_grad.dtype != torch.float32
-    ):
-        raise ValueError("Expected a float32 score gradient output matching logits")
+    _validate_kl_loss_inputs(logits, target, out_score_grad)
 
     contiguous_cuda = (
         logits.is_cuda
@@ -266,20 +220,9 @@ def selected_kl_loss_and_score_grad(
         and (out_score_grad is None or out_score_grad.is_contiguous())
     )
     if row_offsets is not None:
-        if (
-            not contiguous_cuda
-            or logits.ndim != 1
-            or row_offsets.ndim != 1
-            or row_offsets.numel() == 0
-            or row_offsets.device != logits.device
-            or row_offsets.dtype not in (torch.int32, torch.int64)
-            or not row_offsets.is_contiguous()
-            or max_width is None
-            or max_width <= 0
-        ):
-            raise ValueError(
-                "Expected contiguous varlen KL rows on CUDA and a positive max_width"
-            )
+        max_width = _validate_varlen_kl_loss_layout(
+            logits, row_offsets, max_width, contiguous_cuda=contiguous_cuda
+        )
         losses = logits.new_empty(row_offsets.numel() - 1, dtype=torch.float32)
         score_grad = (
             logits.new_empty(logits.shape, dtype=torch.float32)
@@ -326,6 +269,151 @@ def selected_kl_loss_and_score_grad(
         score_grad = out_score_grad.copy_(score_grad)
 
     return losses, score_grad
+
+
+# ---------------------------------------------------------------------------
+# KL input validation
+# ---------------------------------------------------------------------------
+
+
+def _validate_kl_target_inputs(
+    queries: torch.Tensor,
+    valid_queries: torch.Tensor,
+    keys: torch.Tensor,
+    indices: torch.Tensor,
+) -> None:
+    """Check the feature, mask and index tensors shared by both target layouts."""
+    if (
+        queries.ndim != 4
+        or keys.ndim != 3
+        or queries.shape[-1] != keys.shape[-1]
+        or valid_queries.shape != queries.shape[:2]
+        or valid_queries.dtype != torch.bool
+    ):
+        raise ValueError(
+            "Mismatched query, key, or valid-query shapes for the KL target"
+        )
+    if indices.dtype not in (torch.int32, torch.int64) or any(
+        t.device != queries.device for t in (keys, valid_queries, indices)
+    ):
+        raise ValueError("Expected integer key indices and inputs on the same device")
+
+
+def _validate_kl_target_heads(
+    queries: torch.Tensor, keys: torch.Tensor, num_groups: int
+) -> None:
+    """Check that key heads can be grouped with the query heads."""
+    if (
+        not num_groups
+        or queries.shape[2] % num_groups
+        or keys.shape[1] not in (num_groups, queries.shape[2])
+    ):
+        raise ValueError("Expected one key head per group or per query head")
+
+
+def _validate_fixed_kl_target_layout(
+    queries: torch.Tensor,
+    keys: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    max_width: int | None,
+    key_offsets: torch.Tensor | None,
+    aligned_widths: bool,
+) -> None:
+    """Check that the fixed-width indices match the query clusters."""
+    if max_width is not None or key_offsets is not None or aligned_widths:
+        raise ValueError("Varlen target metadata requires row_offsets")
+    if indices.ndim != 3 or indices.shape[0] != queries.shape[0]:
+        raise ValueError(
+            "Expected key indices of shape [clusters, groups, selected_keys]"
+        )
+    _validate_kl_target_heads(queries, keys, indices.shape[1])
+
+
+def _validate_varlen_kl_target_layout(
+    queries: torch.Tensor,
+    keys: torch.Tensor,
+    indices: torch.Tensor,
+    *,
+    row_offsets: torch.Tensor,
+    max_width: int | None,
+    key_offsets: torch.Tensor | None,
+    normalize: bool,
+) -> int:
+    """Check packed target metadata and return the validated maximum width."""
+    if normalize:
+        raise ValueError("Varlen KL targets require normalize=False")
+    if max_width is None or max_width <= 0:
+        raise ValueError("Expected a positive max_width for varlen KL targets")
+    if key_offsets is not None and (
+        key_offsets.shape != (row_offsets.numel() - 1,)
+        or key_offsets.device != queries.device
+        or key_offsets.dtype != torch.int32
+        or not key_offsets.is_contiguous()
+    ):
+        raise ValueError("Expected one contiguous int32 key offset per KL row")
+    clusters = queries.shape[0]
+    rows = row_offsets.numel() - 1
+    if (
+        not queries.is_cuda
+        or row_offsets.ndim != 1
+        or row_offsets.device != queries.device
+        or row_offsets.dtype not in (torch.int32, torch.int64)
+        or not row_offsets.is_contiguous()
+        or indices.ndim != 1
+        or not indices.is_contiguous()
+        or clusters == 0
+        or rows <= 0
+        or rows % clusters
+    ):
+        raise ValueError(
+            "Expected flat CUDA indices and one offset per cluster/group row"
+        )
+    _validate_kl_target_heads(queries, keys, rows // clusters)
+
+    return max_width
+
+
+def _validate_kl_loss_inputs(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    out_score_grad: torch.Tensor | None,
+) -> None:
+    """Check the logits, target and optional output buffer for KL."""
+    if logits.shape != target.shape or logits.device != target.device:
+        raise ValueError("KL logits and target must have the same shape and device")
+    if out_score_grad is not None and (
+        out_score_grad.shape != logits.shape
+        or out_score_grad.device != logits.device
+        or out_score_grad.dtype != torch.float32
+    ):
+        raise ValueError("Expected a float32 score gradient output matching logits")
+
+
+def _validate_varlen_kl_loss_layout(
+    logits: torch.Tensor,
+    row_offsets: torch.Tensor,
+    max_width: int | None,
+    *,
+    contiguous_cuda: bool,
+) -> int:
+    """Check packed KL loss metadata and return the validated maximum width."""
+    if (
+        not contiguous_cuda
+        or logits.ndim != 1
+        or row_offsets.ndim != 1
+        or row_offsets.numel() == 0
+        or row_offsets.device != logits.device
+        or row_offsets.dtype not in (torch.int32, torch.int64)
+        or not row_offsets.is_contiguous()
+        or max_width is None
+        or max_width <= 0
+    ):
+        raise ValueError(
+            "Expected contiguous varlen KL rows on CUDA and a positive max_width"
+        )
+
+    return max_width
 
 
 @torch.no_grad
@@ -534,7 +622,7 @@ def varlen_indexed_dot_product_backward(
     columns_per_chunk: int,
     out_key_grad: torch.Tensor | None = None,
     max_query_rows: int | None = None,
-    backend: Literal["auto", "cutedsl", "triton"] = "auto",
+    backend: IndexerKernelBackend = "auto",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute feature gradients from varlen index rows and fixed-width key panels.
 
@@ -558,42 +646,18 @@ def varlen_indexed_dot_product_backward(
     Returns:
         Query feature derivatives and key derivatives in the padded panel layout.
     """
-    if columns_per_chunk <= 0 or max_selected_keys <= 0:
-        raise ValueError("Expected positive column chunk and index row widths")
-    if (
-        score_grad.ndim != 1
-        or score_grad.shape != indices.shape
-        or not score_grad.is_contiguous()
-        or not indices.is_contiguous()
-        or row_offsets.shape != (len(query_features) + 1,)
-        or not row_offsets.is_contiguous()
-    ):
-        raise ValueError(
-            "Expected contiguous flat scores and indices with a boundary per query row"
-        )
-    if out_key_grad is None:
-        if not isinstance(key_features, torch.Tensor):
-            raise ValueError(
-                "A key feature loader requires an explicit key gradient output"
-            )
-        out_key_grad = torch.empty_like(key_features)
-    _, panel_width, feature_width = out_key_grad.shape
-    if feature_width != query_features.shape[-1]:
-        raise ValueError("Expected matching query and key feature widths")
-    if (
-        isinstance(key_features, torch.Tensor)
-        and key_features.shape != out_key_grad.shape
-    ):
-        raise ValueError("Key features and key gradients must share a panel layout")
-
-    num_rows = panels.query_rows.numel()
-    use_triton = backend == "triton" or (
-        backend == "auto" and is_hopper(query_features.device)
+    _validate_varlen_feature_grad_inputs(
+        score_grad,
+        indices,
+        query_features,
+        row_offsets=row_offsets,
+        columns_per_chunk=columns_per_chunk,
+        max_selected_keys=max_selected_keys,
     )
-    if backend not in ("auto", "triton", "cutedsl") or (
-        backend == "cutedsl" and is_hopper(query_features.device)
-    ):
-        raise ValueError(f"Unsupported packed feature gradient backend {backend!r}")
+    out_key_grad = _prepare_key_grad_output(query_features, key_features, out_key_grad)
+    use_triton = _use_triton_feature_grad(query_features.device, backend)
+    _, panel_width, feature_width = out_key_grad.shape
+    num_rows = panels.query_rows.numel()
     query_partials = (
         query_features.new_zeros(num_rows, feature_width)
         if use_triton
@@ -676,3 +740,67 @@ def varlen_indexed_dot_product_backward(
     )
 
     return query_grad, out_key_grad
+
+
+def _validate_varlen_feature_grad_inputs(
+    score_grad: torch.Tensor,
+    indices: torch.Tensor,
+    query_features: torch.Tensor,
+    *,
+    row_offsets: torch.Tensor,
+    columns_per_chunk: int,
+    max_selected_keys: int,
+) -> None:
+    """Check the flat indices and score gradients used in the panel workspace."""
+    if columns_per_chunk <= 0 or max_selected_keys <= 0:
+        raise ValueError("Expected positive column chunk and index row widths")
+    if (
+        score_grad.ndim != 1
+        or score_grad.shape != indices.shape
+        or not score_grad.is_contiguous()
+        or not indices.is_contiguous()
+        or row_offsets.shape != (len(query_features) + 1,)
+        or not row_offsets.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous flat scores and indices with a boundary per query row"
+        )
+
+
+def _prepare_key_grad_output(
+    query_features: torch.Tensor,
+    key_features: torch.Tensor | Callable[[int, int], torch.Tensor],
+    out_key_grad: torch.Tensor | None,
+) -> torch.Tensor:
+    """Allocate or validate the output for key feature gradients."""
+    if out_key_grad is None:
+        if not isinstance(key_features, torch.Tensor):
+            raise ValueError(
+                "A key feature loader requires an explicit key gradient output"
+            )
+        out_key_grad = torch.empty_like(key_features)
+    _, _, feature_width = out_key_grad.shape
+    if feature_width != query_features.shape[-1]:
+        raise ValueError("Expected matching query and key feature widths")
+    if (
+        isinstance(key_features, torch.Tensor)
+        and key_features.shape != out_key_grad.shape
+    ):
+        raise ValueError("Key features and key gradients must share a panel layout")
+
+    return out_key_grad
+
+
+def _use_triton_feature_grad(
+    device: torch.device, backend: IndexerKernelBackend
+) -> bool:
+    """Check the requested backend and select the panel gradient implementation."""
+    match backend:
+        case "auto":
+            return is_hopper(device)
+        case "triton":
+            return True
+        case "cutedsl" if not is_hopper(device):
+            return False
+        case _:
+            raise ValueError(f"Unsupported packed feature gradient backend {backend!r}")
