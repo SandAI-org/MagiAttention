@@ -190,7 +190,9 @@ def grpcoll_symm_debug_wait_timeout_ms() -> int:
     Raises:
         ValueError: If ``MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS`` is out of range or not a clean integer.
     """
-    raw = os.environ.get("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "0")
+    raw = os.environ.get("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", None)
+    if raw is None or raw == "0":
+        return 0
     if not raw or raw != raw.strip():
         raise ValueError(
             "Invalid MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS="

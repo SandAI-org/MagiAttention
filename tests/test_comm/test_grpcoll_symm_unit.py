@@ -537,6 +537,53 @@ class TestGrpCollSymmHandleAndArg(TestCase):
             with self.assertRaises(ValueError):
                 multi_handle.cast_wait_ranks(bad_rank)
 
+        # O(1) cached-handle structural guards enforce world_size, num_tokens, and split counts
+        # (including right-padded (0, ws) tails) without per-segment O(N) iteration.
+        self.assertEqual(
+            multi_handle.check_cached_cast_contract(
+                rank=0,
+                world_size=ws,
+                in_tokens=sum(multi_in[0]),
+                num_in_splits=len(multi_in[0]),
+                num_dst_indices=len(multi_dsts[0]),
+                num_out_splits=len(padded_multi_out[0]),
+                num_src_index=len(padded_multi_src[0]),
+            ),
+            sum(multi_out[0]),
+        )
+        self.assertEqual(
+            multi_handle.check_cached_reduce_contract(
+                rank=0,
+                world_size=ws,
+                num_in_splits=len(padded_multi_out[0]),
+                num_dst_index=len(padded_multi_src[0]),
+                num_out_splits=len(multi_in[0]),
+                num_src_indices=len(multi_dsts[0]),
+            ),
+            (sum(multi_out[0]), sum(multi_in[0])),
+        )
+        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+            multi_handle.check_cached_cast_contract(
+                rank=0,
+                world_size=ws,
+                in_tokens=sum(multi_in[0]) + 1,
+                num_in_splits=len(multi_in[0]),
+                num_dst_indices=len(multi_dsts[0]),
+                num_out_splits=len(padded_multi_out[0]),
+                num_src_index=len(padded_multi_src[0]),
+            )
+        if len(multi_out[0]) > 0:
+            with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
+                multi_handle.check_cached_cast_contract(
+                    rank=0,
+                    world_size=ws,
+                    in_tokens=sum(multi_in[0]),
+                    num_in_splits=len(multi_in[0]),
+                    num_dst_indices=len(multi_dsts[0]),
+                    num_out_splits=len(multi_out[0]) - 1,
+                    num_src_index=len(multi_src[0]) - 1,
+                )
+
         # Mutating caller lists after construction must not affect the handle or its snapshot.
         orig_dst_rank0 = [list(d) for d in handle.dst_indices_per_rank[0]]
         dst_indices[0][0].clear()

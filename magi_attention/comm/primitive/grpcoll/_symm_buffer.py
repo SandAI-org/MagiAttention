@@ -147,7 +147,10 @@ class GrpCollSymmCastResult(WorkWithPostProcessFn):
                 f"does not match SymmContext device_id ({expected_dev})"
             )
         stream_ptr = int(target_stream.cuda_stream)
-        with torch.cuda.device(expected_dev):
+        if stream_ptr == 0 and torch.cuda.current_device() != expected_dev:
+            with torch.cuda.device(expected_dev):
+                self._symm_buffer.release_slot(self._slot_idx, self._epoch, stream_ptr)
+        else:
             self._symm_buffer.release_slot(self._slot_idx, self._epoch, stream_ptr)
         self._released = True
 
@@ -173,7 +176,9 @@ class SymmGrpCollBuffer:
         self._num_slots: int = int(num_slots)
         self._rank: int = int(ctx.group_rank)
         self._world_size: int = int(ctx.group_size)
+        self._device_id: int = int(ctx.device_id)
         self._symm: Any = load_symm_comm_extension()
+        self._data_unit_bytes: int = int(self._symm.kDataUnitBytes)
         self._buffer: symm.SymmBuffer = self._symm.SymmBuffer(
             ctx, self._buf_idx, self._num_slots
         )
@@ -209,6 +214,14 @@ class SymmGrpCollBuffer:
         return self._num_slots
 
     @property
+    def rank(self) -> int:
+        return self._rank
+
+    @property
+    def world_size(self) -> int:
+        return self._world_size
+
+    @property
     def epoch(self) -> int:
         return int(self._buffer.epoch)
 
@@ -229,16 +242,20 @@ class SymmGrpCollBuffer:
         stream: torch.cuda.Stream | None = None,
     ) -> None:
         target_stream = torch.cuda.current_stream() if stream is None else stream
-        expected_dev = int(self._ctx.device_id)
+        expected_dev = self._device_id
         if target_stream.device_index != expected_dev:
             raise RuntimeError(
                 f"release_slot stream device_index ({target_stream.device_index}) "
                 f"does not match SymmContext device_id ({expected_dev})"
             )
-        with torch.cuda.device(expected_dev):
-            self._buffer.release_slot(
-                int(slot_idx), int(expected_epoch), int(target_stream.cuda_stream)
-            )
+        stream_ptr = int(target_stream.cuda_stream)
+        if stream_ptr == 0 and torch.cuda.current_device() != expected_dev:
+            with torch.cuda.device(expected_dev):
+                self._buffer.release_slot(
+                    int(slot_idx), int(expected_epoch), stream_ptr
+                )
+        else:
+            self._buffer.release_slot(int(slot_idx), int(expected_epoch), stream_ptr)
 
     def destroy(self) -> None:
         self._buffer.destroy()
@@ -356,27 +373,40 @@ class SymmGrpCollBuffer:
         sub_cache[sub_key] = entry
         return entry
 
-    @staticmethod
-    def _compute_input_tb(inputs: list[torch.Tensor]) -> tuple[int, ...]:
-        if not (1 <= len(inputs) <= 3):
+    def _compute_input_tb(self, inputs: list[torch.Tensor]) -> tuple[int, ...]:
+        num_inputs = len(inputs)
+        if not (1 <= num_inputs <= 3):
             raise RuntimeError(
-                f"SymmGrpCollBuffer.group_cast requires 1..3 input groups, got {len(inputs)}"
+                f"SymmGrpCollBuffer.group_cast requires 1..3 input groups, got {num_inputs}"
             )
-        data_unit_bytes = int(load_symm_comm_extension().kDataUnitBytes)
+        data_unit_bytes = self._data_unit_bytes
         tbs: list[int] = []
         for idx, tensor in enumerate(inputs):
-            if tensor.ndim < 2:
+            shape = tensor.shape
+            ndim = len(shape)
+            if ndim < 2:
                 raise RuntimeError(
                     f"input[{idx}] must have at least 2 dimensions [tokens, ...], "
-                    f"got shape {tuple(tensor.shape)}"
+                    f"got shape {tuple(shape)}"
                 )
-            trailing_elems = math.prod(int(d) for d in tensor.shape[1:])
+            if ndim == 2:
+                trailing_elems = int(shape[1])
+            elif ndim == 3:
+                trailing_elems = (
+                    int(shape[1]) * int(shape[2])
+                    if shape[1] > 0 and shape[2] > 0
+                    else 0
+                )
+            else:
+                trailing_elems = (
+                    math.prod(shape[1:]) if all(d > 0 for d in shape[1:]) else 0
+                )
             if trailing_elems <= 0:
                 raise RuntimeError(
                     f"input[{idx}] trailing dimensions must be strictly positive, "
-                    f"got shape {tuple(tensor.shape)}"
+                    f"got shape {tuple(shape)}"
                 )
-            tb = trailing_elems * int(tensor.element_size())
+            tb = trailing_elems * tensor.element_size()
             if tb % data_unit_bytes != 0:
                 raise RuntimeError(
                     f"input[{idx}] per-token byte size ({tb}) must be divisible by 16"
@@ -398,16 +428,6 @@ class SymmGrpCollBuffer:
         kernel_barrier: KernelBarrier | None = None,
     ) -> GrpCollSymmCastResult:
         """Compile or fetch the cached ``TransferPlan`` and run symmetric ``group_cast``."""
-        current_dev = torch.cuda.current_device()
-        expected_dev = int(self._ctx.device_id)
-        if current_dev != expected_dev:
-            raise RuntimeError(
-                f"Current CUDA device ({current_dev}) does not match SymmContext device_id ({expected_dev})"
-            )
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "grpcoll_symm group_cast does not support CUDA Graph stream capture"
-            )
         input_tb = self._compute_input_tb(inputs)
 
         if cast_lse:
@@ -418,7 +438,7 @@ class SymmGrpCollBuffer:
                     f"input_lse must be 2D [tokens, num_heads], got shape {tuple(input_lse.shape)}"
                 )
             num_heads = int(input_lse.size(1))
-            lse_elem_bytes = int(input_lse.element_size())
+            lse_elem_bytes = input_lse.element_size()
             eff_input_lse: torch.Tensor | None = input_lse
             eff_output_lse: torch.Tensor | None = output_lse
         else:
@@ -472,7 +492,7 @@ class SymmGrpCollBuffer:
             slot_idx=slot_idx,
             epoch=epoch_val,
             zero_copy=zero_copy,
-            device_id=expected_dev,
+            device_id=self._device_id,
         )
 
     def group_reduce(
@@ -490,43 +510,32 @@ class SymmGrpCollBuffer:
         kernel_barrier: KernelBarrier | None = None,
     ) -> WorkWithPostProcessFn:
         """Compile or fetch the cached ``TransferPlan`` and run dual-stream symmetric ``group_reduce``."""
-        current_dev = torch.cuda.current_device()
-        expected_dev = int(self._ctx.device_id)
-        if current_dev != expected_dev:
-            raise RuntimeError(
-                f"Current CUDA device ({current_dev}) does not match SymmContext device_id ({expected_dev})"
-            )
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "grpcoll_symm group_reduce does not support CUDA Graph stream capture"
-            )
         input_tb = self._compute_input_tb(inputs)
         in0 = inputs[0]
-        for idx in range(1, len(inputs)):
+        num_inputs = len(inputs)
+        for idx in range(1, num_inputs):
             if inputs[idx].dtype != in0.dtype or inputs[idx].shape[1:] != in0.shape[1:]:
                 raise RuntimeError(
                     "SymmGrpCollBuffer.group_reduce requires identical dtype and trailing shape across all input groups"
                 )
 
-        data_unit_bytes = int(self._symm.kDataUnitBytes)
-        trailing_elems = math.prod(int(d) for d in in0.shape[1:])
+        data_unit_bytes = self._data_unit_bytes
+        trailing_elems = input_tb[0] // in0.element_size()
         eff_comm_dtype = in0.dtype if comm_dtype is None else comm_dtype
-        comm_elem_bytes = int(torch.empty((), dtype=eff_comm_dtype).element_size())
-        comm_tb_single = trailing_elems * comm_elem_bytes
+        comm_tb_single = trailing_elems * eff_comm_dtype.itemsize
         if comm_tb_single <= 0 or comm_tb_single % data_unit_bytes != 0:
             raise RuntimeError(
                 f"comm_dtype ({eff_comm_dtype}) per-token byte size ({comm_tb_single}) must be divisible by 16"
             )
-        comm_tb = (comm_tb_single,) * len(inputs)
+        comm_tb = (comm_tb_single,) * num_inputs
 
         if outputs is not None and len(outputs) > 0:
-            out_elem_bytes = int(outputs[0].element_size())
-            out_tb_single = trailing_elems * out_elem_bytes
+            out_tb_single = trailing_elems * outputs[0].element_size()
             if out_tb_single <= 0 or out_tb_single % data_unit_bytes != 0:
                 raise RuntimeError(
                     f"output per-token byte size ({out_tb_single}) must be divisible by 16"
                 )
-            output_tb = (out_tb_single,) * len(inputs)
+            output_tb = (out_tb_single,) * num_inputs
         else:
             output_tb = input_tb
 
@@ -540,7 +549,7 @@ class SymmGrpCollBuffer:
                     f"input_lse must be 2D [tokens, num_heads], got shape {tuple(input_lse.shape)}"
                 )
             num_heads = int(input_lse.size(1))
-            lse_elem_bytes = int(input_lse.element_size())
+            lse_elem_bytes = input_lse.element_size()
             eff_input_lse: torch.Tensor | None = input_lse
             eff_output_lse: torch.Tensor | None = output_lse
         else:

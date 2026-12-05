@@ -3001,13 +3001,24 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
             group_cast(
                 input=x_route,
                 output=None,
-                input_split_sizes=[1, 3],
-                output_split_sizes=[1, 3],
-                dst_indices=[[rank], [rank]],
-                src_index=[rank, rank],
+                input_split_sizes=[4],
+                output_split_sizes=[4],
+                dst_indices=[[rank]],
+                src_index=[rank],
                 group=self.process_group,
                 native_grpcoll_handle_dict=route_hdict,
             )
+        self.assertFalse(
+            orig_handle.matches_local_cast_route(
+                rank=rank,
+                world_size=ws,
+                num_tokens=4,
+                in_splits=[1, 3],
+                out_splits=[1, 3],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
+            )
+        )
         with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
             group_cast(
                 input=x_route[:2],
@@ -3065,6 +3076,18 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
         self.assertEqual(
             cached_mut_h.snapshot_cast_routing_tables()[2][rank], [[rank], [rank]]
         )
+        self.assertFalse(
+            cached_mut_h.matches_local_cast_route(
+                rank=rank,
+                world_size=ws,
+                num_tokens=4,
+                in_splits=[2, 2],
+                out_splits=[2, 2],
+                dst_indices=[[rank], [rank]],
+                src_index=[rank, rank],
+            )
+        )
+        cached_mut_h.dst_indices_per_rank[rank].pop()
         with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
             group_cast(
                 input=x_route,
@@ -3072,17 +3095,6 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
                 input_split_sizes=[2, 2],
                 output_split_sizes=[2, 2],
                 dst_indices=[[rank], [rank]],
-                src_index=[rank, rank],
-                group=self.process_group,
-                native_grpcoll_handle_dict=mut_hdict,
-            )
-        with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
-            group_cast(
-                input=x_route,
-                output=None,
-                input_split_sizes=[2, 2],
-                output_split_sizes=[2, 2],
-                dst_indices=[[rank], []],
                 src_index=[rank, rank],
                 group=self.process_group,
                 native_grpcoll_handle_dict=mut_hdict,
@@ -5479,6 +5491,18 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
         cached_self_h = self_hdict["group_reduce"]
         assert isinstance(cached_self_h, GrpCollSymmHandle)
         cached_self_h.dst_indices_per_rank[rank][0].clear()
+        self.assertFalse(
+            cached_self_h.matches_local_reduce_route(
+                rank=rank,
+                world_size=ws,
+                out_tokens=4,
+                in_splits=[4],
+                out_splits=[4],
+                dst_index=[rank],
+                src_indices=[[rank]],
+            )
+        )
+        cached_self_h.dst_indices_per_rank[rank].pop()
         with self.assertRaisesRegex(ValueError, "Cached GrpCollSymmHandle"):
             group_reduce(
                 input=self_x,
