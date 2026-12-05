@@ -204,6 +204,13 @@ class GrpCollSymmHandle(GrpCollHandle):
     or to cached group-cast so all-gathered per-rank split and peer routing
     tables are reused without repeating host metadata collection.
 
+    Passing a cached ``GrpCollSymmHandle`` via ``native_grpcoll_handle_dict``
+    activates a trust-based O(1) fast path: callers must not alter per-split
+    sizes or peer indices while reusing the handle. The hot path enforces O(1)
+    structural invariants (``world_size``, token count, split list lengths, and
+    output buffer bounds); full O(N) route comparison remains available via
+    ``matches_local_cast_route`` and ``matches_local_reduce_route``.
+
     num_tokens:
         input token count on this rank for group-cast (or output token count
         on this rank for the symmetric group-reduce).
@@ -236,6 +243,24 @@ class GrpCollSymmHandle(GrpCollHandle):
         tuple[tuple[int, ...], ...],
         tuple[tuple[tuple[int, ...], ...], ...],
         tuple[tuple[int, ...], ...],
+    ] = field(init=False, repr=False, compare=False)
+    _cast_in_tokens_per_rank: tuple[int, ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _cast_out_tokens_per_rank: tuple[int, ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _cast_in_num_splits_per_rank: tuple[int, ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _cast_out_unpadded_splits_per_rank: tuple[int, ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _canon_dst_sets_per_rank: tuple[tuple[tuple[int, ...], ...] | None, ...] = field(
+        init=False, repr=False, compare=False
+    )
+    _canon_out_splits_per_rank: tuple[
+        tuple[tuple[int, ...], tuple[int, ...]] | None, ...
     ] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -272,20 +297,152 @@ class GrpCollSymmHandle(GrpCollHandle):
         self.src_index_per_rank = [
             [int(r) for r in srcs] for srcs in self.src_index_per_rank
         ]
-        self._num_tokens_snapshot = self.num_tokens
-        self._route_snapshot = (
-            tuple(tuple(splits) for splits in self.input_split_sizes_per_rank),
-            tuple(tuple(splits) for splits in self.output_split_sizes_per_rank),
-            tuple(
-                tuple(tuple(dsts) for dsts in rank_dsts)
-                for rank_dsts in self.dst_indices_per_rank
-            ),
-            tuple(tuple(srcs) for srcs in self.src_index_per_rank),
+        in_snap = tuple(tuple(splits) for splits in self.input_split_sizes_per_rank)
+        out_snap = tuple(tuple(splits) for splits in self.output_split_sizes_per_rank)
+        dst_snap = tuple(
+            tuple(tuple(dsts) for dsts in rank_dsts)
+            for rank_dsts in self.dst_indices_per_rank
         )
+        src_snap = tuple(tuple(srcs) for srcs in self.src_index_per_rank)
+        self._num_tokens_snapshot = self.num_tokens
+        self._route_snapshot = (in_snap, out_snap, dst_snap, src_snap)
+        self._cast_in_tokens_per_rank = tuple(sum(splits) for splits in in_snap)
+        self._cast_out_tokens_per_rank = tuple(sum(splits) for splits in out_snap)
+        self._cast_in_num_splits_per_rank = tuple(len(splits) for splits in in_snap)
+
+        canon_dsts: list[tuple[tuple[int, ...], ...] | None] = []
+        canon_outs: list[tuple[tuple[int, ...], tuple[int, ...]] | None] = []
+        unpadded_lens: list[int] = []
+        for r in range(ws):
+            c_dst = (
+                _canonicalize_peer_sets(dst_snap[r], ws)
+                if len(in_snap[r]) == len(dst_snap[r])
+                and all(sz >= 0 for sz in in_snap[r])
+                else None
+            )
+            c_out = _canonicalize_indexed_splits(out_snap[r], src_snap[r], ws)
+            canon_dsts.append(c_dst)
+            canon_outs.append(c_out)
+            unpadded_lens.append(len(c_out[0]) if c_out is not None else -1)
+
+        self._canon_dst_sets_per_rank = tuple(canon_dsts)
+        self._canon_out_splits_per_rank = tuple(canon_outs)
+        self._cast_out_unpadded_splits_per_rank = tuple(unpadded_lens)
 
     @property
     def world_size(self) -> int:
         return len(self._route_snapshot[0])
+
+    def _public_lists_have_expected_shape(self, rank: int, world_size: int) -> bool:
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        if (
+            rank < 0
+            or rank >= world_size
+            or len(in_snap) != world_size
+            or len(self.input_split_sizes_per_rank) != world_size
+            or len(self.output_split_sizes_per_rank) != world_size
+            or len(self.dst_indices_per_rank) != world_size
+            or len(self.src_index_per_rank) != world_size
+        ):
+            return False
+        return (
+            len(self.input_split_sizes_per_rank[rank]) == len(in_snap[rank])
+            and len(self.output_split_sizes_per_rank[rank]) == len(out_snap[rank])
+            and len(self.dst_indices_per_rank[rank]) == len(dst_snap[rank])
+            and len(self.src_index_per_rank[rank]) == len(src_snap[rank])
+        )
+
+    def check_cached_cast_contract(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        in_tokens: int,
+        num_in_splits: int,
+        num_dst_indices: int,
+        num_out_splits: int,
+        num_src_index: int,
+    ) -> int:
+        """Enforce O(1) structural invariants on the cached ``group_cast`` fast path
+        and return ``actual_output_seqlen`` for ``rank``.
+        """
+        if len(self._route_snapshot[0]) != world_size:
+            raise ValueError(
+                f"Cached GrpCollSymmHandle world_size ({self.world_size}) "
+                f"does not match group world_size ({world_size})"
+            )
+        unpadded_out = (
+            self._cast_out_unpadded_splits_per_rank[rank]
+            if 0 <= rank < world_size
+            else -1
+        )
+        if (
+            not self._public_lists_have_expected_shape(rank, world_size)
+            or self._canon_dst_sets_per_rank[rank] is None
+            or unpadded_out < 0
+            or self._num_tokens_snapshot != in_tokens
+            or self.num_tokens != in_tokens
+            or self._cast_in_tokens_per_rank[rank] != in_tokens
+            or num_in_splits != self._cast_in_num_splits_per_rank[rank]
+            or num_dst_indices != num_in_splits
+            or num_out_splits != num_src_index
+            or num_out_splits < unpadded_out
+        ):
+            raise ValueError(
+                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_cast'] "
+                "does not match the supplied local routing arguments; pass a fresh "
+                "handle_dict when routing metadata changes"
+            )
+        return self._cast_out_tokens_per_rank[rank]
+
+    def check_cached_reduce_contract(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        num_in_splits: int,
+        num_dst_index: int,
+        num_out_splits: int,
+        num_src_indices: int,
+    ) -> tuple[int, int]:
+        """Enforce O(1) structural invariants on the cached ``group_reduce`` fast path
+        and return ``(actual_input_seqlen, actual_output_seqlen)`` for ``rank``.
+        """
+        if len(self._route_snapshot[0]) != world_size:
+            raise ValueError(
+                f"Cached GrpCollSymmHandle world_size ({self.world_size}) "
+                f"does not match group world_size ({world_size})"
+            )
+        unpadded_in = (
+            self._cast_out_unpadded_splits_per_rank[rank]
+            if 0 <= rank < world_size
+            else -1
+        )
+        if (
+            not self._public_lists_have_expected_shape(rank, world_size)
+            or self._canon_dst_sets_per_rank[rank] is None
+            or unpadded_in < 0
+        ):
+            raise ValueError(
+                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_reduce'] "
+                "does not match the supplied local routing arguments; pass a fresh "
+                "handle_dict when routing metadata changes"
+            )
+        actual_out_tokens = self._cast_in_tokens_per_rank[rank]
+        if (
+            self._num_tokens_snapshot != actual_out_tokens
+            or self.num_tokens != actual_out_tokens
+            or num_out_splits != self._cast_in_num_splits_per_rank[rank]
+            or num_src_indices != num_out_splits
+            or num_in_splits != num_dst_index
+            or num_in_splits < unpadded_in
+        ):
+            raise ValueError(
+                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_reduce'] "
+                "does not match the supplied local routing arguments; pass a fresh "
+                "handle_dict when routing metadata changes"
+            )
+        return self._cast_out_tokens_per_rank[rank], actual_out_tokens
 
     def _public_lists_match_snapshot(self, rank: int, world_size: int) -> bool:
         in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
@@ -324,16 +481,14 @@ class GrpCollSymmHandle(GrpCollHandle):
             or not self._public_lists_match_snapshot(rank, world_size)
         ):
             return False
-        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        in_snap = self._route_snapshot[0]
         if in_snap[rank] != tuple(in_splits):
             return False
-        snap_dst = _canonicalize_peer_sets(dst_snap[rank], world_size)
+        snap_dst = self._canon_dst_sets_per_rank[rank]
         cur_dst = _canonicalize_peer_sets(dst_indices, world_size)
         if snap_dst is None or cur_dst is None or snap_dst != cur_dst:
             return False
-        snap_out = _canonicalize_indexed_splits(
-            out_snap[rank], src_snap[rank], world_size
-        )
+        snap_out = self._canon_out_splits_per_rank[rank]
         cur_out = _canonicalize_indexed_splits(out_splits, src_index, world_size)
         if snap_out is None or cur_out is None or snap_out != cur_out:
             return False
@@ -356,16 +511,14 @@ class GrpCollSymmHandle(GrpCollHandle):
             or not self._public_lists_match_snapshot(rank, world_size)
         ):
             return False
-        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
+        in_snap = self._route_snapshot[0]
         if in_snap[rank] != tuple(out_splits):
             return False
-        snap_srcs = _canonicalize_peer_sets(dst_snap[rank], world_size)
+        snap_srcs = self._canon_dst_sets_per_rank[rank]
         cur_srcs = _canonicalize_peer_sets(src_indices, world_size)
         if snap_srcs is None or cur_srcs is None or snap_srcs != cur_srcs:
             return False
-        snap_in = _canonicalize_indexed_splits(
-            out_snap[rank], src_snap[rank], world_size
-        )
+        snap_in = self._canon_out_splits_per_rank[rank]
         cur_in = _canonicalize_indexed_splits(in_splits, dst_index, world_size)
         if snap_in is None or cur_in is None or snap_in != cur_in:
             return False

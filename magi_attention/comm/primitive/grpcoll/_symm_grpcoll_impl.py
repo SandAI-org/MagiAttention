@@ -85,11 +85,6 @@ def symm_group_cast_impl(
     **kwargs: Any,
 ) -> GrpCollSymmCastResult:
     """Intra-node NCCL symmetric-memory ``group_cast`` implementation."""
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "grpcoll_symm group_cast does not support CUDA Graph stream capture"
-        )
-
     t2r_idx = kwargs.pop("t2r_idx", None)
     meta_dict = kwargs.pop("native_group_cast_meta_dict", None)
     if (
@@ -135,32 +130,78 @@ def symm_group_cast_impl(
     if cast_lse and input_lse is None:
         raise RuntimeError("cast_lse=True requires non-None input_lse")
 
-    # Recover token-granularity split sizes when CommMeta scaled splits by split_alignment.
-    in_splits = [int(v) * split_alignment for v in input_split_sizes]
-    out_splits = [int(v) * split_alignment for v in output_split_sizes]
-    dst_idx_list = [[int(r) for r in dsts] for dsts in dst_indices]
-    src_idx_list = [int(r) for r in src_index]
-
-    if len(in_splits) != len(dst_idx_list):
+    if len(input_split_sizes) != len(dst_indices):
         raise RuntimeError(
-            f"len(input_split_sizes) ({len(in_splits)}) != len(dst_indices) ({len(dst_idx_list)})"
+            f"len(input_split_sizes) ({len(input_split_sizes)}) != len(dst_indices) ({len(dst_indices)})"
         )
-    if len(out_splits) != len(src_idx_list):
+    if len(output_split_sizes) != len(src_index):
         raise RuntimeError(
-            f"len(output_split_sizes) ({len(out_splits)}) != len(src_index) ({len(src_idx_list)})"
+            f"len(output_split_sizes) ({len(output_split_sizes)}) != len(src_index) ({len(src_index)})"
         )
-    if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
-        raise RuntimeError("Split sizes must be non-negative")
 
     in_tokens = int(input_list[0].size(0))
-    if sum(in_splits) != in_tokens:
-        raise RuntimeError(
-            f"sum(input_split_sizes) ({sum(in_splits)}) does not match input token count ({in_tokens})"
+    cached_handle = (
+        handle_dict.get("group_cast", None) if handle_dict is not None else None
+    )
+
+    if isinstance(cached_handle, GrpCollSymmHandle):
+        symm_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
+            group, buffer_name
+        )
+        actual_output_seqlen = cached_handle.check_cached_cast_contract(
+            rank=symm_buf.rank,
+            world_size=symm_buf.world_size,
+            in_tokens=in_tokens,
+            num_in_splits=len(input_split_sizes),
+            num_dst_indices=len(dst_indices),
+            num_out_splits=len(output_split_sizes),
+            num_src_index=len(src_index),
+        )
+        symm_handle = cached_handle
+    elif cached_handle is not None:
+        raise TypeError(
+            f"Expected GrpCollSymmHandle or None in native_grpcoll_handle_dict['group_cast'], "
+            f"got {type(cached_handle)}"
+        )
+    else:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "grpcoll_symm group_cast does not support CUDA Graph stream capture"
+            )
+
+        # Recover token-granularity split sizes when CommMeta scaled splits by split_alignment.
+        in_splits = [int(v) * split_alignment for v in input_split_sizes]
+        out_splits = [int(v) * split_alignment for v in output_split_sizes]
+        dst_idx_list = [[int(r) for r in dsts] for dsts in dst_indices]
+        src_idx_list = [int(r) for r in src_index]
+
+        if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
+            raise RuntimeError("Split sizes must be non-negative")
+        if sum(in_splits) != in_tokens:
+            raise RuntimeError(
+                f"sum(input_split_sizes) ({sum(in_splits)}) does not match input token count ({in_tokens})"
+            )
+
+        actual_output_seqlen = sum(out_splits)
+        symm_buf = grpcoll_buffer_mgr.get_symm_buffer(group, buffer_name)
+        ws = symm_buf.world_size
+        local_meta = (in_splits, out_splits, dst_idx_list, src_idx_list)
+        if ws == 1:
+            gathered: list[Any] = [local_meta]
+        else:
+            gathered = [None] * ws
+            dist.all_gather_object(gathered, local_meta, group=group)
+
+        symm_handle = GrpCollSymmHandle(
+            num_tokens=in_tokens,
+            num_recv_tokens=actual_output_seqlen,
+            input_split_sizes_per_rank=[item[0] for item in gathered],
+            output_split_sizes_per_rank=[item[1] for item in gathered],
+            dst_indices_per_rank=[item[2] for item in gathered],
+            src_index_per_rank=[item[3] for item in gathered],
         )
 
-    actual_output_seqlen = sum(out_splits)
     eff_output_lse = output_lse if cast_lse else None
-
     if output_list is not None:
         num_recv_tokens = int(output_list[0].size(0))
         if num_recv_tokens < actual_output_seqlen:
@@ -204,57 +245,6 @@ def symm_group_cast_impl(
             (num_recv_tokens, int(input_lse.size(1))),
             dtype=input_lse.dtype,
             device=input_lse.device,
-        )
-
-    symm_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(group, buffer_name)
-
-    cached_handle = (
-        handle_dict.get("group_cast", None) if handle_dict is not None else None
-    )
-    if isinstance(cached_handle, GrpCollSymmHandle):
-        rank = symm_buf.context.group_rank
-        ws = symm_buf.context.group_size
-        if cached_handle.world_size != ws:
-            raise ValueError(
-                f"Cached GrpCollSymmHandle world_size ({cached_handle.world_size}) "
-                f"does not match group world_size ({ws})"
-            )
-        if not cached_handle.matches_local_cast_route(
-            rank=rank,
-            world_size=ws,
-            num_tokens=in_tokens,
-            in_splits=in_splits,
-            out_splits=out_splits,
-            dst_indices=dst_idx_list,
-            src_index=src_idx_list,
-        ):
-            raise ValueError(
-                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_cast'] "
-                "does not match the supplied local routing arguments; pass a fresh "
-                "handle_dict when routing metadata changes"
-            )
-        symm_handle = cached_handle
-    elif cached_handle is not None:
-        raise TypeError(
-            f"Expected GrpCollSymmHandle or None in native_grpcoll_handle_dict['group_cast'], "
-            f"got {type(cached_handle)}"
-        )
-    else:
-        ws = dist.get_world_size(group)
-        local_meta = (in_splits, out_splits, dst_idx_list, src_idx_list)
-        if ws == 1:
-            gathered: list[Any] = [local_meta]
-        else:
-            gathered = [None] * ws
-            dist.all_gather_object(gathered, local_meta, group=group)
-
-        symm_handle = GrpCollSymmHandle(
-            num_tokens=in_tokens,
-            num_recv_tokens=num_recv_tokens,
-            input_split_sizes_per_rank=[item[0] for item in gathered],
-            output_split_sizes_per_rank=[item[1] for item in gathered],
-            dst_indices_per_rank=[item[2] for item in gathered],
-            src_index_per_rank=[item[3] for item in gathered],
         )
 
     result = symm_buf.group_cast(
@@ -337,11 +327,6 @@ def symm_group_reduce_impl(
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Intra-node NCCL symmetric-memory dual-stream ``group_reduce`` implementation."""
-    if torch.cuda.is_current_stream_capturing():
-        raise RuntimeError(
-            "grpcoll_symm group_reduce does not support CUDA Graph stream capture"
-        )
-
     t2r_idx = kwargs.pop("t2r_idx", None)
     if (
         isinstance(input_split_sizes, torch.Tensor)
@@ -413,33 +398,86 @@ def symm_group_reduce_impl(
                 "acc_reduce=True with reduce_op='lse' requires non-None output_lse"
             )
 
-    # Recover token-granularity split sizes when CommMeta scaled splits by split_alignment.
-    in_splits = [int(v) * split_alignment for v in input_split_sizes]
-    out_splits = [int(v) * split_alignment for v in output_split_sizes]
-    dst_idx_list = [int(r) for r in dst_index]
-    src_idx_list = [[int(r) for r in srcs] for srcs in src_indices]
-
-    if len(in_splits) != len(dst_idx_list):
+    if len(input_split_sizes) != len(dst_index):
         raise RuntimeError(
-            f"len(input_split_sizes) ({len(in_splits)}) != len(dst_index) ({len(dst_idx_list)})"
+            f"len(input_split_sizes) ({len(input_split_sizes)}) != len(dst_index) ({len(dst_index)})"
         )
-    if len(out_splits) != len(src_idx_list):
+    if len(output_split_sizes) != len(src_indices):
         raise RuntimeError(
-            f"len(output_split_sizes) ({len(out_splits)}) != len(src_indices) ({len(src_idx_list)})"
+            f"len(output_split_sizes) ({len(output_split_sizes)}) != len(src_indices) ({len(src_indices)})"
         )
-    if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
-        raise RuntimeError("Split sizes must be non-negative")
 
-    actual_input_seqlen = sum(in_splits)
     in_buf_tokens = int(input_list[0].size(0))
-    if in_buf_tokens < actual_input_seqlen:
-        raise RuntimeError(
-            f"input[0].size(0) ({in_buf_tokens}) must be >= sum(input_split_sizes) ({actual_input_seqlen})"
+    cached_handle = (
+        handle_dict.get("group_reduce", None) if handle_dict is not None else None
+    )
+
+    if isinstance(cached_handle, GrpCollSymmHandle):
+        symm_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
+            group, buffer_name
+        )
+        (
+            actual_input_seqlen,
+            actual_output_seqlen,
+        ) = cached_handle.check_cached_reduce_contract(
+            rank=symm_buf.rank,
+            world_size=symm_buf.world_size,
+            num_in_splits=len(input_split_sizes),
+            num_dst_index=len(dst_index),
+            num_out_splits=len(output_split_sizes),
+            num_src_indices=len(src_indices),
+        )
+        if in_buf_tokens < actual_input_seqlen:
+            raise RuntimeError(
+                f"input[0].size(0) ({in_buf_tokens}) must be >= sum(input_split_sizes) ({actual_input_seqlen})"
+            )
+        symm_handle = cached_handle
+    elif cached_handle is not None:
+        raise TypeError(
+            f"Expected GrpCollSymmHandle or None in native_grpcoll_handle_dict['group_reduce'], "
+            f"got {type(cached_handle)}"
+        )
+    else:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "grpcoll_symm group_reduce does not support CUDA Graph stream capture"
+            )
+
+        # Recover token-granularity split sizes when CommMeta scaled splits by split_alignment.
+        in_splits = [int(v) * split_alignment for v in input_split_sizes]
+        out_splits = [int(v) * split_alignment for v in output_split_sizes]
+        dst_idx_list = [int(r) for r in dst_index]
+        src_idx_list = [[int(r) for r in srcs] for srcs in src_indices]
+
+        if any(s < 0 for s in in_splits) or any(s < 0 for s in out_splits):
+            raise RuntimeError("Split sizes must be non-negative")
+
+        actual_input_seqlen = sum(in_splits)
+        if in_buf_tokens < actual_input_seqlen:
+            raise RuntimeError(
+                f"input[0].size(0) ({in_buf_tokens}) must be >= sum(input_split_sizes) ({actual_input_seqlen})"
+            )
+
+        actual_output_seqlen = sum(out_splits)
+        symm_buf = grpcoll_buffer_mgr.get_symm_buffer(group, buffer_name)
+        ws = symm_buf.world_size
+        local_meta = (out_splits, in_splits, src_idx_list, dst_idx_list)
+        if ws == 1:
+            gathered: list[Any] = [local_meta]
+        else:
+            gathered = [None] * ws
+            dist.all_gather_object(gathered, local_meta, group=group)
+
+        symm_handle = GrpCollSymmHandle(
+            num_tokens=actual_output_seqlen,
+            num_recv_tokens=in_buf_tokens,
+            input_split_sizes_per_rank=[item[0] for item in gathered],
+            output_split_sizes_per_rank=[item[1] for item in gathered],
+            dst_indices_per_rank=[item[2] for item in gathered],
+            src_index_per_rank=[item[3] for item in gathered],
         )
 
-    actual_output_seqlen = sum(out_splits)
     eff_output_lse = output_lse if is_lse else None
-
     if output_list is not None:
         out_buf_tokens = int(output_list[0].size(0))
         if out_buf_tokens < actual_output_seqlen:
@@ -474,57 +512,6 @@ def symm_group_reduce_impl(
             (out_buf_tokens, int(input_lse.size(1))),
             dtype=input_lse.dtype,
             device=input_lse.device,
-        )
-
-    symm_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(group, buffer_name)
-
-    cached_handle = (
-        handle_dict.get("group_reduce", None) if handle_dict is not None else None
-    )
-    if isinstance(cached_handle, GrpCollSymmHandle):
-        rank = symm_buf.context.group_rank
-        ws = symm_buf.context.group_size
-        if cached_handle.world_size != ws:
-            raise ValueError(
-                f"Cached GrpCollSymmHandle world_size ({cached_handle.world_size}) "
-                f"does not match group world_size ({ws})"
-            )
-        if not cached_handle.matches_local_reduce_route(
-            rank=rank,
-            world_size=ws,
-            out_tokens=actual_output_seqlen,
-            in_splits=in_splits,
-            out_splits=out_splits,
-            dst_index=dst_idx_list,
-            src_indices=src_idx_list,
-        ):
-            raise ValueError(
-                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_reduce'] "
-                "does not match the supplied local routing arguments; pass a fresh "
-                "handle_dict when routing metadata changes"
-            )
-        symm_handle = cached_handle
-    elif cached_handle is not None:
-        raise TypeError(
-            f"Expected GrpCollSymmHandle or None in native_grpcoll_handle_dict['group_reduce'], "
-            f"got {type(cached_handle)}"
-        )
-    else:
-        ws = dist.get_world_size(group)
-        local_meta = (out_splits, in_splits, src_idx_list, dst_idx_list)
-        if ws == 1:
-            gathered: list[Any] = [local_meta]
-        else:
-            gathered = [None] * ws
-            dist.all_gather_object(gathered, local_meta, group=group)
-
-        symm_handle = GrpCollSymmHandle(
-            num_tokens=actual_output_seqlen,
-            num_recv_tokens=in_buf_tokens,
-            input_split_sizes_per_rank=[item[0] for item in gathered],
-            output_split_sizes_per_rank=[item[1] for item in gathered],
-            dst_indices_per_rank=[item[2] for item in gathered],
-            src_index_per_rank=[item[3] for item in gathered],
         )
 
     result = symm_buf.group_reduce(
