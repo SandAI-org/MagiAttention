@@ -92,27 +92,6 @@ void copy_engine_push(cudaStream_t stream, const std::vector<void*>& dsts, const
   copy_engine_push(stream, dsts.data(), srcs.data(), sizes.data(), dsts.size());
 }
 
-void release_signal_push(cudaStream_t stream, const uint64_t* local_release_staging, void* const* peer_released_cells, size_t count) {
-  SYMM_HOST_ASSERT(
-      local_release_staging != nullptr && reinterpret_cast<uintptr_t>(local_release_staging) % alignof(uint64_t) == 0,
-      "release_signal_push requires a non-null 8-byte-aligned local_release_staging pointer");
-  if (count == 0) {
-    return;
-  }
-
-  SYMM_HOST_ASSERT(peer_released_cells != nullptr, "release_signal_push requires a non-null peer_released_cells array when count > 0");
-  for (size_t i = 0; i < count; ++i) {
-    SYMM_HOST_ASSERT(
-        peer_released_cells[i] != nullptr && reinterpret_cast<uintptr_t>(peer_released_cells[i]) % alignof(uint64_t) == 0,
-        "release_signal_push requires every peer_released_cells entry to be non-null and 8-byte aligned");
-    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(peer_released_cells[i], local_release_staging, sizeof(uint64_t), cudaMemcpyDeviceToDevice, stream));
-  }
-}
-
-void release_signal_push(cudaStream_t stream, const uint64_t* local_release_staging, const std::vector<void*>& peer_released_cells) {
-  release_signal_push(stream, local_release_staging, peer_released_cells.data(), peer_released_cells.size());
-}
-
 void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, size_t count, uint64_t target) {
   if (count == 0) {
     return;

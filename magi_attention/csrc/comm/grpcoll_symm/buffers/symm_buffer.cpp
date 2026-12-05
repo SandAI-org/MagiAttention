@@ -103,6 +103,9 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
   SYMM_HOST_ASSERT(num_slots_ >= 1 && num_slots_ <= kMaxSlots, "num_slots out of range [1, kMaxSlots]");
 
   epoch_ = ctx_->attach_buffer(buf_idx_, num_slots_);
+  for (int r = 0; r < ctx_->group_size(); ++r) {
+    peer_ws_addrs_.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_workspace(r));
+  }
   if (ctx_->has_data_window(buf_idx_)) {
     const size_t registered_win = ctx_->data_window_size(buf_idx_);
     slot_stride_bytes_ = (registered_win / static_cast<size_t>(num_slots_)) & ~(kSlotAlignBytes - 1);
@@ -518,24 +521,13 @@ SymmBuffer::StagedReduceDescriptors SymmBuffer::stage_reduce_descriptors(
 }
 
 void SymmBuffer::release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream) {
+  const int ws = ctx_->group_size();
+  if (ws <= 1) {
+    return;
+  }
   const size_t s_idx = static_cast<size_t>(slot_idx);
   release_event_[s_idx].wait(release_stream);
-
-  uint64_t* local_rel_staging = ctx_->local_workspace()->release_staging_ptr(buf_idx_, slot_idx);
-  stream_write_value64(reinterpret_cast<CUstream>(release_stream), local_rel_staging, epoch_val);
-
-  void* peer_cells[kMaxLsaRanks];
-  size_t peer_count = 0;
-  const int ws = ctx_->group_size();
-  const int self_rank = ctx_->group_rank();
-  for (int r = 0; r < ws; ++r) {
-    if (r == self_rank) {
-      continue;
-    }
-    peer_cells[peer_count++] = SymmWorkspace::released_from_ptr(ctx_->peer_workspace(r), buf_idx_, slot_idx, self_rank);
-  }
-
-  release_signal_push(release_stream, local_rel_staging, peer_cells, peer_count);
+  launch_publish_release(release_stream, peer_ws_addrs_, buf_idx_, slot_idx, ctx_->group_rank(), ws, epoch_val);
   release_event_[s_idx].record(release_stream);
 }
 
@@ -861,11 +853,10 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   // Phase E: Send payload + publish data_ready_epoch = e
   // ---------------------------------------------------------------------------
   LsaPeerAddrs slot_peer_addrs{};
-  LsaPeerAddrs peer_ws_addrs{};
   for (int r = 0; r < plan.world_size; ++r) {
     slot_peer_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_data_ptr(buf_idx_, r)) + slot_byte_base;
-    peer_ws_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_workspace(r));
   }
+  const LsaPeerAddrs& peer_ws_addrs = peer_ws_addrs_;
 
   uint8_t remote_notify_mask = 0u;
   for (int dst_r : plan.remote_notify_ranks) {
@@ -1365,11 +1356,10 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   }
 
   LsaPeerAddrs slot_peer_addrs{};
-  LsaPeerAddrs peer_ws_addrs{};
   for (int r = 0; r < plan.world_size; ++r) {
     slot_peer_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_data_ptr(buf_idx_, r)) + slot_byte_base;
-    peer_ws_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_workspace(r));
   }
+  const LsaPeerAddrs& peer_ws_addrs = peer_ws_addrs_;
 
   uint8_t remote_notify_mask = 0u;
   for (int dst_r : plan.remote_notify_ranks) {

@@ -71,17 +71,13 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
   // into receiver's LSA mapping; polled locally by receiver via WAIT_VALUE_64(GEQ).
   SymmSignalCell data_ready_epoch[kNumBuffers][kMaxSlots][kMaxLsaRanks];
 
-  // Written remotely by releaser `peer_rank` (via 8B cudaMemcpyAsync D2D) into sender's LSA mapping
+  // Written remotely by releaser `peer_rank` (via st.release.sys.global.u64) into sender's LSA mapping
   // when `peer_rank` finishes consuming slot (b, s); polled locally by sender via WAIT_VALUE_64(GEQ).
   SymmSignalCell released_from[kNumBuffers][kMaxSlots][kMaxLsaRanks];
 
   // Written locally via WRITE_VALUE_64 on comm_stream[b] to stage the 8B epoch value pushed by
   // the second Copy Engine batch into remote peers' data_ready_epoch[b][s][self_rank].
   SymmSignalCell epoch_staging[kNumBuffers][kMaxSlots];
-
-  // Written locally via WRITE_VALUE_64 on the caller release stream (including legacy NULL stream 0)
-  // to stage the 8B epoch value pushed via cudaMemcpyAsync into remote peers' released_from[b][s][self_rank].
-  SymmSignalCell release_staging[kNumBuffers][kMaxSlots];
 
   // Incremented atomically by each CTA in multi-CTA send kernels on comm_stream[b];
   // the final CTA resets this counter to 0 before publishing data_ready_epoch.
@@ -99,10 +95,6 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
   static __host__ __device__ __forceinline__ constexpr size_t epoch_staging_offset(int buf_idx, int slot_idx) noexcept {
     return offsetof(SymmWorkspace, epoch_staging) + (static_cast<size_t>(buf_idx) * kMaxSlots + static_cast<size_t>(slot_idx)) * sizeof(SymmSignalCell);
-  }
-
-  static __host__ __device__ __forceinline__ constexpr size_t release_staging_offset(int buf_idx, int slot_idx) noexcept {
-    return offsetof(SymmWorkspace, release_staging) + (static_cast<size_t>(buf_idx) * kMaxSlots + static_cast<size_t>(slot_idx)) * sizeof(SymmSignalCell);
   }
 
   static __host__ __device__ __forceinline__ constexpr size_t cta_done_counter_offset(int buf_idx) noexcept {
@@ -131,14 +123,6 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
   __host__ __device__ __forceinline__ const uint64_t* epoch_staging_ptr(int buf_idx, int slot_idx) const noexcept {
     return epoch_staging[buf_idx][slot_idx].ptr();
-  }
-
-  __host__ __device__ __forceinline__ uint64_t* release_staging_ptr(int buf_idx, int slot_idx) noexcept {
-    return release_staging[buf_idx][slot_idx].ptr();
-  }
-
-  __host__ __device__ __forceinline__ const uint64_t* release_staging_ptr(int buf_idx, int slot_idx) const noexcept {
-    return release_staging[buf_idx][slot_idx].ptr();
   }
 
   __host__ __device__ __forceinline__ uint32_t* cta_done_counter_ptr(int buf_idx) noexcept {
@@ -175,12 +159,8 @@ SYMM_STATIC_ASSERT(
     "epoch_staging must immediately follow released_from");
 SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, epoch_staging) % kSymmWorkspaceCellBytes == 0, "epoch_staging must be 64-byte aligned");
 SYMM_STATIC_ASSERT(
-    offsetof(SymmWorkspace, release_staging) == offsetof(SymmWorkspace, epoch_staging) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots,
-    "release_staging must immediately follow epoch_staging");
-SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, release_staging) % kSymmWorkspaceCellBytes == 0, "release_staging must be 64-byte aligned");
-SYMM_STATIC_ASSERT(
-    offsetof(SymmWorkspace, cta_done_counter) == offsetof(SymmWorkspace, release_staging) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots,
-    "cta_done_counter must immediately follow release_staging");
+    offsetof(SymmWorkspace, cta_done_counter) == offsetof(SymmWorkspace, epoch_staging) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots,
+    "cta_done_counter must immediately follow epoch_staging");
 SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, cta_done_counter) % kSymmWorkspaceCellBytes == 0, "cta_done_counter must be 64-byte aligned");
 
 } // namespace magi_attn_comm::grpcoll_symm

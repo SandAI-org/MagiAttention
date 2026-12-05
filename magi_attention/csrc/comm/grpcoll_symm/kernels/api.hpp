@@ -36,9 +36,11 @@
 
 namespace magi_attn_comm::grpcoll_symm {
 
-constexpr int kDefaultCastSendMaxCtas = 16;
-constexpr int kDefaultReduceSendMaxCtas = 32;
+constexpr int kDefaultCastSendMaxCtas = 8;
+constexpr int kDefaultReduceSendMaxCtas = 16;
 constexpr int kDefaultReduceOwnerMaxCtas = 128;
+
+void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
 void launch_cast_tma_send(
     cudaStream_t stream,

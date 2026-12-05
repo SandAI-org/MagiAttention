@@ -32,13 +32,6 @@ void copy_engine_push(cudaStream_t stream, void* const* dsts, const void* const*
 
 void copy_engine_push(cudaStream_t stream, const std::vector<void*>& dsts, const std::vector<const void*>& srcs, const std::vector<size_t>& sizes);
 
-// Pushes an 8-byte release epoch from local_release_staging into each remote peer's
-// released_from cell via individual cudaMemcpyAsync(D2D) calls so release_slot works on
-// any stream including the legacy NULL stream (torch.cuda.default_stream(), stream == 0).
-void release_signal_push(cudaStream_t stream, const uint64_t* local_release_staging, void* const* peer_released_cells, size_t count);
-
-void release_signal_push(cudaStream_t stream, const uint64_t* local_release_staging, const std::vector<void*>& peer_released_cells);
-
 // Enqueues local CU_STREAM_MEM_OP_WAIT_VALUE_64 (CU_STREAM_WAIT_VALUE_GEQ) operations
 // chunked into at most kMaxWaitOpsPerBatch (254) waits per batch and appends
 // CU_STREAM_MEM_OP_BARRIER (CU_STREAM_MEMORY_BARRIER_TYPE_SYS) to the final batch

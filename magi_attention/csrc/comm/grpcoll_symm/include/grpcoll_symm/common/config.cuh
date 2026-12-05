@@ -86,8 +86,9 @@ constexpr uint8_t kLseGroupIdx = 3;
 constexpr size_t kDataUnitBytes = 16;
 constexpr size_t kLseUnitBytes = 4;
 
-// TMA 1D bulk copy chunk upper bound (64 KiB).
-constexpr size_t kMaxTmaChunkBytes = 65536;
+// Per-stage TMA 1D bulk copy chunk upper bound (32 KiB) so 3 warps x 2 stages = 192 KiB
+// fits within SM90+ dynamic shared memory capacity (< 228 KiB per CTA).
+constexpr size_t kMaxTmaChunkBytes = 32768;
 
 // Copy Engine bulk-path selection bounds for group_cast: 0-SM cudaMemcpyBatchAsync is
 // enabled only when coalesced segment count is bounded and average contiguous segment

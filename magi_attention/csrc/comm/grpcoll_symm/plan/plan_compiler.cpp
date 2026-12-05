@@ -232,7 +232,7 @@ void emit_data_transfers_for_target(
   const uint64_t in_ratio = static_cast<uint64_t>(in_tb / g_tb);
   const uint64_t comm_ratio = static_cast<uint64_t>(dst_tb / g_tb);
   const uint64_t unit_dst_granularity = static_cast<uint64_t>(kDataUnitBytes) * comm_ratio;
-  SYMM_HOST_ASSERT(unit_dst_granularity <= kMaxTmaChunkBytes, "Data group input/comm byte ratio exceeds 64 KiB chunk granularity");
+  SYMM_HOST_ASSERT(unit_dst_granularity <= kMaxTmaChunkBytes, "Data group input/comm byte ratio exceeds kMaxTmaChunkBytes chunk granularity");
   const uint64_t max_chunk_dst_bytes = (kMaxTmaChunkBytes / unit_dst_granularity) * unit_dst_granularity;
 
   for (const auto& iv : intervals) {

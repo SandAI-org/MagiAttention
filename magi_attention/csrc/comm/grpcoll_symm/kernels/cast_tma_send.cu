@@ -20,6 +20,7 @@
 #include <array>
 #include <mutex>
 
+#include <grpcoll_symm/common/math.cuh>
 #include <grpcoll_symm/impls/cast_tma_send.cuh>
 
 namespace magi_attn_comm::grpcoll_symm {
@@ -66,7 +67,8 @@ void launch_cast_tma_send(
     ensure_cast_tma_smem_attribute();
   }
 
-  const uint32_t grid_x = num_tasks == 0 ? 1u : static_cast<uint32_t>(std::min<size_t>(num_tasks, static_cast<size_t>(max_ctas)));
+  const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kCastTmaWarps));
+  const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
 
   CastInputPtrs dev_input_ptrs{};
   for (int g = 0; g < kMaxDataGroups; ++g) {
@@ -87,6 +89,14 @@ void launch_cast_tma_send(
       self_rank,
       remote_notify_mask,
       epoch);
+  CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val) {
+  if (world_size <= 1) {
+    return;
+  }
+  publish_release_kernel<kWarpSize><<<1u, kWarpSize, 0, stream>>>(peer_ws_addrs, buf_idx, slot_idx, self_rank, world_size, epoch_val);
   CUDA_KERNEL_LAUNCH_CHECK();
 }
 
