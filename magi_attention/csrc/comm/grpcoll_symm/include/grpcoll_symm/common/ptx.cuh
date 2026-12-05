@@ -47,6 +47,29 @@ __device__ __forceinline__ uint32_t cast_smem_ptr_to_uint(const void* smem_ptr) 
   return static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
 }
 
+__device__ __forceinline__ bool elect_one_sync() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint32_t pred = 0;
+  asm volatile(
+      "{\n\t"
+      ".reg .pred px;\n\t"
+      "elect.sync _|px, %1;\n\t"
+      "@px mov.s32 %0, 1;\n\t"
+      "}"
+      : "+r"(pred)
+      : "r"(0xffffffffu));
+  return pred != 0;
+#else
+  return (threadIdx.x % kWarpSize) == 0;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_global_cs_u4(const uint4* ptr) {
+  uint4 ret;
+  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(ptr));
+  return ret;
+}
+
 __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) {
   asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(ptr), "l"(val) : "memory");
 }
@@ -132,6 +155,25 @@ __device__ __forceinline__ void cp_async_bulk_g2s(void* smem_dst, const void* gm
 #endif
 }
 
+__device__ __forceinline__ void cp_async_bulk_g2s_evict_first(void* smem_dst, const void* gmem_src, uint32_t nbytes, uint64_t* mbar) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+  const uint32_t smem_dst_addr = cast_smem_ptr_to_uint(smem_dst);
+  const uint32_t smem_mbar_addr = cast_smem_ptr_to_uint(mbar);
+  uint64_t cache_policy = 0;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(cache_policy));
+  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
+               :
+               : "r"(smem_dst_addr), "l"(gmem_src), "r"(nbytes), "r"(smem_mbar_addr), "l"(cache_policy)
+               : "memory");
+#else
+  (void)smem_dst;
+  (void)gmem_src;
+  (void)nbytes;
+  (void)mbar;
+  trap();
+#endif
+}
+
 __device__ __forceinline__ void cp_async_bulk_s2g(void* gmem_dst, const void* smem_src, uint32_t nbytes) {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
   const uint32_t smem_src_addr = cast_smem_ptr_to_uint(smem_src);
@@ -163,6 +205,14 @@ __device__ __forceinline__ void cp_async_bulk_wait_group_0() {
 __device__ __forceinline__ void cp_async_bulk_wait_group_read_0() {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
   asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");
+#else
+  trap();
+#endif
+}
+
+__device__ __forceinline__ void cp_async_bulk_wait_group_read_1() {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+  asm volatile("cp.async.bulk.wait_group.read 1;" ::: "memory");
 #else
   trap();
 #endif

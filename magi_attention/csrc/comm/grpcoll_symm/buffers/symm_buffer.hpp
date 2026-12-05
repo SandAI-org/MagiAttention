@@ -265,6 +265,7 @@ class SymmBuffer {
 
   PooledCudaEvent ev_in_;
   PooledCudaEvent ev_sent_;
+  LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};

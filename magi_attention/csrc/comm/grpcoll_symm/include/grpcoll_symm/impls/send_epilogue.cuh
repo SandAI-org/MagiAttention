@@ -83,6 +83,26 @@ __device__ __forceinline__ void send_epilogue(
   }
 }
 
+// Single-warp slot release kernel compatible with explicit streams and legacy NULL stream 0:
+// publishes released_from = epoch_val to all remote peers in parallel via st.release.sys.global.u64.
+template <int kBlockThreads = kWarpSize>
+__global__ __launch_bounds__(kBlockThreads) void publish_release_kernel(
+    const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int world_size,
+    uint64_t epoch_val) {
+  SYMM_STATIC_ASSERT(kBlockThreads == kWarpSize, "publish_release_kernel requires one warp");
+  const int lane = static_cast<int>(threadIdx.x);
+  if (lane < world_size && lane != self_rank) {
+    void* peer_ws = reinterpret_cast<void*>(peer_ws_addrs.addr[lane]);
+    SYMM_DEVICE_ASSERT(peer_ws != nullptr, "Null peer workspace address for rank %d", lane);
+    uint64_t* cell = SymmWorkspace::released_from_ptr(peer_ws, buf_idx, slot_idx, self_rank);
+    st_release_sys_u64(cell, epoch_val);
+  }
+}
+
 #endif // __CUDACC__
 
 } // namespace magi_attn_comm::grpcoll_symm

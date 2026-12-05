@@ -40,7 +40,7 @@ constexpr size_t kMaxLseHeads = 128;
 SYMM_STATIC_ASSERT(kMaxDataOffsetBytes == (uint64_t{64} << 30), "Data offset span must equal 64 GiB");
 SYMM_STATIC_ASSERT(kMaxLseOffsetBytes == (uint64_t{16} << 30), "LSE offset span must equal 16 GiB");
 
-// 16-byte SM send task descriptor (<= 64 KiB destination payload per task).
+// 16-byte SM send task descriptor (<= kMaxTmaChunkBytes destination payload per task).
 // Data groups 0..2 address source tensor and destination slot offsets in 16-byte units;
 // LSE group 3 addresses source tensor and destination slot offsets in 4-byte units.
 struct alignas(16) ChunkTask {

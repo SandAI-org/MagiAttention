@@ -46,7 +46,7 @@ symm: Any = (
 NUM_EPOCHS = 4000
 WORDS_PER_PEER = 512
 BULK_CE_WORDS_PER_PEER = (8 * 1024 * 1024) // 8
-COMM_SM_MARGIN = 16
+COMM_SM_MARGIN = 8
 
 _VISIBILITY_KERNELS_CUDA_SRC = r"""
 extern "C" __global__ void sm_saturate_spin_kernel(
