@@ -83,6 +83,41 @@ __device__ __forceinline__ void send_epilogue(
   }
 }
 
+// Per-target completion barrier for pipelined group_reduce sends: drains all prior TMA/LDST
+// writes for dst_rank on this CTA, synchronizes across gridDim.x CTAs via peer_done_counter,
+// and immediately publishes data_ready_epoch = epoch to dst_rank (including self_rank).
+__device__ __forceinline__ void complete_target_and_notify(
+    const LsaPeerAddrs& peer_ws_addrs,
+    uint32_t* peer_done_counter,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int dst_rank,
+    uint64_t epoch) {
+  cp_async_bulk_wait_group_0();
+  fence_acq_rel_sys();
+  __syncthreads();
+  fence_acq_rel_sys();
+
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    void* peer_ws = reinterpret_cast<void*>(peer_ws_addrs.addr[dst_rank]);
+    SYMM_DEVICE_ASSERT(peer_ws != nullptr, "Null peer workspace address for dst_rank %d", dst_rank);
+    uint64_t* cell = SymmWorkspace::data_ready_epoch_ptr(peer_ws, buf_idx, slot_idx, self_rank);
+    if (gridDim.x == 1) {
+      st_release_sys_u64(cell, epoch);
+    } else {
+      SYMM_DEVICE_ASSERT(peer_done_counter != nullptr, "Multi-CTA complete_target_and_notify requires non-null peer_done_counter");
+      const uint32_t prev = atomicAdd(peer_done_counter, 1u);
+      if (prev + 1u == gridDim.x) {
+        fence_acq_rel_sys();
+        *peer_done_counter = 0u;
+        fence_acq_rel_sys();
+        st_release_sys_u64(cell, epoch);
+      }
+    }
+  }
+}
+
 // Single-warp slot release kernel compatible with explicit streams and legacy NULL stream 0:
 // publishes released_from = epoch_val to all remote peers in parallel via st.release.sys.global.u64.
 template <int kBlockThreads = kWarpSize>

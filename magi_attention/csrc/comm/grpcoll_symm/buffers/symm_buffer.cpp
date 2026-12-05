@@ -114,6 +114,7 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
   try {
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(ctx_->device_id()));
     ev_in_ = ctx_->acquire_event();
+    ev_reduce_ready_ = ctx_->acquire_event();
     ev_sent_ = ctx_->acquire_event();
 
     pinned_staging_pool_.reserve(static_cast<size_t>(num_slots_) * 2);
@@ -163,6 +164,7 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
       staging.capacity_bytes = 0;
     }
     ev_sent_.release();
+    ev_reduce_ready_.release();
     ev_in_.release();
     ctx_->detach_buffer(buf_idx_, num_slots_, epoch_);
     throw;
@@ -218,6 +220,7 @@ void SymmBuffer::destroy_impl(bool from_dtor) {
   }
 
   ev_sent_.release();
+  ev_reduce_ready_.release();
   ev_in_.release();
   for (auto& pinned_entry : pinned_staging_pool_) {
     if (!from_dtor && pinned_entry.h2d_done_event.valid() && pinned_entry.h2d_done_event.is_recorded()) {
@@ -929,13 +932,16 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
         input_lse_ptr,
         slot_peer_addrs,
         peer_ws_addrs,
+        plan.send_schedule,
         local_ws->cta_done_counter_ptr(buf_idx_),
+        nullptr,
         kb_d_val,
         buf_idx_,
         s,
         plan.rank,
         remote_notify_mask,
-        e);
+        e,
+        /*per_peer_notify=*/false);
   }
 
   // ---------------------------------------------------------------------------
@@ -1213,20 +1219,16 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   const size_t slot_byte_base = s_idx * slot_stride_bytes_;
   uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
 
+  (void)force_sm_send;
+  SYMM_HOST_ASSERT(!plan.can_use_ce, "SymmBuffer::group_reduce requires per-peer notifying SM/TMA TransferPlan");
+  SYMM_HOST_ASSERT(!plan.reduce_splits.empty() || (plan.remote_wait_ranks.empty() && !plan.has_self_source), "Empty reduce_splits cannot have active incoming sources");
+
   at::cuda::CUDAStream comm_stream = ctx_->comm_stream(buf_idx_);
   at::cuda::CUDAStream reduce_stream = ctx_->reduce_stream();
   cudaStream_t raw_comm_stream = comm_stream.stream();
   cudaStream_t raw_reduce_stream = reduce_stream.stream();
 
-  const bool use_ce = plan.can_use_ce && !force_sm_send;
-  if (use_ce) {
-    const size_t seg_count = plan.ce_segments.size();
-    ce_dsts_.reserve(seg_count);
-    ce_srcs_.reserve(seg_count);
-    ce_sizes_.reserve(seg_count);
-  }
-
-  const size_t tasks_bytes = use_ce ? 0 : full_tasks_bytes;
+  const size_t tasks_bytes = full_tasks_bytes;
   const size_t total_desc_bytes = tasks_bytes + splits_bytes + entries_bytes;
   size_t pinned_idx = 0;
   if (pre_staged_descriptors.has_value()) {
@@ -1334,26 +1336,22 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   }
 
   // ---------------------------------------------------------------------------
-  // Phase E (on comm_stream): Descriptor H2D + Send + Publish data_ready + ev_sent_
+  // Phase E (on comm_stream): Descriptor H2D + Pre-send fence + Per-peer Send
   // ---------------------------------------------------------------------------
   StagedReduceDescriptors staged_descs{};
   if (pre_staged_descriptors.has_value()) {
     const auto* base = static_cast<const uint8_t*>(pre_staged_descriptors->buffer().data_ptr());
-    staged_descs.d_tasks = (!use_ce && full_tasks_bytes > 0) ? reinterpret_cast<const ChunkTask*>(base) : nullptr;
+    staged_descs.d_tasks = full_tasks_bytes > 0 ? reinterpret_cast<const ChunkTask*>(base) : nullptr;
     staged_descs.d_splits = splits_bytes > 0 ? reinterpret_cast<const ReduceSplitDesc*>(base + full_tasks_bytes) : nullptr;
     staged_descs.d_entries = entries_bytes > 0 ? reinterpret_cast<const ReduceSrcEntry*>(base + full_tasks_bytes + splits_bytes) : nullptr;
   } else {
     staged_descs = stage_reduce_descriptors(
-        s,
-        pinned_idx,
-        use_ce ? nullptr : plan.chunk_tasks.data(),
-        tasks_bytes,
-        plan.reduce_splits.data(),
-        splits_bytes,
-        plan.reduce_src_entries.data(),
-        entries_bytes,
-        raw_comm_stream);
+        s, pinned_idx, plan.chunk_tasks.data(), tasks_bytes, plan.reduce_splits.data(), splits_bytes, plan.reduce_src_entries.data(), entries_bytes, raw_comm_stream);
   }
+
+  // Record ev_reduce_ready_ after caller_stream fence, slot credit wait, and descriptor
+  // H2D upload so reduce_stream can launch reduce_owner concurrently with Phase E send.
+  ev_reduce_ready_.record(raw_comm_stream);
 
   LsaPeerAddrs slot_peer_addrs{};
   for (int r = 0; r < plan.world_size; ++r) {
@@ -1366,57 +1364,33 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
     remote_notify_mask |= static_cast<uint8_t>(1u << dst_r);
   }
 
-  if (use_ce) {
-    if (kernel_barrier.has_value()) {
-      c10::cuda::CUDAStreamGuard stream_guard(comm_stream);
-      magi_attn_ext::produce(kernel_barrier);
-    }
+  std::array<const void*, kMaxDataGroups> input_ptrs = {nullptr, nullptr, nullptr};
+  for (int g = 0; g < num_groups; ++g) {
+    input_ptrs[static_cast<size_t>(g)] = inputs[static_cast<size_t>(g)].data_ptr();
+  }
+  const void* input_lse_ptr = is_lse ? input_lse->data_ptr() : nullptr;
+  int* kb_d_val = kernel_barrier.has_value() ? kernel_barrier->view().d_val : nullptr;
 
-    if (!plan.ce_segments.empty()) {
-      const size_t seg_count = plan.ce_segments.size();
-      ce_dsts_.resize(seg_count);
-      ce_srcs_.resize(seg_count);
-      ce_sizes_.resize(seg_count);
-
-      for (size_t i = 0; i < seg_count; ++i) {
-        const CeSegment& seg = plan.ce_segments[i];
-        const uint8_t* src_base =
-            (seg.group_idx < kMaxDataGroups) ? static_cast<const uint8_t*>(inputs[seg.group_idx].data_ptr()) : static_cast<const uint8_t*>(input_lse->data_ptr());
-        ce_srcs_[i] = src_base + seg.src_byte_off;
-        ce_dsts_[i] = reinterpret_cast<void*>(slot_peer_addrs.addr[seg.dst_lsa_rank] + seg.dst_byte_off);
-        ce_sizes_[i] = static_cast<size_t>(seg.nbytes);
-      }
-      copy_engine_push(raw_comm_stream, ce_dsts_.data(), ce_srcs_.data(), ce_sizes_.data(), seg_count);
-    }
-
-    if (!plan.remote_notify_ranks.empty()) {
-      uint64_t* local_epoch_staging = local_ws->epoch_staging_ptr(buf_idx_, s);
-      stream_write_value64(reinterpret_cast<CUstream>(raw_comm_stream), local_epoch_staging, e);
-
-      void* sig_dsts[kMaxLsaRanks];
-      const void* sig_srcs[kMaxLsaRanks];
-      size_t sig_sizes[kMaxLsaRanks];
-      size_t notify_count = 0;
-      for (int dst_step = 0; dst_step < plan.world_size - 1; ++dst_step) {
-        const int dst_r = (plan.rank + 1 + dst_step) % plan.world_size;
-        if ((remote_notify_mask & static_cast<uint8_t>(1u << dst_r)) == 0u) {
-          continue;
-        }
-        sig_dsts[notify_count] = SymmWorkspace::data_ready_epoch_ptr(ctx_->peer_workspace(dst_r), buf_idx_, s, plan.rank);
-        sig_srcs[notify_count] = local_epoch_staging;
-        sig_sizes[notify_count] = sizeof(uint64_t);
-        ++notify_count;
-      }
-      copy_engine_push(raw_comm_stream, sig_dsts, sig_srcs, sig_sizes, notify_count);
-    }
+  if (in_sc == eff_comm_sc) {
+    launch_cast_tma_send(
+        raw_comm_stream,
+        staged_descs.d_tasks,
+        plan.chunk_tasks.size(),
+        input_ptrs,
+        input_lse_ptr,
+        slot_peer_addrs,
+        peer_ws_addrs,
+        plan.send_schedule,
+        local_ws->cta_done_counter_ptr(buf_idx_),
+        local_ws->cta_peer_done_counter_row(buf_idx_),
+        kb_d_val,
+        buf_idx_,
+        s,
+        plan.rank,
+        remote_notify_mask,
+        e,
+        /*per_peer_notify=*/true);
   } else {
-    std::array<const void*, kMaxDataGroups> input_ptrs = {nullptr, nullptr, nullptr};
-    for (int g = 0; g < num_groups; ++g) {
-      input_ptrs[static_cast<size_t>(g)] = inputs[static_cast<size_t>(g)].data_ptr();
-    }
-    const void* input_lse_ptr = is_lse ? input_lse->data_ptr() : nullptr;
-    int* kb_d_val = kernel_barrier.has_value() ? kernel_barrier->view().d_val : nullptr;
-
     launch_reduce_cast_send(
         raw_comm_stream,
         staged_descs.d_tasks,
@@ -1427,48 +1401,24 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
         to_symm_dtype(eff_comm_sc),
         slot_peer_addrs,
         peer_ws_addrs,
+        plan.send_schedule,
         local_ws->cta_done_counter_ptr(buf_idx_),
+        local_ws->cta_peer_done_counter_row(buf_idx_),
         kb_d_val,
         buf_idx_,
         s,
         plan.rank,
         remote_notify_mask,
-        e);
+        e,
+        /*per_peer_notify=*/true);
   }
 
   ev_sent_.record(raw_comm_stream);
 
   // ---------------------------------------------------------------------------
-  // Phase F-I (on reduce_stream): Wait ev_sent_ + WAIT_VALUE_64 + Reduce + Release
+  // Phase F-I (on reduce_stream): Concurrent per-peer Reduce + Release + Join
   // ---------------------------------------------------------------------------
-  ev_sent_.wait(raw_reduce_stream);
-
-  if (!plan.remote_wait_ranks.empty()) {
-    uint64_t* wait_addrs[kMaxLsaRanks];
-    const uint64_t* wait_addrs_const[kMaxLsaRanks];
-    int wait_peers[kMaxLsaRanks];
-    const size_t wait_count = plan.remote_wait_ranks.size();
-    for (size_t i = 0; i < wait_count; ++i) {
-      const int src_r = plan.remote_wait_ranks[i];
-      wait_addrs[i] = local_ws->data_ready_epoch_ptr(buf_idx_, s, src_r);
-      wait_addrs_const[i] = wait_addrs[i];
-      wait_peers[i] = src_r;
-    }
-    if (debug_wait_timeout_ms > 0) {
-      launch_debug_wait(
-          raw_reduce_stream,
-          wait_addrs_const,
-          wait_peers,
-          static_cast<int>(wait_count),
-          plan.rank,
-          buf_idx_,
-          s,
-          "reduce_phase_f_data_ready",
-          e,
-          static_cast<uint64_t>(debug_wait_timeout_ms));
-    }
-    stream_wait_value64_batch(reinterpret_cast<CUstream>(raw_reduce_stream), wait_addrs, wait_count, e);
-  }
+  ev_reduce_ready_.wait(raw_reduce_stream);
 
   if (!plan.reduce_splits.empty()) {
     std::array<void*, kMaxDataGroups> output_ptrs = {nullptr, nullptr, nullptr};
@@ -1484,6 +1434,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
         staged_descs.d_entries,
         plan.reduce_src_entries.size(),
         local_slot_base,
+        local_ws,
         output_ptrs,
         output_lse_ptr,
         num_groups,
@@ -1495,10 +1446,17 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
         to_symm_dtype(eff_comm_sc),
         lse_symm_dtype,
         symm_op,
-        acc_reduce);
+        acc_reduce,
+        buf_idx_,
+        s,
+        plan.rank,
+        plan.world_size,
+        e,
+        static_cast<uint64_t>(debug_wait_timeout_ms));
   }
 
   release_slot_on_stream(s, e, raw_reduce_stream);
+  ev_sent_.wait(raw_reduce_stream);
 
   done_ev->record(raw_reduce_stream);
   if (!async_op && caller_stream.stream() != raw_reduce_stream) {

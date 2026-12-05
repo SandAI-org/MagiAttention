@@ -83,6 +83,11 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
   // the final CTA resets this counter to 0 before publishing data_ready_epoch.
   SymmCounterCell cta_done_counter[kNumBuffers];
 
+  // Incremented atomically per destination rank by each CTA in per-peer notifying
+  // group_reduce send kernels on comm_stream[b]; reset to 0 by the final CTA for dst
+  // before publishing data_ready_epoch[b][s][self_rank] on dst.
+  SymmCounterCell cta_peer_done_counter[kNumBuffers][kMaxLsaRanks];
+
   static __host__ __device__ __forceinline__ constexpr size_t data_ready_epoch_offset(int buf_idx, int slot_idx, int lsa_rank) noexcept {
     return offsetof(SymmWorkspace, data_ready_epoch) +
         ((static_cast<size_t>(buf_idx) * kMaxSlots + static_cast<size_t>(slot_idx)) * kMaxLsaRanks + static_cast<size_t>(lsa_rank)) * sizeof(SymmSignalCell);
@@ -133,6 +138,14 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
     return cta_done_counter[buf_idx].ptr();
   }
 
+  __host__ __device__ __forceinline__ SymmCounterCell* cta_peer_done_counter_row(int buf_idx) noexcept {
+    return cta_peer_done_counter[buf_idx];
+  }
+
+  __host__ __device__ __forceinline__ const SymmCounterCell* cta_peer_done_counter_row(int buf_idx) const noexcept {
+    return cta_peer_done_counter[buf_idx];
+  }
+
   static __host__ __device__ __forceinline__ uint64_t* data_ready_epoch_ptr(void* ws_base, int buf_idx, int slot_idx, int lsa_rank) noexcept {
     return advance_ptr<uint64_t>(ws_base, static_cast<ptrdiff_t>(data_ready_epoch_offset(buf_idx, slot_idx, lsa_rank)));
   }
@@ -162,5 +175,9 @@ SYMM_STATIC_ASSERT(
     offsetof(SymmWorkspace, cta_done_counter) == offsetof(SymmWorkspace, epoch_staging) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots,
     "cta_done_counter must immediately follow epoch_staging");
 SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, cta_done_counter) % kSymmWorkspaceCellBytes == 0, "cta_done_counter must be 64-byte aligned");
+SYMM_STATIC_ASSERT(
+    offsetof(SymmWorkspace, cta_peer_done_counter) == offsetof(SymmWorkspace, cta_done_counter) + sizeof(SymmCounterCell) * kNumBuffers,
+    "cta_peer_done_counter must immediately follow cta_done_counter");
+SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, cta_peer_done_counter) % kSymmWorkspaceCellBytes == 0, "cta_peer_done_counter must be 64-byte aligned");
 
 } // namespace magi_attn_comm::grpcoll_symm

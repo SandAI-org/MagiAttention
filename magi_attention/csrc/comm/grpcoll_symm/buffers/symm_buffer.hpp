@@ -42,7 +42,7 @@ class SymmBuffer;
 // Opaque handle to immutable [chunk_tasks, reduce_splits, reduce_src_entries]
 // uploaded asynchronously onto the producing SymmBuffer's comm_stream(buf_idx_).
 // Bound to (buffer_instance_id, plan_id) so first-use GPU stream ordering on
-// comm_stream(buf_idx_) (-> ev_sent_ -> reduce_stream) and descriptor layout
+// comm_stream(buf_idx_) (-> ev_reduce_ready_ -> reduce_stream) and descriptor layout
 // integrity are enforced before window sizing or epoch advancement.
 class PreStagedDescriptors {
  public:
@@ -190,10 +190,11 @@ class SymmBuffer {
       int64_t debug_wait_timeout_ms = 0,
       const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt);
 
-  // Executes Phases A-I of dual-stream symmetric group_reduce across comm_stream and
-  // reduce_stream bridged by ev_sent_, returning (outputs, output_lse, done_event). When
-  // pre_staged_descriptors is supplied, it must originate from upload_plan_descriptors(plan)
-  // on this SymmBuffer so comm_stream(buf_idx_) -> ev_sent_ -> reduce_stream orders H2D upload.
+  // Executes pipelined dual-stream symmetric group_reduce across comm_stream and
+  // reduce_stream bridged by ev_reduce_ready_ and ev_sent_, returning (outputs, output_lse,
+  // done_event). When pre_staged_descriptors is supplied, it must originate from
+  // upload_plan_descriptors(plan) on this SymmBuffer so comm_stream(buf_idx_) ->
+  // ev_reduce_ready_ -> reduce_stream orders H2D upload before owner reduction.
   ReduceReturnTuple group_reduce(
       const std::vector<at::Tensor>& inputs,
       const TransferPlan& plan,
@@ -264,6 +265,7 @@ class SymmBuffer {
   bool destroyed_ = true;
 
   PooledCudaEvent ev_in_;
+  PooledCudaEvent ev_reduce_ready_;
   PooledCudaEvent ev_sent_;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};

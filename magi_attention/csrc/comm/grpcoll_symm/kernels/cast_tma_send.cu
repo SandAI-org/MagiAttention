@@ -37,7 +37,9 @@ void ensure_cast_tma_smem_attribute() {
   static std::array<std::once_flag, kMaxTrackedCudaDevices> once_flags{};
   std::call_once(once_flags[static_cast<size_t>(dev)], []() {
     CUDA_RUNTIME_CHECK(
-        cudaFuncSetAttribute(cast_tma_send_kernel<kCastTmaSendThreads>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(CastTmaSmem))));
+        cudaFuncSetAttribute(cast_tma_send_kernel<kCastTmaSendThreads, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(CastTmaSmem))));
+    CUDA_RUNTIME_CHECK(
+        cudaFuncSetAttribute(cast_tma_send_kernel<kCastTmaSendThreads, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(CastTmaSmem))));
   });
 }
 
@@ -51,13 +53,16 @@ void launch_cast_tma_send(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
+    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
+    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
+    bool per_peer_notify,
     int max_ctas) {
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_cast_tma_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
@@ -75,20 +80,41 @@ void launch_cast_tma_send(
     dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
   }
 
-  cast_tma_send_kernel<kCastTmaSendThreads><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
-      d_tasks,
-      num_tasks,
-      dev_input_ptrs,
-      input_lse_ptr,
-      slot_peer_addrs,
-      peer_ws_addrs,
-      cta_done_counter,
-      kernel_barrier_d_val,
-      buf_idx,
-      slot_idx,
-      self_rank,
-      remote_notify_mask,
-      epoch);
+  if (per_peer_notify) {
+    cast_tma_send_kernel<kCastTmaSendThreads, true><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
+        d_tasks,
+        num_tasks,
+        dev_input_ptrs,
+        input_lse_ptr,
+        slot_peer_addrs,
+        peer_ws_addrs,
+        send_schedule,
+        cta_done_counter,
+        cta_peer_done_counters,
+        kernel_barrier_d_val,
+        buf_idx,
+        slot_idx,
+        self_rank,
+        remote_notify_mask,
+        epoch);
+  } else {
+    cast_tma_send_kernel<kCastTmaSendThreads, false><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
+        d_tasks,
+        num_tasks,
+        dev_input_ptrs,
+        input_lse_ptr,
+        slot_peer_addrs,
+        peer_ws_addrs,
+        send_schedule,
+        cta_done_counter,
+        cta_peer_done_counters,
+        kernel_barrier_d_val,
+        buf_idx,
+        slot_idx,
+        self_rank,
+        remote_notify_mask,
+        epoch);
+  }
   CUDA_KERNEL_LAUNCH_CHECK();
 }
 

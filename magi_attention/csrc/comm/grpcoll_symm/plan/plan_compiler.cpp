@@ -410,6 +410,8 @@ TransferPlan compile_group_cast_plan(
 
   // Emit per-destination transfers in rotated peer order (rank + 1 + dst_step) % world_size
   // so concurrent senders target distinct receivers at each step and self-transfers run last.
+  plan.send_schedule.target_task_offsets[0] = 0;
+  plan.send_schedule.num_targets = 0;
   for (int dst_step = 0; dst_step < world_size; ++dst_step) {
     const int dst = (rank + 1 + dst_step) % world_size;
     const auto coalesced = coalesce_token_intervals(send_splits[rank][dst], recv_splits[rank][dst]);
@@ -427,14 +429,7 @@ TransferPlan compile_group_cast_plan(
 
     const auto& dst_layout = cast_layouts[dst];
     if (has_lse) {
-      emit_lse_transfers_for_target(
-          dst,
-          coalesced,
-          dst_layout.lse_offset,
-          lse_row_bytes,
-          /*emit_ce=*/true,
-          plan.ce_segments,
-          plan.chunk_tasks);
+      emit_lse_transfers_for_target(dst, coalesced, dst_layout.lse_offset, lse_row_bytes, /*emit_ce=*/true, plan.ce_segments, plan.chunk_tasks);
     }
     for (int g = 0; g < num_groups; ++g) {
       emit_data_transfers_for_target(
@@ -448,6 +443,10 @@ TransferPlan compile_group_cast_plan(
           plan.ce_segments,
           plan.chunk_tasks);
     }
+    SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "chunk_tasks count overflows uint32_t");
+    const uint32_t target_slot = plan.send_schedule.num_targets++;
+    plan.send_schedule.target_ranks[target_slot] = static_cast<uint8_t>(dst);
+    plan.send_schedule.target_task_offsets[target_slot + 1] = static_cast<uint32_t>(plan.chunk_tasks.size());
   }
   std::sort(plan.remote_notify_ranks.begin(), plan.remote_notify_ranks.end());
 
@@ -674,6 +673,8 @@ TransferPlan compile_group_reduce_plan(
 
   // Emit per-destination staging transfers in rotated peer order (rank + 1 + dst_step) % world_size
   // so concurrent senders target distinct owners at each step and self-staging runs last.
+  plan.send_schedule.target_task_offsets[0] = 0;
+  plan.send_schedule.num_targets = 0;
   for (int dst_step = 0; dst_step < world_size; ++dst_step) {
     const int dst = (rank + 1 + dst_step) % world_size;
     const auto coalesced = coalesce_token_intervals(send_splits[rank][dst], recv_splits[rank][dst]);
@@ -705,6 +706,10 @@ TransferPlan compile_group_reduce_plan(
           plan.ce_segments,
           plan.chunk_tasks);
     }
+    SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "chunk_tasks count overflows uint32_t");
+    const uint32_t target_slot = plan.send_schedule.num_targets++;
+    plan.send_schedule.target_ranks[target_slot] = static_cast<uint8_t>(dst);
+    plan.send_schedule.target_task_offsets[target_slot + 1] = static_cast<uint32_t>(plan.chunk_tasks.size());
   }
   std::sort(plan.remote_notify_ranks.begin(), plan.remote_notify_ranks.end());
 

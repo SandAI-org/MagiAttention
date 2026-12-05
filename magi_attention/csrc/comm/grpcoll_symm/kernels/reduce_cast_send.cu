@@ -35,13 +35,16 @@ void dispatch_reduce_cast_send_typed(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
+    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
+    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
-    uint64_t epoch) {
+    uint64_t epoch,
+    bool per_peer_notify) {
   reduce_cast_send_kernel<SrcT, CommT, kReduceCastSendThreads><<<grid_x, kReduceCastSendThreads, 0, stream>>>(
       d_tasks,
       num_tasks,
@@ -49,13 +52,16 @@ void dispatch_reduce_cast_send_typed(
       input_lse_ptr,
       slot_peer_addrs,
       peer_ws_addrs,
+      send_schedule,
       cta_done_counter,
+      cta_peer_done_counters,
       kernel_barrier_d_val,
       buf_idx,
       slot_idx,
       self_rank,
       remote_notify_mask,
-      epoch);
+      epoch,
+      per_peer_notify);
   CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -70,13 +76,16 @@ void dispatch_reduce_cast_send_comm(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
+    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
+    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
-    uint64_t epoch) {
+    uint64_t epoch,
+    bool per_peer_notify) {
   switch (comm_dtype) {
     case SymmDType::kBFloat16:
       dispatch_reduce_cast_send_typed<SrcT, __nv_bfloat16>(
@@ -88,13 +97,16 @@ void dispatch_reduce_cast_send_comm(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
     case SymmDType::kFloat16:
       dispatch_reduce_cast_send_typed<SrcT, __half>(
@@ -106,13 +118,16 @@ void dispatch_reduce_cast_send_comm(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
     case SymmDType::kFloat32:
       dispatch_reduce_cast_send_typed<SrcT, float>(
@@ -124,13 +139,16 @@ void dispatch_reduce_cast_send_comm(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
     case SymmDType::kFloat64:
       dispatch_reduce_cast_send_typed<SrcT, double>(
@@ -142,13 +160,16 @@ void dispatch_reduce_cast_send_comm(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
   }
   SYMM_HOST_ASSERT(false, "Unsupported comm_dtype in launch_reduce_cast_send");
@@ -166,13 +187,16 @@ void launch_reduce_cast_send(
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
+    const SendTargetSchedule& send_schedule,
     uint32_t* cta_done_counter,
+    SymmCounterCell* cta_peer_done_counters,
     int* kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
     uint64_t epoch,
+    bool per_peer_notify,
     int max_ctas) {
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_reduce_cast_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
@@ -196,13 +220,16 @@ void launch_reduce_cast_send(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
     case SymmDType::kFloat16:
       dispatch_reduce_cast_send_comm<__half>(
@@ -215,13 +242,16 @@ void launch_reduce_cast_send(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
     case SymmDType::kFloat32:
       dispatch_reduce_cast_send_comm<float>(
@@ -234,13 +264,16 @@ void launch_reduce_cast_send(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
     case SymmDType::kFloat64:
       dispatch_reduce_cast_send_comm<double>(
@@ -253,13 +286,16 @@ void launch_reduce_cast_send(
           input_lse_ptr,
           slot_peer_addrs,
           peer_ws_addrs,
+          send_schedule,
           cta_done_counter,
+          cta_peer_done_counters,
           kernel_barrier_d_val,
           buf_idx,
           slot_idx,
           self_rank,
           remote_notify_mask,
-          epoch);
+          epoch,
+          per_peer_notify);
       return;
   }
   SYMM_HOST_ASSERT(false, "Unsupported input_dtype in launch_reduce_cast_send");

@@ -66,7 +66,7 @@ __device__ __forceinline__ bool elect_one_sync() {
 
 __device__ __forceinline__ uint4 ld_global_cs_u4(const uint4* ptr) {
   uint4 ret;
-  asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(ptr));
+  asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(ptr));
   return ret;
 }
 

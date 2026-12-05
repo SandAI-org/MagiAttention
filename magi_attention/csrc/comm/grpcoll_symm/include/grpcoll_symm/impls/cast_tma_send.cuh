@@ -84,9 +84,114 @@ resolve_tma_chunk_task(const ChunkTask& task, const CastInputPtrs& input_ptrs, c
   return ResolvedTmaChunk{src_ptr, dst_ptr, task.nbytes, task.group_idx, is_16b_aligned};
 }
 
+__device__ __forceinline__ void cast_tma_process_task_range(
+    const ChunkTask* __restrict__ tasks,
+    size_t task_begin,
+    size_t task_end,
+    const CastInputPtrs& input_ptrs,
+    const void* __restrict__ input_lse_ptr,
+    const LsaPeerAddrs& slot_peer_addrs,
+    CastTmaSmem* smem,
+    int warp_id,
+    int lane_id,
+    bool is_leader,
+    uint32_t (&parity)[kCastTmaStages]) {
+  const size_t warp_stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(kCastTmaWarps);
+  size_t cur_task_idx = task_begin + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kCastTmaWarps) + static_cast<size_t>(warp_id);
+
+  int stage = 0;
+  int s2g_in_flight = 0;
+  bool prefetched_g2s = false;
+  ResolvedTmaChunk cur{};
+
+  if (cur_task_idx < task_end) {
+    cur = resolve_tma_chunk_task(tasks[cur_task_idx], input_ptrs, input_lse_ptr, slot_peer_addrs);
+    if (cur.is_16b_aligned) {
+      if (is_leader) {
+        mbarrier_arrive_expect_tx(&smem->mbar[warp_id][0], cur.nbytes);
+        cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][0], cur.src_ptr, cur.nbytes, &smem->mbar[warp_id][0]);
+      }
+      __syncwarp();
+      prefetched_g2s = true;
+    }
+  }
+
+  while (cur_task_idx < task_end) {
+    const size_t next_task_idx = cur_task_idx + warp_stride;
+    const bool has_next = (next_task_idx < task_end);
+    ResolvedTmaChunk next{};
+    if (has_next) {
+      next = resolve_tma_chunk_task(tasks[next_task_idx], input_ptrs, input_lse_ptr, slot_peer_addrs);
+    }
+
+    if (cur.is_16b_aligned) {
+      const int next_stage = stage ^ 1;
+      const bool prefetch_next = has_next && next.is_16b_aligned;
+      if (is_leader) {
+        if (!prefetched_g2s) {
+          if (s2g_in_flight > 0) {
+            cp_async_bulk_wait_group_read_0();
+          }
+          mbarrier_arrive_expect_tx(&smem->mbar[warp_id][stage], cur.nbytes);
+          cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][stage], cur.src_ptr, cur.nbytes, &smem->mbar[warp_id][stage]);
+        }
+        mbarrier_wait_parity(&smem->mbar[warp_id][stage], parity[stage]);
+        fence_proxy_async_shared_cta();
+        cp_async_bulk_s2g(cur.dst_ptr, smem->chunk_buf[warp_id][stage], cur.nbytes);
+        cp_async_bulk_commit_group();
+        if (prefetch_next) {
+          if (prefetched_g2s && s2g_in_flight >= 1) {
+            cp_async_bulk_wait_group_read_1();
+          }
+          mbarrier_arrive_expect_tx(&smem->mbar[warp_id][next_stage], next.nbytes);
+          cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][next_stage], next.src_ptr, next.nbytes, &smem->mbar[warp_id][next_stage]);
+        }
+      }
+      __syncwarp();
+      parity[stage] ^= 1u;
+      s2g_in_flight = prefetch_next ? 1 : ((prefetched_g2s ? s2g_in_flight : 0) + 1);
+      stage = next_stage;
+      prefetched_g2s = prefetch_next;
+    } else {
+      SYMM_DEVICE_ASSERT(
+          cur.group_idx == kLseGroupIdx && (cur.nbytes & 0x3u) == 0u &&
+              ((reinterpret_cast<uintptr_t>(cur.src_ptr) | reinterpret_cast<uintptr_t>(cur.dst_ptr)) & 0x3u) == 0u,
+          "Unaligned fallback is reserved for 4-byte-aligned LSE chunks");
+      const auto* src_u32 = static_cast<const uint32_t*>(cur.src_ptr);
+      auto* dst_u32 = static_cast<uint32_t*>(cur.dst_ptr);
+      const uint32_t num_words = cur.nbytes >> 2;
+      for (uint32_t w = static_cast<uint32_t>(lane_id); w < num_words; w += static_cast<uint32_t>(kWarpSize)) {
+        dst_u32[w] = src_u32[w];
+      }
+      if (has_next && next.is_16b_aligned) {
+        if (is_leader) {
+          if (s2g_in_flight > 0) {
+            cp_async_bulk_wait_group_read_0();
+          }
+          mbarrier_arrive_expect_tx(&smem->mbar[warp_id][stage], next.nbytes);
+          cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][stage], next.src_ptr, next.nbytes, &smem->mbar[warp_id][stage]);
+        }
+        s2g_in_flight = 0;
+        prefetched_g2s = true;
+      } else {
+        prefetched_g2s = false;
+      }
+      __syncwarp();
+    }
+
+    cur_task_idx = next_task_idx;
+    cur = next;
+  }
+
+  if (is_leader && s2g_in_flight > 0) {
+    cp_async_bulk_wait_group_read_0();
+  }
+  __syncwarp();
+}
+
 // Launched with gridDim.x >= 1 even when num_tasks == 0 so CTA 0 thread 0 unconditionally
-// arrives at kernel_barrier_d_val at entry and executes send_epilogue at exit.
-template <int kBlockThreads = kCastTmaSendThreads>
+// arrives at kernel_barrier_d_val at entry and executes send_epilogue (or per-peer notify).
+template <int kBlockThreads = kCastTmaSendThreads, bool kPerPeerNotify = false>
 __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     const ChunkTask* __restrict__ tasks,
     size_t num_tasks,
@@ -94,7 +199,9 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     const void* __restrict__ input_lse_ptr,
     const __grid_constant__ LsaPeerAddrs slot_peer_addrs,
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
+    const __grid_constant__ SendTargetSchedule send_schedule,
     uint32_t* __restrict__ cta_done_counter,
+    SymmCounterCell* __restrict__ cta_peer_done_counters,
     int* __restrict__ kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
@@ -123,96 +230,22 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     }
     __syncwarp();
 
-    const size_t warp_stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(kCastTmaWarps);
-    size_t cur_task_idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kCastTmaWarps) + static_cast<size_t>(warp_id);
-
     uint32_t parity[kCastTmaStages] = {0u, 0u};
-    int stage = 0;
-    int s2g_in_flight = 0;
-    bool prefetched_g2s = false;
-    ResolvedTmaChunk cur{};
 
-    if (cur_task_idx < num_tasks) {
-      cur = resolve_tma_chunk_task(tasks[cur_task_idx], input_ptrs, input_lse_ptr, slot_peer_addrs);
-      if (cur.is_16b_aligned) {
-        if (is_leader) {
-          mbarrier_arrive_expect_tx(&smem->mbar[warp_id][0], cur.nbytes);
-          cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][0], cur.src_ptr, cur.nbytes, &smem->mbar[warp_id][0]);
-        }
-        __syncwarp();
-        prefetched_g2s = true;
+    if constexpr (kPerPeerNotify) {
+      for (uint32_t t = 0; t < send_schedule.num_targets; ++t) {
+        const size_t task_begin = static_cast<size_t>(send_schedule.target_task_offsets[t]);
+        const size_t task_end = static_cast<size_t>(send_schedule.target_task_offsets[t + 1]);
+        const int dst_rank = static_cast<int>(send_schedule.target_ranks[t]);
+        cast_tma_process_task_range(tasks, task_begin, task_end, input_ptrs, input_lse_ptr, slot_peer_addrs, smem, warp_id, lane_id, is_leader, parity);
+        uint32_t* peer_counter = cta_peer_done_counters != nullptr ? cta_peer_done_counters[dst_rank].ptr() : nullptr;
+        complete_target_and_notify(peer_ws_addrs, peer_counter, buf_idx, slot_idx, self_rank, dst_rank, epoch);
       }
-    }
-
-    while (cur_task_idx < num_tasks) {
-      const size_t next_task_idx = cur_task_idx + warp_stride;
-      const bool has_next = (next_task_idx < num_tasks);
-      ResolvedTmaChunk next{};
-      if (has_next) {
-        next = resolve_tma_chunk_task(tasks[next_task_idx], input_ptrs, input_lse_ptr, slot_peer_addrs);
-      }
-
-      if (cur.is_16b_aligned) {
-        const int next_stage = stage ^ 1;
-        const bool prefetch_next = has_next && next.is_16b_aligned;
-        if (is_leader) {
-          if (!prefetched_g2s) {
-            if (s2g_in_flight > 0) {
-              cp_async_bulk_wait_group_read_0();
-            }
-            mbarrier_arrive_expect_tx(&smem->mbar[warp_id][stage], cur.nbytes);
-            cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][stage], cur.src_ptr, cur.nbytes, &smem->mbar[warp_id][stage]);
-          }
-          mbarrier_wait_parity(&smem->mbar[warp_id][stage], parity[stage]);
-          fence_proxy_async_shared_cta();
-          cp_async_bulk_s2g(cur.dst_ptr, smem->chunk_buf[warp_id][stage], cur.nbytes);
-          cp_async_bulk_commit_group();
-          if (prefetch_next) {
-            if (prefetched_g2s && s2g_in_flight >= 1) {
-              cp_async_bulk_wait_group_read_1();
-            }
-            mbarrier_arrive_expect_tx(&smem->mbar[warp_id][next_stage], next.nbytes);
-            cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][next_stage], next.src_ptr, next.nbytes, &smem->mbar[warp_id][next_stage]);
-          }
-        }
-        __syncwarp();
-        parity[stage] ^= 1u;
-        s2g_in_flight = prefetch_next ? 1 : ((prefetched_g2s ? s2g_in_flight : 0) + 1);
-        stage = next_stage;
-        prefetched_g2s = prefetch_next;
-      } else {
-        SYMM_DEVICE_ASSERT(
-            cur.group_idx == kLseGroupIdx && (cur.nbytes & 0x3u) == 0u &&
-                ((reinterpret_cast<uintptr_t>(cur.src_ptr) | reinterpret_cast<uintptr_t>(cur.dst_ptr)) & 0x3u) == 0u,
-            "Unaligned fallback is reserved for 4-byte-aligned LSE chunks");
-        const auto* src_u32 = static_cast<const uint32_t*>(cur.src_ptr);
-        auto* dst_u32 = static_cast<uint32_t*>(cur.dst_ptr);
-        const uint32_t num_words = cur.nbytes >> 2;
-        for (uint32_t w = static_cast<uint32_t>(lane_id); w < num_words; w += static_cast<uint32_t>(kWarpSize)) {
-          dst_u32[w] = src_u32[w];
-        }
-        if (has_next && next.is_16b_aligned) {
-          if (is_leader) {
-            if (s2g_in_flight > 0) {
-              cp_async_bulk_wait_group_read_0();
-            }
-            mbarrier_arrive_expect_tx(&smem->mbar[warp_id][stage], next.nbytes);
-            cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][stage], next.src_ptr, next.nbytes, &smem->mbar[warp_id][stage]);
-          }
-          s2g_in_flight = 0;
-          prefetched_g2s = true;
-        } else {
-          prefetched_g2s = false;
-        }
-        __syncwarp();
-      }
-
-      cur_task_idx = next_task_idx;
-      cur = next;
+    } else {
+      cast_tma_process_task_range(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs, smem, warp_id, lane_id, is_leader, parity);
     }
 
     if (is_leader) {
-      cp_async_bulk_wait_group_read_0();
 #pragma unroll
       for (int st = 0; st < kCastTmaStages; ++st) {
         mbarrier_inval(&smem->mbar[warp_id][st]);
@@ -221,7 +254,9 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     __syncwarp();
   }
 
-  send_epilogue(peer_ws_addrs, cta_done_counter, buf_idx, slot_idx, self_rank, remote_notify_mask, epoch);
+  if constexpr (!kPerPeerNotify) {
+    send_epilogue(peer_ws_addrs, cta_done_counter, buf_idx, slot_idx, self_rank, remote_notify_mask, epoch);
+  }
 }
 
 #endif // __CUDACC__

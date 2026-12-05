@@ -105,6 +105,14 @@ struct alignas(16) AlignedVec {
     }
   }
 
+  __device__ __forceinline__ void load_cs(const T* ptr) {
+    const auto* src_u4 = reinterpret_cast<const uint4*>(ptr);
+#pragma unroll
+    for (int i = 0; i < kNumUint4; ++i) {
+      data.words[i] = ld_global_cs_u4(&src_u4[i]);
+    }
+  }
+
   __device__ __forceinline__ void store(T* ptr) const {
     auto* dst_u4 = reinterpret_cast<uint4*>(ptr);
 #pragma unroll
@@ -143,90 +151,117 @@ __device__ __forceinline__ void convert_aligned_vec(AlignedVec<CommT, kVec>& dst
   }
 }
 
+template <typename SrcT, typename CommT, int kBlockThreads>
+__device__ __forceinline__ void reduce_cast_process_task_range(
+    const ChunkTask* __restrict__ tasks,
+    size_t task_begin,
+    size_t task_end,
+    const ReduceSendInputPtrs& input_ptrs,
+    const void* __restrict__ input_lse_ptr,
+    const LsaPeerAddrs& slot_peer_addrs) {
+  constexpr size_t kMinElemBytes = sizeof(SrcT) < sizeof(CommT) ? sizeof(SrcT) : sizeof(CommT);
+  constexpr int kVec = static_cast<int>(kDataUnitBytes / kMinElemBytes);
+
+  for (size_t task_idx = task_begin + static_cast<size_t>(blockIdx.x); task_idx < task_end; task_idx += static_cast<size_t>(gridDim.x)) {
+    const ChunkTask task = tasks[task_idx];
+    SYMM_DEVICE_ASSERT(task.nbytes > 0 && task.nbytes <= kMaxTmaChunkBytes, "Invalid ChunkTask nbytes=%u", task.nbytes);
+    SYMM_DEVICE_ASSERT(
+        task.dst_lsa_rank < kMaxLsaRanks && slot_peer_addrs.addr[task.dst_lsa_rank] != 0, "Invalid dst_lsa_rank=%u", static_cast<unsigned>(task.dst_lsa_rank));
+
+    void* dst_raw = reinterpret_cast<void*>(slot_peer_addrs.addr[task.dst_lsa_rank] + task.dst_byte_offset());
+
+    if (task.group_idx == kLseGroupIdx) {
+      SYMM_DEVICE_ASSERT(input_lse_ptr != nullptr, "Null input_lse_ptr for LSE ChunkTask");
+      const void* src_raw = static_cast<const uint8_t*>(input_lse_ptr) + task.src_byte_offset();
+      const bool is_16b_aligned = ((reinterpret_cast<uintptr_t>(src_raw) | reinterpret_cast<uintptr_t>(dst_raw) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u;
+      if (is_16b_aligned) {
+        const auto* src_u4 = static_cast<const uint4*>(src_raw);
+        auto* dst_u4 = static_cast<uint4*>(dst_raw);
+        const uint32_t num_u4 = task.nbytes >> 4;
+        for (uint32_t idx = threadIdx.x; idx < num_u4; idx += static_cast<uint32_t>(kBlockThreads)) {
+          dst_u4[idx] = ld_global_cs_u4(&src_u4[idx]);
+        }
+      } else {
+        SYMM_DEVICE_ASSERT(
+            (task.nbytes & 0x3u) == 0u && ((reinterpret_cast<uintptr_t>(src_raw) | reinterpret_cast<uintptr_t>(dst_raw)) & 0x3u) == 0u,
+            "Unaligned LSE ChunkTask requires 4-byte alignment");
+        const auto* src_u32 = static_cast<const uint32_t*>(src_raw);
+        auto* dst_u32 = static_cast<uint32_t*>(dst_raw);
+        const uint32_t num_words = task.nbytes >> 2;
+        for (uint32_t w = threadIdx.x; w < num_words; w += static_cast<uint32_t>(kBlockThreads)) {
+          dst_u32[w] = src_u32[w];
+        }
+      }
+    } else {
+      SYMM_DEVICE_ASSERT(task.group_idx < kMaxDataGroups, "Invalid ChunkTask group_idx=%u", static_cast<unsigned>(task.group_idx));
+      const auto* src_base = static_cast<const uint8_t*>(input_ptrs.ptr[task.group_idx]);
+      SYMM_DEVICE_ASSERT(src_base != nullptr, "Null data input_ptr for group %u", static_cast<unsigned>(task.group_idx));
+      const void* src_raw = src_base + task.src_byte_offset();
+
+      SYMM_DEVICE_ASSERT(
+          ((reinterpret_cast<uintptr_t>(src_raw) | reinterpret_cast<uintptr_t>(dst_raw) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u,
+          "Data ChunkTask requires 16-byte alignment on src, dst, and nbytes");
+      const size_t num_elems = static_cast<size_t>(task.nbytes) / sizeof(CommT);
+      SYMM_DEVICE_ASSERT(
+          (num_elems % static_cast<size_t>(kVec)) == 0, "Data ChunkTask num_elems=%llu not divisible by kVec=%d", static_cast<unsigned long long>(num_elems), kVec);
+
+      const auto* src_typed = static_cast<const SrcT*>(src_raw);
+      auto* dst_typed = static_cast<CommT*>(dst_raw);
+      const size_t num_vecs = num_elems / static_cast<size_t>(kVec);
+
+      for (size_t v = static_cast<size_t>(threadIdx.x); v < num_vecs; v += static_cast<size_t>(kBlockThreads)) {
+        const size_t elem_off = v * static_cast<size_t>(kVec);
+        AlignedVec<SrcT, kVec> src_vec;
+        AlignedVec<CommT, kVec> dst_vec;
+        src_vec.load_cs(src_typed + elem_off);
+        convert_aligned_vec<SrcT, CommT, kVec>(dst_vec, src_vec);
+        dst_vec.store(dst_typed + elem_off);
+      }
+    }
+  }
+}
+
 // Launched with gridDim.x >= 1 even when num_tasks == 0 so CTA 0 thread 0 unconditionally
-// arrives at kernel_barrier_d_val at entry and executes send_epilogue at exit.
+// arrives at kernel_barrier_d_val at entry and executes per-peer notify or send_epilogue.
 template <typename SrcT, typename CommT, int kBlockThreads = kReduceCastSendThreads>
 __global__ __launch_bounds__(kBlockThreads) void reduce_cast_send_kernel(
     const ChunkTask* __restrict__ tasks,
     size_t num_tasks,
-    ReduceSendInputPtrs input_ptrs,
+    const __grid_constant__ ReduceSendInputPtrs input_ptrs,
     const void* __restrict__ input_lse_ptr,
-    LsaPeerAddrs slot_peer_addrs,
-    LsaPeerAddrs peer_ws_addrs,
+    const __grid_constant__ LsaPeerAddrs slot_peer_addrs,
+    const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
+    const __grid_constant__ SendTargetSchedule send_schedule,
     uint32_t* __restrict__ cta_done_counter,
+    SymmCounterCell* __restrict__ cta_peer_done_counters,
     int* __restrict__ kernel_barrier_d_val,
     int buf_idx,
     int slot_idx,
     int self_rank,
     uint8_t remote_notify_mask,
-    uint64_t epoch) {
+    uint64_t epoch,
+    bool per_peer_notify) {
   kernel_barrier_arrive(kernel_barrier_d_val);
 
   if (num_tasks > 0) {
     SYMM_DEVICE_ASSERT(tasks != nullptr, "tasks must not be null when num_tasks > 0");
-    constexpr size_t kMinElemBytes = sizeof(SrcT) < sizeof(CommT) ? sizeof(SrcT) : sizeof(CommT);
-    constexpr int kVec = static_cast<int>(kDataUnitBytes / kMinElemBytes);
-
-    for (size_t task_idx = static_cast<size_t>(blockIdx.x); task_idx < num_tasks; task_idx += static_cast<size_t>(gridDim.x)) {
-      const ChunkTask task = tasks[task_idx];
-      SYMM_DEVICE_ASSERT(task.nbytes > 0 && task.nbytes <= kMaxTmaChunkBytes, "Invalid ChunkTask nbytes=%u", task.nbytes);
-      SYMM_DEVICE_ASSERT(
-          task.dst_lsa_rank < kMaxLsaRanks && slot_peer_addrs.addr[task.dst_lsa_rank] != 0, "Invalid dst_lsa_rank=%u", static_cast<unsigned>(task.dst_lsa_rank));
-
-      void* dst_raw = reinterpret_cast<void*>(slot_peer_addrs.addr[task.dst_lsa_rank] + task.dst_byte_offset());
-
-      if (task.group_idx == kLseGroupIdx) {
-        SYMM_DEVICE_ASSERT(input_lse_ptr != nullptr, "Null input_lse_ptr for LSE ChunkTask");
-        const void* src_raw = static_cast<const uint8_t*>(input_lse_ptr) + task.src_byte_offset();
-        const bool is_16b_aligned = ((reinterpret_cast<uintptr_t>(src_raw) | reinterpret_cast<uintptr_t>(dst_raw) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u;
-        if (is_16b_aligned) {
-          const auto* src_u4 = static_cast<const uint4*>(src_raw);
-          auto* dst_u4 = static_cast<uint4*>(dst_raw);
-          const uint32_t num_u4 = task.nbytes >> 4;
-          for (uint32_t idx = threadIdx.x; idx < num_u4; idx += static_cast<uint32_t>(kBlockThreads)) {
-            dst_u4[idx] = src_u4[idx];
-          }
-        } else {
-          SYMM_DEVICE_ASSERT(
-              (task.nbytes & 0x3u) == 0u && ((reinterpret_cast<uintptr_t>(src_raw) | reinterpret_cast<uintptr_t>(dst_raw)) & 0x3u) == 0u,
-              "Unaligned LSE ChunkTask requires 4-byte alignment");
-          const auto* src_u32 = static_cast<const uint32_t*>(src_raw);
-          auto* dst_u32 = static_cast<uint32_t*>(dst_raw);
-          const uint32_t num_words = task.nbytes >> 2;
-          for (uint32_t w = threadIdx.x; w < num_words; w += static_cast<uint32_t>(kBlockThreads)) {
-            dst_u32[w] = src_u32[w];
-          }
-        }
-      } else {
-        SYMM_DEVICE_ASSERT(task.group_idx < kMaxDataGroups, "Invalid ChunkTask group_idx=%u", static_cast<unsigned>(task.group_idx));
-        const auto* src_base = static_cast<const uint8_t*>(input_ptrs.ptr[task.group_idx]);
-        SYMM_DEVICE_ASSERT(src_base != nullptr, "Null data input_ptr for group %u", static_cast<unsigned>(task.group_idx));
-        const void* src_raw = src_base + task.src_byte_offset();
-
-        SYMM_DEVICE_ASSERT(
-            ((reinterpret_cast<uintptr_t>(src_raw) | reinterpret_cast<uintptr_t>(dst_raw) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u,
-            "Data ChunkTask requires 16-byte alignment on src, dst, and nbytes");
-        const size_t num_elems = static_cast<size_t>(task.nbytes) / sizeof(CommT);
-        SYMM_DEVICE_ASSERT(
-            (num_elems % static_cast<size_t>(kVec)) == 0, "Data ChunkTask num_elems=%llu not divisible by kVec=%d", static_cast<unsigned long long>(num_elems), kVec);
-
-        const auto* src_typed = static_cast<const SrcT*>(src_raw);
-        auto* dst_typed = static_cast<CommT*>(dst_raw);
-        const size_t num_vecs = num_elems / static_cast<size_t>(kVec);
-
-        for (size_t v = static_cast<size_t>(threadIdx.x); v < num_vecs; v += static_cast<size_t>(kBlockThreads)) {
-          const size_t elem_off = v * static_cast<size_t>(kVec);
-          AlignedVec<SrcT, kVec> src_vec;
-          AlignedVec<CommT, kVec> dst_vec;
-          src_vec.load(src_typed + elem_off);
-          convert_aligned_vec<SrcT, CommT, kVec>(dst_vec, src_vec);
-          dst_vec.store(dst_typed + elem_off);
-        }
+    if (per_peer_notify) {
+      for (uint32_t t = 0; t < send_schedule.num_targets; ++t) {
+        const size_t task_begin = static_cast<size_t>(send_schedule.target_task_offsets[t]);
+        const size_t task_end = static_cast<size_t>(send_schedule.target_task_offsets[t + 1]);
+        const int dst_rank = static_cast<int>(send_schedule.target_ranks[t]);
+        reduce_cast_process_task_range<SrcT, CommT, kBlockThreads>(tasks, task_begin, task_end, input_ptrs, input_lse_ptr, slot_peer_addrs);
+        uint32_t* peer_counter = cta_peer_done_counters != nullptr ? cta_peer_done_counters[dst_rank].ptr() : nullptr;
+        complete_target_and_notify(peer_ws_addrs, peer_counter, buf_idx, slot_idx, self_rank, dst_rank, epoch);
       }
+    } else {
+      reduce_cast_process_task_range<SrcT, CommT, kBlockThreads>(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs);
     }
   }
 
-  send_epilogue(peer_ws_addrs, cta_done_counter, buf_idx, slot_idx, self_rank, remote_notify_mask, epoch);
+  if (!per_peer_notify) {
+    send_epilogue(peer_ws_addrs, cta_done_counter, buf_idx, slot_idx, self_rank, remote_notify_mask, epoch);
+  }
 }
 
 #endif // __CUDACC__
