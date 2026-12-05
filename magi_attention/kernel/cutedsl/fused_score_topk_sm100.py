@@ -395,6 +395,7 @@ def fused_score_topk_sm100(
         None,
         None,
     )
+    stream_arg = (None,) if hasattr(GemmSm100, "rotate_batch_last") else ()
     fn(
         a,
         b,
@@ -412,5 +413,5 @@ def fused_score_topk_sm100(
         ),
         sched,
         VarlenArguments(mCuSeqlensM=cu_rows) if panels is not None else None,
-        None,
+        *stream_arg,
     )
