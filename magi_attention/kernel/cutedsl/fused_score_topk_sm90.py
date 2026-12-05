@@ -56,6 +56,7 @@ from .cutedsl_utils import (
     or_if_less,
     or_if_less_s32,
     st_global_b64_if_nonzero,
+    tensor_atomic_add,
 )
 
 
@@ -657,9 +658,7 @@ class _TopKCandidateEpilogue:
             row = row_g[r]
             if qi == 0:
                 if row_valid[r]:
-                    base = cute.arch.atomic_add(
-                        quack_utils.elem_pointer(params.mCount, (row,)), cnt
-                    )
+                    base = tensor_atomic_add(params.mCount, row, cnt)
                     if const_expr(self.records):
                         params.mTileBase[tn * M + row] = base
                         params.mTileCnt[tn * M + row] = cnt
@@ -796,7 +795,7 @@ class _TopKCandidateEpilogue:
                 else:
                     ptr = quack_utils.elem_pointer(params.mCand, (pos,))
                     if m != 0:
-                        cute.arch.store(ptr, packed)
+                        cute.arch.store(ptr.llvm_ptr, packed)
                 rest = rest | (m & (m - 1))
             if const_expr(self.epi_mode == "wordnorest"):
                 rest = Int32(0)

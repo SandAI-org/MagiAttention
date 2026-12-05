@@ -24,7 +24,6 @@ from cuda.bindings import driver as cuda
 from cutlass import Boolean, Float32, Int32, Int64, const_expr
 from cutlass.cutlass_dsl import JitCompiledFunction
 from quack.compile_utils import make_fake_tensor
-from quack.utils import elem_pointer
 
 from magi_attention.utils.arch import get_num_sms
 
@@ -34,6 +33,7 @@ from .cutedsl_utils import (
     div_u32,
     f32_to_bits,
     shift_right_u32,
+    tensor_atomic_add,
     u32_gt,
 )
 
@@ -171,9 +171,7 @@ def _radix_round(
                 ) & (u[i] != 0)
             if m:
                 d = shift_right_u32(u[i], sh) & 0xFF
-                cute.arch.atomic_add(
-                    elem_pointer(s_hist, (warp % HCOPIES) * RADIX + d), Int32(1)
-                )
+                tensor_atomic_add(s_hist, (warp % HCOPIES) * RADIX + d, Int32(1))
     cute.arch.barrier()
     return _radix_pick(s_hist, s_warp, s_sel, rk, prefix, ps, lane, warp, tidx)
 
@@ -442,9 +440,7 @@ class CandidateTopK:
                         mFlag[output_row] = Int32(0)
                     else:
                         mFlag[output_row] = Int32(1)
-                        slot = cute.arch.atomic_add(
-                            elem_pointer(mSlot, Int32(0)), Int32(1)
-                        )
+                        slot = tensor_atomic_add(mSlot, Int32(0), Int32(1))
                         mRowSlot[output_row] = slot
                         if slot < queue_capacity:
                             mSlotRow[slot] = output_row
@@ -824,12 +820,9 @@ class QueuedRowTopK:
                             prefix, sh + 8
                         )
                     if m:
-                        cute.arch.atomic_add(
-                            elem_pointer(
-                                s_hist,
-                                (warp % HCOPIES) * RADIX
-                                + (shift_right_u32(u, sh) & 0xFF),
-                            ),
+                        tensor_atomic_add(
+                            s_hist,
+                            (warp % HCOPIES) * RADIX + (shift_right_u32(u, sh) & 0xFF),
                             Int32(1),
                         )
                     c = c + THREADS

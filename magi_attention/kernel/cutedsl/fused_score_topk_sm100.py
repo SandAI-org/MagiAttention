@@ -24,6 +24,7 @@ import torch
 from cutlass import Float16, Float32, Int32, Int64
 from cutlass._mlir import ir as mlir
 from cutlass.cutlass_dsl import JitCompiledFunction
+from quack import layout_utils
 from quack.compile_utils import make_fake_tensor
 from quack.cute_dsl_utils import (
     ParamsBase,
@@ -38,10 +39,15 @@ from quack.gemm_tvm_ffi_utils import (
     make_fake_varlen_args,
     make_scheduler_args,
 )
-from quack.utils import elem_pointer
+from quack.rounding import RoundingMode
 from quack.varlen_utils import VarlenArguments, VarlenManager
 
-from .cutedsl_utils import count_trailing_zeros, f32_to_bits, or_if_less
+from .cutedsl_utils import (
+    count_trailing_zeros,
+    f32_to_bits,
+    or_if_less,
+    tensor_atomic_add,
+)
 
 
 @mlir_namedtuple
@@ -56,6 +62,11 @@ class TopKCandidateArgs(NamedTuple):
     n: Int32
     cap: Int32
     panels: Optional[cute.Tensor] = None
+
+    @property
+    def mAuxOut(self) -> None:
+        # QuACK 0.4 checks this field when scheduling a varlen custom epilogue.
+        return None
 
 
 @dataclass
@@ -85,6 +96,7 @@ class FusedScoreTopKSm100(GemmSm100):
 
     EpilogueArguments = TopKCandidateArgs
     EpilogueParams = TopKCandidateParams
+    rounding_mode = RoundingMode.RN
 
     def _setup_attributes(
         self, epi_args: TopKCandidateArgs, varlen: VarlenArguments | None
@@ -145,34 +157,38 @@ class FusedScoreTopKSm100(GemmSm100):
         barrier: cutlass.pipeline.NamedBarrier,
         tidx: Int32,
         layout: cute.Layout | None = None,
-    ) -> tuple[cute.Tensor, cute.Tensor]:
-        """Pass the score and mask tiles to each epilogue iteration."""
-        return smem["scores"], smem["masks"]
+    ) -> tuple:
+        """Pass the shared tiles and copy layout to each epilogue iteration."""
+        return smem["scores"], smem["masks"], epi_tile, t2r, r2s, tile_coord, tidx
 
-    @cute.jit
-    def epi_end_loop(
+    def epi_begin_loop(
         self,
         p: TopKCandidateParams,
-        tensors: tuple[cute.Tensor, cute.Tensor],
+        tensors: tuple,
         epi_coord: cute.Coord,
-        acc: cute.Tensor,
-        epi_tile: cute.Tile,
-        t2r: cute.TiledCopy,
-        r2s: cute.TiledCopy,
-        tile_coord: cute.Coord,
-        varlen: VarlenManager,
-        tidx: Int32,
-    ) -> None:
-        """Emit the tile's qualifying scores in column order within each row."""
+    ) -> tuple:
+        sm, masksm, epi_tile, t2r, r2s, tile_coord, tidx = tensors
         bm, bn = self.cta_tile_shape_mnk[:2]
-        assert bm == 128 and cute.size(acc) == 128
         coords = t2r.get_slice(tidx).partition_D(
             cute.flat_divide(cute.make_identity_tensor((bm, bn)), epi_tile)
         )
         coords = r2s.retile(coords[None, None, None, epi_coord[0], epi_coord[1]])
-        sm, masksm = tensors
         row0 = coords[0][0]
         col0 = tile_coord[1] * bn + coords[0][1]
+        return sm, masksm, row0, col0, tile_coord, tidx
+
+    @cute.jit
+    def epi_visit_subtile(
+        self,
+        p: TopKCandidateParams,
+        tensors: tuple,
+        acc: cute.Tensor,
+        c: cute.Tensor | None,
+    ) -> tuple:
+        """Emit the tile's qualifying scores in column order within each row."""
+        bm = self.cta_tile_shape_mnk[0]
+        assert bm == 128 and cute.size(acc) == 128
+        sm, masksm, row0, col0, tile_coord, tidx = tensors
         col_base = Int32(0)
         m, n = p.m, p.n
         bitmap_base, bitmap_width = Int32(0), Int32(0)
@@ -250,7 +266,7 @@ class FusedScoreTopKSm100(GemmSm100):
             base = Int32(0)
             if qi == 0:
                 if (batch_row + row < m) & (cnt > 0):
-                    base = cute.arch.atomic_add(elem_pointer(p.count, global_row), cnt)
+                    base = tensor_atomic_add(p.count, global_row, cnt)
             bases.append(base)
         for ir in cutlass.range_constexpr(4):
             row = tidx // 4 + ir * 32
@@ -271,6 +287,7 @@ class FusedScoreTopKSm100(GemmSm100):
                     mask &= mask - 1
                 pre += cute.arch.popc(word)
         self.epilogue_barrier.arrive_and_wait()
+        return ()
 
 
 @lru_cache(None)
@@ -314,8 +331,24 @@ def _compile_fused_score_topk(
         use_clc_persistence=True,
         use_pdl=False,
     )
+    gemm = kernel
+    if not hasattr(GemmSm100, "rotate_batch_last"):
+        # QuACK 0.4 expects batch-last operands at the GEMM entry point.
+        # Adapt the layouts at trace time and keep the caller's tensor ABI.
+        @cute.jit
+        def legacy_gemm(a, b, d, c, epilogue, scheduler, varlen, stream):
+            if cutlass.const_expr(batched):
+                b = layout_utils.select(b, [1, 2, 0])
+                if cutlass.const_expr(not ragged):
+                    a = layout_utils.select(a, [1, 2, 0])
+            elif cutlass.const_expr(not ragged):
+                a = layout_utils.expand(a, 2, 1)
+                b = layout_utils.expand(b, 2, 1)
+            kernel(a, b, d, c, epilogue, scheduler, varlen, stream)
+
+        gemm = legacy_gemm
     return cute.compile(
-        kernel,
+        gemm,
         matrix(batched and not ragged),
         matrix(batched),
         None,
