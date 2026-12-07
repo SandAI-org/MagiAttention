@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import Any, overload
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 import torch.distributed as dist
@@ -26,6 +26,9 @@ from magi_attention.utils import nvtx, wrap_to_list
 from ._handle import GrpCollHandle, GrpCollSymmHandle
 from ._mgr import grpcoll_buffer_mgr
 from ._symm_buffer import GrpCollSymmCastResult, SymmGrpCollBuffer
+
+if TYPE_CHECKING:
+    from magi_attention.magi_attn_ext import KernelBarrier
 
 __all__ = [
     "symm_group_cast_impl",
@@ -284,6 +287,10 @@ def symm_group_reduce_impl(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    buffer_name: str | GrpCollBufferName = GrpCollBufferName.GroupReduceDefault,
+    kernel_barrier: KernelBarrier | None = None,
+    deterministic: bool = False,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
@@ -304,6 +311,10 @@ def symm_group_reduce_impl(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    buffer_name: str | GrpCollBufferName = GrpCollBufferName.GroupReduceDefault,
+    kernel_barrier: KernelBarrier | None = None,
+    deterministic: bool = False,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
@@ -324,6 +335,10 @@ def symm_group_reduce_impl(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    buffer_name: str | GrpCollBufferName = GrpCollBufferName.GroupReduceDefault,
+    kernel_barrier: KernelBarrier | None = None,
+    deterministic: bool = False,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Intra-node NCCL symmetric-memory dual-stream ``group_reduce`` implementation."""
@@ -340,17 +355,15 @@ def symm_group_reduce_impl(
             "Tensor routing metadata and t2r_idx are not supported"
         )
 
-    raw_buffer_name = kwargs.pop("buffer_name", GrpCollBufferName.GroupReduceDefault)
-    buffer_name = (
+    resolved_buffer_name: str | GrpCollBufferName = (
         GrpCollBufferName.GroupReduceDefault
-        if raw_buffer_name == "default"
-        else raw_buffer_name
+        if buffer_name == "default"
+        else buffer_name
     )
-    kernel_barrier = kwargs.pop("kernel_barrier", None)
     force_sm_send = bool(kwargs.pop("force_sm_send", False))
     output_seqlen_arg: int | None = kwargs.pop("output_seqlen", None)
     split_alignment: int = int(kwargs.pop("split_alignment", 1))
-    deterministic = bool(kwargs.pop("deterministic", False))
+    eff_deterministic = bool(deterministic)
     defer_epilogue_arg: bool | None = kwargs.pop("defer_epilogue", None)
     kwargs.pop("native_group_reduce_meta_dict", None)
     kwargs.pop("internode_output_seqlen", None)
@@ -415,7 +428,7 @@ def symm_group_reduce_impl(
 
     if isinstance(cached_handle, GrpCollSymmHandle):
         symm_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-            group, buffer_name
+            group, resolved_buffer_name
         )
         (
             actual_input_seqlen,
@@ -460,7 +473,7 @@ def symm_group_reduce_impl(
             )
 
         actual_output_seqlen = sum(out_splits)
-        symm_buf = grpcoll_buffer_mgr.get_symm_buffer(group, buffer_name)
+        symm_buf = grpcoll_buffer_mgr.get_symm_buffer(group, resolved_buffer_name)
         ws = symm_buf.world_size
         local_meta = (out_splits, in_splits, src_idx_list, dst_idx_list)
         if ws == 1:
@@ -527,7 +540,7 @@ def symm_group_reduce_impl(
         async_op=async_op,
         force_sm_send=force_sm_send,
         kernel_barrier=kernel_barrier,
-        deterministic=deterministic,
+        deterministic=eff_deterministic,
         defer_epilogue=defer_epilogue_arg,
     )
 

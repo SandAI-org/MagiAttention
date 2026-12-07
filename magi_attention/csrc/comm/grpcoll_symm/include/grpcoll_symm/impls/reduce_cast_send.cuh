@@ -173,6 +173,18 @@ __device__ __forceinline__ void reduce_cast_process_task_range(
 
     void* dst_raw = reinterpret_cast<void*>(slot_peer_addrs.addr[task.dst_lsa_rank] + task.dst_byte_offset());
 
+    if ((task.flags & kChunkTaskFlagZeroFill) != 0u) {
+      SYMM_DEVICE_ASSERT(
+          ((reinterpret_cast<uintptr_t>(dst_raw) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u,
+          "Zero-fill ChunkTask requires 16-byte alignment on dst and nbytes");
+      auto* dst_u4 = static_cast<uint4*>(dst_raw);
+      const uint32_t num_u4 = task.nbytes >> 4;
+      for (uint32_t idx = threadIdx.x; idx < num_u4; idx += static_cast<uint32_t>(kBlockThreads)) {
+        dst_u4[idx] = uint4{0u, 0u, 0u, 0u};
+      }
+      continue;
+    }
+
     if (task.group_idx == kLseGroupIdx) {
       SYMM_DEVICE_ASSERT(input_lse_ptr != nullptr, "Null input_lse_ptr for LSE ChunkTask");
       const void* src_raw = static_cast<const uint8_t*>(input_lse_ptr) + task.src_byte_offset();

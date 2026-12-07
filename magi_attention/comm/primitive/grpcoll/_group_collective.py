@@ -186,6 +186,11 @@ def group_cast(
             Defaults to ``None``.
         kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
             communication launch. Defaults to ``None``.
+        deterministic (bool): when ``True``, enforces rank-ordered bitwise-deterministic accumulation.
+            When ``False`` (and neither ``torch.are_deterministic_algorithms_enabled()`` nor
+            ``MAGI_ATTENTION_DETERMINISTIC_MODE=1`` is active), backends may use non-deterministic
+            in-fabric or atomic hardware reduction such as NVSwitch ``multimem.ld_reduce`` for
+            ``reduce_op="sum"``. Defaults to ``False``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -316,6 +321,7 @@ def group_reduce(
     zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
+    deterministic: bool = False,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
@@ -341,6 +347,7 @@ def group_reduce(
     zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
+    deterministic: bool = False,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
@@ -366,6 +373,7 @@ def group_reduce(
     zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
+    deterministic: bool = False,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Group reduce interface
@@ -460,6 +468,11 @@ def group_reduce(
             Defaults to ``None``.
         kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
             communication launch. Defaults to ``None``.
+        deterministic (bool): when ``True``, enforces rank-ordered bitwise-deterministic accumulation.
+            When ``False`` (and neither ``torch.are_deterministic_algorithms_enabled()`` nor
+            ``MAGI_ATTENTION_DETERMINISTIC_MODE=1`` is active), backends may use non-deterministic
+            in-fabric or atomic hardware reduction such as NVSwitch ``multimem.ld_reduce`` for
+            ``reduce_op="sum"``. Defaults to ``False``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -491,6 +504,7 @@ def group_reduce(
             output_lse=output_lse,
             buffer_name=buffer_name,
             kernel_barrier=kernel_barrier,
+            deterministic=deterministic,
             **kwargs,
         )
 
@@ -517,6 +531,7 @@ def group_reduce(
                 output_lse=output_lse,
                 buffer_name=symm_buffer_name,
                 kernel_barrier=kernel_barrier,
+                deterministic=deterministic,
                 **kwargs,
             )
         case NativeGrpCollImpl.V1:
@@ -561,5 +576,6 @@ def group_reduce(
         output_lse=output_lse,
         buffer_name=buffer_name,
         kernel_barrier=kernel_barrier,
+        deterministic=deterministic,
         **kwargs,
     )

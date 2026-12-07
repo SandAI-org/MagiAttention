@@ -40,6 +40,10 @@ constexpr size_t kMaxLseHeads = 128;
 SYMM_STATIC_ASSERT(kMaxDataOffsetBytes == (uint64_t{64} << 30), "Data offset span must equal 64 GiB");
 SYMM_STATIC_ASSERT(kMaxLseOffsetBytes == (uint64_t{16} << 30), "LSE offset span must equal 16 GiB");
 
+// ChunkTask flags bitmask:
+// - kChunkTaskFlagZeroFill: writes 16B-aligned zeros into dst_lsa_rank's slot without reading input_ptrs.
+constexpr uint8_t kChunkTaskFlagZeroFill = 1u << 0;
+
 // 16-byte SM send task descriptor (<= kMaxTmaChunkBytes destination payload per task).
 // Data groups 0..2 address source tensor and destination slot offsets in 16-byte units;
 // LSE group 3 addresses source tensor and destination slot offsets in 4-byte units.
@@ -142,5 +146,43 @@ struct alignas(16) LsaPeerAddrs {
 
 SYMM_STATIC_ASSERT(sizeof(LsaPeerAddrs) == 64 && alignof(LsaPeerAddrs) == 16, "LsaPeerAddrs must be 64 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<LsaPeerAddrs>&& std::is_trivially_copyable_v<LsaPeerAddrs>, "LsaPeerAddrs must be standard-layout and trivially copyable");
+
+enum class MultimemSplitMode : uint32_t {
+  kMultimem = 0u,
+  kUnicast = 1u,
+  kZeroSource = 2u,
+};
+
+// 30-bit 16-byte unit offset span (2^30 * 16 B = 16 GiB for group 0 base within a single slot).
+constexpr uint32_t kMaxMultimemStagingOffset16 = 0x3FFFFFFFu;
+
+// 16-byte owner reduction descriptor for NVSwitch multimem single-hop sum reduction.
+// staging_off16_and_mode packs 30-bit group-0 16-byte offset in [0:29] and 2-bit MultimemSplitMode in [30:31]:
+// - kMultimem   (0): 128-bit multimem.ld_reduce.global.add from mc_slot_base + (staging_off16 + g * mm_group_stride_units) * 16
+// - kUnicast    (1): 128-bit ld.global.cs.v4.u32 from local_slot_base + (staging_off16 + g * uni_group_stride_units) * 16
+// - kZeroSource (2): 0-source uncovered split (writes 0 when !acc_reduce, skipped when acc_reduce)
+struct alignas(16) MultimemReduceSplitDesc {
+  uint32_t sched_token_off;
+  uint32_t out_token_off;
+  uint32_t num_tokens;
+  uint32_t staging_off16_and_mode;
+
+  static __host__ __device__ __forceinline__ constexpr uint32_t pack_offset_and_mode(uint32_t staging_off16, MultimemSplitMode mode) noexcept {
+    return (staging_off16 & kMaxMultimemStagingOffset16) | (static_cast<uint32_t>(mode) << 30);
+  }
+
+  __host__ __device__ __forceinline__ constexpr uint32_t staging_off16() const noexcept {
+    return staging_off16_and_mode & kMaxMultimemStagingOffset16;
+  }
+
+  __host__ __device__ __forceinline__ constexpr MultimemSplitMode mode() const noexcept {
+    return static_cast<MultimemSplitMode>(staging_off16_and_mode >> 30);
+  }
+};
+
+SYMM_STATIC_ASSERT(sizeof(MultimemReduceSplitDesc) == 16 && alignof(MultimemReduceSplitDesc) == 16, "MultimemReduceSplitDesc must be 16 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<MultimemReduceSplitDesc>&& std::is_trivially_copyable_v<MultimemReduceSplitDesc>,
+    "MultimemReduceSplitDesc must be standard-layout and trivially copyable");
 
 } // namespace magi_attn_comm::grpcoll_symm

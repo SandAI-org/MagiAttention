@@ -47,7 +47,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("kDataUnitBytes") = kDataUnitBytes;
   m.attr("kMaxDebugWaitTimeoutMs") = kMaxDebugWaitTimeoutMs;
 
-  py::class_<TransferPlan>(m, "TransferPlan").def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes);
+  py::class_<TransferPlan>(m, "TransferPlan")
+      .def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes)
+      .def_readonly("can_use_multimem", &TransferPlan::can_use_multimem)
+      .def_readonly("mm_can_use_ce", &TransferPlan::mm_can_use_ce)
+      .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
+      .def_readonly("total_mm_tokens", &TransferPlan::total_mm_tokens);
 
   m.def(
       "compile_group_cast_plan",
@@ -151,7 +156,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("is_closed", &SymmContext::is_closed)
       .def_property_readonly("device_id", &SymmContext::device_id)
       .def_property_readonly("group_rank", &SymmContext::group_rank)
-      .def_property_readonly("group_size", &SymmContext::group_size);
+      .def_property_readonly("group_size", &SymmContext::group_size)
+      .def_property_readonly("supports_multimem", &SymmContext::supports_multimem);
 
   py::class_<SymmBuffer, std::shared_ptr<SymmBuffer>>(m, "SymmBuffer")
       .def(py::init<std::shared_ptr<SymmContext>, int, int>(), py::arg("ctx"), py::arg("buf_idx"), py::arg("num_slots"))

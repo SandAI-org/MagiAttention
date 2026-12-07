@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import inspect
 import unittest
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 from unittest import TestCase
 
+from magi_attention.comm.primitive.grpcoll import group_reduce
 from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollSymmHandle,
@@ -551,6 +553,140 @@ class TestGrpCollSymmUnit(TestCase):
                 output_tb=tb,
             )
             self.assertGreaterEqual(plan.max_slot_bytes, toks_per_dst * tb[0])
+
+    def test_compile_group_reduce_plan_multimem_eligibility_and_rank_uniformity(
+        self,
+    ) -> None:
+        det_param = inspect.signature(group_reduce).parameters["deterministic"]
+        self.assertIs(det_param.default, False)
+        self.assertEqual(det_param.kind, inspect.Parameter.KEYWORD_ONLY)
+
+        # 1. ws=1 and LSE plans never enable multimem.
+        ws1_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=1,
+            input_split_sizes_per_rank=[[16]],
+            output_split_sizes_per_rank=[[16]],
+            dst_index_per_rank=[[0]],
+            src_indices_per_rank=[[[0]]],
+            input_tb=[128],
+        )
+        self.assertFalse(ws1_plan.can_use_multimem)
+        self.assertEqual(ws1_plan.total_mm_tokens, 0)
+
+        lse_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=4,
+            input_split_sizes_per_rank=[[16] * 4 for _ in range(4)],
+            output_split_sizes_per_rank=[[16] for _ in range(4)],
+            dst_index_per_rank=[list(range(4)) for _ in range(4)],
+            src_indices_per_rank=[[list(range(4))] for _ in range(4)],
+            input_tb=[128],
+            num_heads=4,
+            lse_elem_bytes=4,
+        )
+        self.assertFalse(lse_plan.can_use_multimem)
+
+        # 2. Pure 1-source all-to-all disables multimem.
+        ws = 8
+        a2a_in = [[64] * (ws - 1) for _ in range(ws)]
+        a2a_dst = [[d for d in range(ws) if d != r] for r in range(ws)]
+        a2a_out = [[64] * (ws - 1) for _ in range(ws)]
+        a2a_src = [[[s] for s in range(ws) if s != r] for r in range(ws)]
+        for r in range(ws):
+            p_a2a = magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=a2a_in,
+                output_split_sizes_per_rank=a2a_out,
+                dst_index_per_rank=a2a_dst,
+                src_indices_per_rank=a2a_src,
+                input_tb=[4096],
+            )
+            self.assertFalse(p_a2a.can_use_multimem)
+            self.assertEqual(p_a2a.total_mm_tokens, 0)
+
+        # 3. 8-way symmetric fanin (64 MiB/peer) and 7->1 single-owner fanin (64 MiB):
+        #    verify rank-uniformity of can_use_multimem and mm_defer_prefer_unicast_ce across all 8 ranks.
+        toks_64m = (64 * 1024 * 1024) // 4096
+        sym_in = [[toks_64m] * (ws - 1) for _ in range(ws)]
+        sym_dst = [[d for d in range(ws) if d != r] for r in range(ws)]
+        sym_out = [[toks_64m] for _ in range(ws)]
+        sym_src = [[[s for s in range(ws) if s != r]] for r in range(ws)]
+        sym_plans = [
+            magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=sym_in,
+                output_split_sizes_per_rank=sym_out,
+                dst_index_per_rank=sym_dst,
+                src_indices_per_rank=sym_src,
+                input_tb=[4096],
+            )
+            for r in range(ws)
+        ]
+        for r, p in enumerate(sym_plans):
+            self.assertTrue(p.can_use_multimem, msg=f"rank={r}")
+            self.assertTrue(p.mm_can_use_ce, msg=f"rank={r}")
+            self.assertTrue(p.mm_defer_prefer_unicast_ce, msg=f"rank={r}")
+            self.assertEqual(p.total_mm_tokens, ws * toks_64m)
+
+        skew_in = [[] if r == 0 else [toks_64m] for r in range(ws)]
+        skew_dst = [[] if r == 0 else [0] for r in range(ws)]
+        skew_out = [[toks_64m] if r == 0 else [] for r in range(ws)]
+        skew_src = [[list(range(1, ws))] if r == 0 else [] for r in range(ws)]
+        skew_plans = [
+            magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=skew_in,
+                output_split_sizes_per_rank=skew_out,
+                dst_index_per_rank=skew_dst,
+                src_indices_per_rank=skew_src,
+                input_tb=[4096],
+            )
+            for r in range(ws)
+        ]
+        for r, p in enumerate(skew_plans):
+            self.assertTrue(p.can_use_multimem, msg=f"rank={r}")
+            self.assertFalse(p.mm_defer_prefer_unicast_ce, msg=f"rank={r}")
+            self.assertEqual(p.total_mm_tokens, toks_64m)
+
+        # 4. Mixed 0 + 1 + K-source splits and large sparse K=2 density guard on ws=8.
+        mix_out = [[5, 7, 9] if r == 0 else [4] for r in range(ws)]
+        mix_src = [
+            [[], [1], [1, 2, 3]] if r == 0 else [[(r + 1) % ws, (r + 2) % ws]]
+            for r in range(ws)
+        ]
+        mix_in, mix_dst = _build_reduce_sender_from_owner_splits(ws, mix_out, mix_src)
+        for r in range(ws):
+            p_mix = magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=mix_in,
+                output_split_sizes_per_rank=mix_out,
+                dst_index_per_rank=mix_dst,
+                src_indices_per_rank=mix_src,
+                input_tb=[256],
+            )
+            self.assertTrue(p_mix.can_use_multimem)
+            self.assertEqual(p_mix.total_mm_tokens, 9 + (ws - 1) * 4)
+
+        sparse_toks = (8 * 1024 * 1024) // 4096
+        sp_out = [[sparse_toks] for _ in range(ws)]
+        sp_src = [[[r, (r + 1) % ws]] for r in range(ws)]
+        sp_in, sp_dst = _build_reduce_sender_from_owner_splits(ws, sp_out, sp_src)
+        for r in range(ws):
+            p_sp = magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=sp_in,
+                output_split_sizes_per_rank=sp_out,
+                dst_index_per_rank=sp_dst,
+                src_indices_per_rank=sp_src,
+                input_tb=[4096],
+            )
+            self.assertFalse(p_sp.can_use_multimem)
 
 
 class TestGrpCollSymmHandleAndArg(TestCase):

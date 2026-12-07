@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -300,6 +301,82 @@ void emit_data_transfers_for_target(
   }
 }
 
+void emit_zero_fill_transfers_for_local_slot(
+    int self_rank,
+    uint8_t group_idx,
+    const std::vector<SplitSpan>& zero_spans,
+    size_t dst_group_offset,
+    size_t dst_tb,
+    bool emit_ce,
+    std::vector<CeSegment>& ce_segments,
+    std::vector<ChunkTask>& chunk_tasks) {
+  for (const auto& sp : zero_spans) {
+    const uint64_t dst_byte_off = static_cast<uint64_t>(dst_group_offset) + static_cast<uint64_t>(sp.tok_off) * static_cast<uint64_t>(dst_tb);
+    const uint64_t seg_dst_bytes = static_cast<uint64_t>(sp.num_tokens) * static_cast<uint64_t>(dst_tb);
+    SYMM_HOST_ASSERT(seg_dst_bytes > 0, "Zero-fill segment must be non-empty");
+    SYMM_HOST_ASSERT(dst_byte_off <= kMaxDataOffsetBytes - seg_dst_bytes, "Zero-fill offset exceeds 64 GiB uint32_t 16-byte offset limit");
+
+    if (emit_ce) {
+      ce_segments.push_back(
+          CeSegment{
+              0ULL,
+              dst_byte_off,
+              seg_dst_bytes,
+              static_cast<uint16_t>(self_rank),
+              group_idx,
+              kChunkTaskFlagZeroFill,
+          });
+    }
+
+    uint64_t dst_rel = 0;
+    while (dst_rel < seg_dst_bytes) {
+      const uint64_t chunk_dst_bytes = std::min<uint64_t>(seg_dst_bytes - dst_rel, kMaxTmaChunkBytes);
+      const uint64_t c_dst = dst_byte_off + dst_rel;
+      SYMM_HOST_ASSERT(c_dst % kDataUnitBytes == 0 && chunk_dst_bytes % kDataUnitBytes == 0, "Zero-fill chunk offset and size must be multiples of 16 bytes");
+      const uint64_t dst_units = c_dst / kDataUnitBytes;
+      SYMM_HOST_ASSERT(dst_units <= std::numeric_limits<uint32_t>::max(), "Zero-fill chunk offset overflows uint32_t 16-byte units");
+      chunk_tasks.push_back(
+          ChunkTask{
+              0u,
+              static_cast<uint32_t>(dst_units),
+              static_cast<uint32_t>(chunk_dst_bytes),
+              static_cast<uint16_t>(self_rank),
+              group_idx,
+              kChunkTaskFlagZeroFill,
+          });
+      dst_rel += chunk_dst_bytes;
+    }
+  }
+}
+
+void append_coalesced_transfer_interval(std::vector<TokenTransferInterval>& list, size_t src_off, size_t dst_off, size_t len) {
+  if (len == 0) {
+    return;
+  }
+  if (!list.empty()) {
+    auto& back = list.back();
+    if (back.src_tok_off + back.num_tokens == src_off && back.dst_tok_off + back.num_tokens == dst_off) {
+      back.num_tokens += len;
+      return;
+    }
+  }
+  list.push_back(TokenTransferInterval{src_off, dst_off, len});
+}
+
+void append_coalesced_split_span(std::vector<SplitSpan>& list, size_t tok_off, size_t len) {
+  if (len == 0) {
+    return;
+  }
+  if (!list.empty()) {
+    auto& back = list.back();
+    if (back.tok_off + back.num_tokens == tok_off) {
+      back.num_tokens += len;
+      return;
+    }
+  }
+  list.push_back(SplitSpan{tok_off, len});
+}
+
 } // namespace
 
 TransferPlan compile_group_cast_plan(
@@ -334,6 +411,7 @@ TransferPlan compile_group_cast_plan(
   plan.num_heads = num_heads;
   plan.lse_elem_bytes = lse_elem_bytes;
   plan.can_use_ce = false;
+  plan.can_use_sync_single_stream = true;
 
   for (int g = 0; g < num_groups; ++g) {
     plan.input_tb[g] = input_tb[g];
@@ -525,6 +603,7 @@ TransferPlan compile_group_reduce_plan(
   plan.num_heads = num_heads;
   plan.lse_elem_bytes = lse_elem_bytes;
   plan.can_use_ce = false;
+  plan.can_use_sync_single_stream = true;
 
   for (int g = 0; g < num_groups; ++g) {
     plan.input_tb[g] = input_tb[g];
@@ -545,7 +624,7 @@ TransferPlan compile_group_reduce_plan(
   std::vector<std::vector<std::vector<SplitSpan>>> recv_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
 
   std::vector<PendingReduceEntry> local_pending_entries;
-  std::vector<RawReduceSplit> raw_splits;
+  std::vector<std::vector<RawReduceSplit>> raw_splits_per_rank(ws);
   std::vector<LocalReduceSplitBuild> local_builds;
 
   const uint64_t bytes_per_staging_tok = static_cast<uint64_t>(num_groups) * static_cast<uint64_t>(plan.comm_tb[0]) + static_cast<uint64_t>(lse_row_bytes);
@@ -583,6 +662,7 @@ TransferPlan compile_group_reduce_plan(
     const auto& src_lists = src_indices_per_rank[r];
     SYMM_HOST_ASSERT(out_sizes.size() == src_lists.size(), "output_split_sizes_per_rank[r] and src_indices_per_rank[r] must have equal length");
 
+    auto& raw_splits = raw_splits_per_rank[r];
     raw_splits.clear();
     recv_tokens_from_src[r].fill(0);
     src_staging_base[r].fill(0);
@@ -651,6 +731,11 @@ TransferPlan compile_group_reduce_plan(
         staging_cursor == 0 || bytes_per_staging_tok <= std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(staging_cursor),
         "Total staging byte size overflow");
     const uint64_t total_staging_bytes_r = static_cast<uint64_t>(staging_cursor) * bytes_per_staging_tok;
+    const uint64_t sync_single_stream_max_bytes_r =
+        std::max(kSyncSingleStreamReduceMaxBytes, static_cast<uint64_t>(num_remote_srcs_r) * kMultiPeerReduceMacroChunkBytes);
+    if (total_staging_bytes_r > sync_single_stream_max_bytes_r) {
+      plan.can_use_sync_single_stream = false;
+    }
     const uint64_t target_chunk_bytes = (num_remote_srcs_r >= 4)
         ? kMultiPeerReduceMacroChunkBytes
         : std::clamp<uint64_t>(ceil_div(total_staging_bytes_r, uint64_t{16}), kMinPairReduceMacroChunkBytes, kMaxPairReduceMacroChunkBytes);
@@ -914,6 +999,309 @@ TransferPlan compile_group_reduce_plan(
       plan.has_self_source = true;
     } else {
       plan.remote_wait_ranks.push_back(src);
+    }
+  }
+
+  // Compile optional NVSwitch LSA multimem single-hop sum-reduction descriptors when
+  // !has_lse && world_size >= 2 and multi-source splits (num_srcs >= 2) are present.
+  if (!has_lse && world_size >= 2) {
+    size_t total_mm_tokens = 0;
+    std::vector<size_t> mm_owner_tokens(ws, 0);
+    std::vector<size_t> mm_owner_contrib_tokens(ws, 0);
+    std::vector<size_t> unicast_tokens_per_rank(ws, 0);
+
+    for (int owner = 0; owner < world_size; ++owner) {
+      for (const auto& rsp : raw_splits_per_rank[owner]) {
+        const uint32_t num_srcs = static_cast<uint32_t>(std::popcount(rsp.seen_mask));
+        if (num_srcs >= 2u) {
+          SYMM_HOST_ASSERT(rsp.num_tokens <= std::numeric_limits<size_t>::max() - total_mm_tokens, "Multimem token count overflow");
+          total_mm_tokens += rsp.num_tokens;
+          mm_owner_tokens[owner] += rsp.num_tokens;
+          mm_owner_contrib_tokens[owner] += static_cast<size_t>(num_srcs) * rsp.num_tokens;
+        } else if (num_srcs == 1u) {
+          unicast_tokens_per_rank[owner] += rsp.num_tokens;
+        }
+      }
+    }
+
+    if (total_mm_tokens > 0 && bytes_per_staging_tok <= std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(total_mm_tokens)) {
+      const uint64_t total_mm_bytes = static_cast<uint64_t>(total_mm_tokens) * bytes_per_staging_tok;
+      const size_t max_mm_owner_contrib = *std::max_element(mm_owner_contrib_tokens.begin(), mm_owner_contrib_tokens.end());
+      constexpr uint64_t kSmallMultimemSlotBytes = 16ULL * 1024ULL * 1024ULL;
+      const bool mm_density_ok = (total_mm_bytes <= kSmallMultimemSlotBytes) || (total_mm_tokens <= 2 * max_mm_owner_contrib);
+
+      constexpr uint64_t kMaxMultimemRegionBytes = (static_cast<uint64_t>(kMaxMultimemStagingOffset16) + 1ULL) * static_cast<uint64_t>(kDataUnitBytes);
+      bool offset_bounds_ok = mm_density_ok && (total_mm_bytes <= kMaxMultimemRegionBytes);
+
+      ReduceSlotLayout mm_layout{};
+      std::vector<ReduceSlotLayout> unicast_layouts(ws);
+      if (offset_bounds_ok) {
+        mm_layout = ReduceSlotLayout::make(total_mm_tokens, num_groups, plan.comm_tb.data(), /*has_lse=*/false, 0, 0);
+        const uint64_t mm_g0_max_off16 = (static_cast<uint64_t>(total_mm_tokens) * static_cast<uint64_t>(plan.comm_tb[0])) / kDataUnitBytes;
+        if (mm_g0_max_off16 > kMaxMultimemStagingOffset16 || mm_layout.slot_bytes > kMaxDataOffsetBytes) {
+          offset_bounds_ok = false;
+        }
+        for (int r = 0; offset_bounds_ok && r < world_size; ++r) {
+          if (unicast_tokens_per_rank[r] > 0) {
+            const uint64_t uni_bytes_r = static_cast<uint64_t>(unicast_tokens_per_rank[r]) * bytes_per_staging_tok;
+            if (uni_bytes_r > kMaxDataOffsetBytes || mm_layout.slot_bytes > kMaxDataOffsetBytes - uni_bytes_r) {
+              offset_bounds_ok = false;
+              break;
+            }
+            unicast_layouts[r] = ReduceSlotLayout::make(unicast_tokens_per_rank[r], num_groups, plan.comm_tb.data(), /*has_lse=*/false, 0, 0);
+            if (mm_layout.slot_bytes > kMaxDataOffsetBytes - unicast_layouts[r].slot_bytes) {
+              offset_bounds_ok = false;
+              break;
+            }
+            const uint64_t uni_g0_max_off16 =
+                (static_cast<uint64_t>(mm_layout.slot_bytes) + static_cast<uint64_t>(unicast_tokens_per_rank[r]) * static_cast<uint64_t>(plan.comm_tb[0])) /
+                kDataUnitBytes;
+            if (uni_g0_max_off16 > kMaxMultimemStagingOffset16) {
+              offset_bounds_ok = false;
+              break;
+            }
+          }
+        }
+      }
+
+      if (offset_bounds_ok) {
+        plan.can_use_multimem = true;
+        plan.total_mm_tokens = total_mm_tokens;
+        plan.total_mm_bytes = total_mm_bytes;
+        plan.mm_group_stride_units = mm_layout.group_stride_units;
+        plan.mm_unicast_group_stride_units = unicast_tokens_per_rank[rank] > 0 ? unicast_layouts[rank].group_stride_units : 0u;
+
+        // Compute rank-independent global deferred Copy Engine preference so all ranks select
+        // identical execution protocols even on asymmetric or single-owner routing topologies.
+        bool any_det_sender_active = false;
+        bool all_active_senders_det_ce = candidate_for_ce;
+        if (candidate_for_ce) {
+          for (int s_rank = 0; s_rank < world_size; ++s_rank) {
+            size_t det_seg_count = 0;
+            uint64_t det_ce_bytes = 0;
+            for (int dst_step = 0; dst_step < world_size; ++dst_step) {
+              const int dst = (s_rank + 1 + dst_step) % world_size;
+              const auto coal = coalesce_token_intervals(send_splits[s_rank][dst], recv_splits[s_rank][dst]);
+              if (coal.empty()) {
+                continue;
+              }
+              det_seg_count += static_cast<size_t>(num_groups) * coal.size();
+              for (int g = 0; g < num_groups; ++g) {
+                for (const auto& iv : coal) {
+                  det_ce_bytes += static_cast<uint64_t>(iv.num_tokens) * static_cast<uint64_t>(plan.input_tb[g]);
+                }
+              }
+            }
+            if (det_seg_count > 0) {
+              any_det_sender_active = true;
+              if (det_seg_count > kMaxCeSegments || det_ce_bytes < static_cast<uint64_t>(det_seg_count) * kMinAvgCeSegmentBytes) {
+                all_active_senders_det_ce = false;
+                break;
+              }
+            }
+          }
+        }
+        const size_t max_det_staging_tokens = *std::max_element(staging_tokens_per_rank.begin(), staging_tokens_per_rank.end());
+        const uint64_t max_det_staging_bytes = static_cast<uint64_t>(max_det_staging_tokens) * bytes_per_staging_tok;
+        plan.mm_defer_prefer_unicast_ce = any_det_sender_active && all_active_senders_det_ce && (total_mm_bytes * 3ULL > max_det_staging_bytes);
+
+        struct ExpectedOwnerRecv {
+          bool is_mm = false;
+          size_t dst_tok_off = 0;
+          size_t num_tokens = 0;
+        };
+
+        std::vector<TokenTransferInterval> local_mm_copy_intervals;
+        std::vector<SplitSpan> local_mm_zero_spans;
+        std::vector<std::vector<TokenTransferInterval>> unicast_intervals_to_dst(ws);
+        std::array<bool, kMaxLsaRanks> unicast_remote_notify{};
+        std::array<bool, kMaxLsaRanks> unicast_remote_wait{};
+
+        size_t mm_tok_cursor = 0;
+        uint32_t local_sched_cursor = 0;
+        std::vector<ExpectedOwnerRecv> expected_for_owner;
+
+        for (int owner = 0; owner < world_size; ++owner) {
+          expected_for_owner.clear();
+          size_t uni_tok_cursor_owner = 0;
+
+          for (const auto& rsp : raw_splits_per_rank[owner]) {
+            const uint32_t num_srcs = static_cast<uint32_t>(std::popcount(rsp.seen_mask));
+            if (num_srcs >= 2u) {
+              const size_t cur_mm_off = mm_tok_cursor;
+              mm_tok_cursor += rsp.num_tokens;
+              if ((rsp.seen_mask & (uint32_t{1} << rank)) != 0u) {
+                expected_for_owner.push_back(ExpectedOwnerRecv{true, cur_mm_off, rsp.num_tokens});
+              } else {
+                append_coalesced_split_span(local_mm_zero_spans, cur_mm_off, rsp.num_tokens);
+              }
+              if (owner == rank) {
+                const uint64_t off16 = (static_cast<uint64_t>(cur_mm_off) * static_cast<uint64_t>(plan.comm_tb[0])) / kDataUnitBytes;
+                plan.mm_reduce_splits.push_back(
+                    MultimemReduceSplitDesc{
+                        local_sched_cursor,
+                        static_cast<uint32_t>(rsp.out_tok_off),
+                        static_cast<uint32_t>(rsp.num_tokens),
+                        MultimemReduceSplitDesc::pack_offset_and_mode(static_cast<uint32_t>(off16), MultimemSplitMode::kMultimem),
+                    });
+                local_sched_cursor += static_cast<uint32_t>(rsp.num_tokens);
+              }
+            } else if (num_srcs == 1u) {
+              const size_t cur_uni_off = uni_tok_cursor_owner;
+              uni_tok_cursor_owner += rsp.num_tokens;
+              const int sole_src = std::countr_zero(rsp.seen_mask);
+              if (sole_src == rank) {
+                expected_for_owner.push_back(ExpectedOwnerRecv{false, cur_uni_off, rsp.num_tokens});
+                if (owner != rank) {
+                  unicast_remote_notify[static_cast<size_t>(owner)] = true;
+                }
+              }
+              if (owner == rank) {
+                if (sole_src != rank) {
+                  unicast_remote_wait[static_cast<size_t>(sole_src)] = true;
+                }
+                const uint64_t off16 =
+                    (static_cast<uint64_t>(mm_layout.slot_bytes) + static_cast<uint64_t>(cur_uni_off) * static_cast<uint64_t>(plan.comm_tb[0])) / kDataUnitBytes;
+                plan.mm_reduce_splits.push_back(
+                    MultimemReduceSplitDesc{
+                        local_sched_cursor,
+                        static_cast<uint32_t>(rsp.out_tok_off),
+                        static_cast<uint32_t>(rsp.num_tokens),
+                        MultimemReduceSplitDesc::pack_offset_and_mode(static_cast<uint32_t>(off16), MultimemSplitMode::kUnicast),
+                    });
+                local_sched_cursor += static_cast<uint32_t>(rsp.num_tokens);
+              }
+            } else {
+              if (owner == rank) {
+                plan.mm_reduce_splits.push_back(
+                    MultimemReduceSplitDesc{
+                        local_sched_cursor,
+                        static_cast<uint32_t>(rsp.out_tok_off),
+                        static_cast<uint32_t>(rsp.num_tokens),
+                        MultimemReduceSplitDesc::pack_offset_and_mode(0u, MultimemSplitMode::kZeroSource),
+                    });
+                local_sched_cursor += static_cast<uint32_t>(rsp.num_tokens);
+              }
+            }
+          }
+
+          const auto& s_list = send_splits[rank][owner];
+          size_t si = 0;
+          size_t s_rel = 0;
+          size_t ei = 0;
+          size_t e_rel = 0;
+          while (si < s_list.size() && ei < expected_for_owner.size()) {
+            const size_t s_rem = s_list[si].num_tokens - s_rel;
+            const size_t e_rem = expected_for_owner[ei].num_tokens - e_rel;
+            const size_t step = std::min(s_rem, e_rem);
+            const size_t s_off = s_list[si].tok_off + s_rel;
+            const size_t d_off = expected_for_owner[ei].dst_tok_off + e_rel;
+            if (expected_for_owner[ei].is_mm) {
+              append_coalesced_transfer_interval(local_mm_copy_intervals, s_off, d_off, step);
+            } else {
+              append_coalesced_transfer_interval(unicast_intervals_to_dst[owner], s_off, d_off, step);
+            }
+            s_rel += step;
+            if (s_rel == s_list[si].num_tokens) {
+              ++si;
+              s_rel = 0;
+            }
+            e_rel += step;
+            if (e_rel == expected_for_owner[ei].num_tokens) {
+              ++ei;
+              e_rel = 0;
+            }
+          }
+          SYMM_HOST_ASSERT(si == s_list.size() && ei == expected_for_owner.size(), "Multimem sender/receiver stream mismatch");
+        }
+        SYMM_HOST_ASSERT(mm_tok_cursor == total_mm_tokens, "Multimem total token cursor mismatch");
+        SYMM_HOST_ASSERT(static_cast<size_t>(local_sched_cursor) == out_tokens_per_rank[rank], "Multimem scheduled output token count mismatch");
+
+        if (!local_mm_copy_intervals.empty()) {
+          for (int g = 0; g < num_groups; ++g) {
+            emit_data_transfers_for_target(
+                rank,
+                static_cast<uint8_t>(g),
+                local_mm_copy_intervals,
+                mm_layout.group_offset[g],
+                plan.input_tb[g],
+                plan.comm_tb[g],
+                candidate_for_ce,
+                plan.mm_ce_segments,
+                plan.mm_chunk_tasks);
+          }
+        }
+
+        if (!local_mm_zero_spans.empty()) {
+          for (int g = 0; g < num_groups; ++g) {
+            emit_zero_fill_transfers_for_local_slot(
+                rank,
+                static_cast<uint8_t>(g),
+                local_mm_zero_spans,
+                mm_layout.group_offset[g],
+                plan.comm_tb[g],
+                candidate_for_ce,
+                plan.mm_ce_segments,
+                plan.mm_chunk_tasks);
+          }
+        }
+
+        for (int dst_step = 0; dst_step < world_size; ++dst_step) {
+          const int dst = (rank + 1 + dst_step) % world_size;
+          if (unicast_intervals_to_dst[dst].empty()) {
+            continue;
+          }
+          for (int g = 0; g < num_groups; ++g) {
+            emit_data_transfers_for_target(
+                dst,
+                static_cast<uint8_t>(g),
+                unicast_intervals_to_dst[dst],
+                mm_layout.slot_bytes + unicast_layouts[dst].group_offset[g],
+                plan.input_tb[g],
+                plan.comm_tb[g],
+                candidate_for_ce,
+                plan.mm_ce_segments,
+                plan.mm_chunk_tasks);
+          }
+        }
+        SYMM_HOST_ASSERT(plan.mm_chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "mm_chunk_tasks count overflows uint32_t");
+
+        if (candidate_for_ce && !plan.mm_ce_segments.empty() && plan.mm_ce_segments.size() <= kMaxCeSegments) {
+          uint64_t total_mm_ce_bytes = 0;
+          size_t num_zero_segs = 0;
+          for (const auto& seg : plan.mm_ce_segments) {
+            total_mm_ce_bytes += seg.nbytes;
+            if ((seg.flags & kChunkTaskFlagZeroFill) != 0u) {
+              ++num_zero_segs;
+            }
+          }
+          const uint64_t min_total_bytes = static_cast<uint64_t>(plan.mm_ce_segments.size()) * kMinAvgCeSegmentBytes;
+          plan.mm_can_use_ce = (num_zero_segs <= 16) && (total_mm_ce_bytes >= min_total_bytes);
+        }
+        if (!plan.mm_can_use_ce) {
+          std::vector<CeSegment>().swap(plan.mm_ce_segments);
+        }
+
+        for (int peer = 0; peer < world_size; ++peer) {
+          if (peer == rank) {
+            continue;
+          }
+          if ((mm_owner_tokens[peer] > 0) || unicast_remote_notify[static_cast<size_t>(peer)]) {
+            plan.mm_remote_notify_ranks.push_back(peer);
+          }
+          if ((mm_owner_tokens[rank] > 0) || unicast_remote_wait[static_cast<size_t>(peer)]) {
+            plan.mm_remote_wait_ranks.push_back(peer);
+          }
+        }
+        SYMM_HOST_ASSERT(!plan.mm_reduce_splits.empty() || plan.mm_remote_wait_ranks.empty(), "Empty mm_reduce_splits cannot have remote wait peers");
+
+        for (int r = 0; r < world_size; ++r) {
+          const size_t mm_slot_r = mm_layout.slot_bytes + (unicast_tokens_per_rank[r] > 0 ? unicast_layouts[r].slot_bytes : 0);
+          plan.slot_bytes_per_rank[r] = std::max(plan.slot_bytes_per_rank[r], mm_slot_r);
+          plan.max_slot_bytes = std::max(plan.max_slot_bytes, mm_slot_r);
+        }
+        plan.local_slot_bytes = plan.slot_bytes_per_rank[rank];
+      }
     }
   }
 

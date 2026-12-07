@@ -289,7 +289,20 @@ __device__ __forceinline__ void ensure_split_token_chunks_ready(
   ready_tok_span = back_room + fwd_room;
 }
 
-template <typename OutT, typename CommT, bool kWaitPerChunk, bool kUseBulkAtomicAddF32, int kBlockThreads = kReduceOwnerThreads>
+template <typename OutT>
+__device__ __forceinline__ void cp_reduce_async_bulk_add_typed(OutT* gmem_dst, const void* smem_src, uint32_t nbytes) {
+  if constexpr (std::is_same_v<OutT, float>) {
+    cp_reduce_async_bulk_add_f32(gmem_dst, smem_src, nbytes);
+  } else if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+    cp_reduce_async_bulk_add_bf16(gmem_dst, smem_src, nbytes);
+  } else if constexpr (std::is_same_v<OutT, __half>) {
+    cp_reduce_async_bulk_add_f16(gmem_dst, smem_src, nbytes);
+  } else {
+    static_assert(sizeof(OutT) == 0, "cp_reduce_async_bulk_add_typed supports only float, __nv_bfloat16, and __half");
+  }
+}
+
+template <typename OutT, typename CommT, bool kWaitPerChunk, bool kUseBulkAtomicAdd, int kBlockThreads = kReduceOwnerThreads>
 __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
@@ -312,7 +325,9 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     int world_size,
     uint64_t epoch,
     uint64_t timeout_ms) {
-  SYMM_STATIC_ASSERT(!kUseBulkAtomicAddF32 || std::is_same_v<OutT, float>, "kUseBulkAtomicAddF32 requires OutT == float");
+  SYMM_STATIC_ASSERT(
+      !kUseBulkAtomicAdd || std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>,
+      "kUseBulkAtomicAdd requires OutT in {float, __nv_bfloat16, __half}");
   if (num_splits == 0 || out_num_tokens == 0) {
     return;
   }
@@ -448,7 +463,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     AccT acc[kUnroll][kVec];
     if (full_tile) {
       AlignedVec<OutT, kVec> old_vec[kUnroll];
-      if constexpr (!kUseBulkAtomicAddF32) {
+      if constexpr (!kUseBulkAtomicAdd) {
         if (acc_reduce) {
 #pragma unroll
           for (int u = 0; u < kUnroll; ++u) {
@@ -467,7 +482,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         }
       }
 
-      if constexpr (!kUseBulkAtomicAddF32) {
+      if constexpr (!kUseBulkAtomicAdd) {
         if (acc_reduce) {
 #pragma unroll
           for (int u = 0; u < kUnroll; ++u) {
@@ -522,7 +537,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         }
       }
 
-      if constexpr (!kUseBulkAtomicAddF32) {
+      if constexpr (!kUseBulkAtomicAdd) {
         if (is_avg) {
           const uint32_t cnt = (acc_reduce ? 1u : 0u) + num_srcs;
           if (cnt > 1u) {
@@ -558,8 +573,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
       if (is_leader) {
         fence_proxy_async_shared_cta();
         constexpr uint32_t kFullTileBytes = static_cast<uint32_t>(kWarpTileVecs * kOutVecBytes);
-        if constexpr (kUseBulkAtomicAddF32) {
-          cp_reduce_async_bulk_add_f32(out_tile_ptr, smem_stage_out, kFullTileBytes);
+        if constexpr (kUseBulkAtomicAdd) {
+          cp_reduce_async_bulk_add_typed(out_tile_ptr, smem_stage_out, kFullTileBytes);
         } else {
           cp_async_bulk_s2g(out_tile_ptr, smem_stage_out, kFullTileBytes);
         }
@@ -571,7 +586,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         ++s2g_in_flight;
       }
     } else {
-      if constexpr (!kUseBulkAtomicAddF32) {
+      if constexpr (!kUseBulkAtomicAdd) {
         if (acc_reduce) {
 #pragma unroll
           for (int u = 0; u < kUnroll; ++u) {
@@ -621,7 +636,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         }
       }
 
-      if constexpr (!kUseBulkAtomicAddF32) {
+      if constexpr (!kUseBulkAtomicAdd) {
         if (is_avg) {
           const uint32_t cnt = (acc_reduce ? 1u : 0u) + num_srcs;
           if (cnt > 1u) {
@@ -660,8 +675,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
       if (is_leader) {
         fence_proxy_async_shared_cta();
         const uint32_t tail_bytes = static_cast<uint32_t>(valid_vecs * kOutVecBytes);
-        if constexpr (kUseBulkAtomicAddF32) {
-          cp_reduce_async_bulk_add_f32(out_tile_ptr, smem_stage_out, tail_bytes);
+        if constexpr (kUseBulkAtomicAdd) {
+          cp_reduce_async_bulk_add_typed(out_tile_ptr, smem_stage_out, tail_bytes);
         } else {
           cp_async_bulk_s2g(out_tile_ptr, smem_stage_out, tail_bytes);
         }

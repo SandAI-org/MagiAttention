@@ -237,6 +237,7 @@ __device__ __forceinline__ void reduce_epilogue_publish_release(
   if (world_size <= 1 || reduce_cta_done_counter == nullptr) {
     return;
   }
+  fence_acq_rel_sys();
   __syncthreads();
 
   uint32_t is_last_cta = 0u;

@@ -78,7 +78,7 @@ class SymmAllocation {
 class SymmWindow {
  public:
   SymmWindow() noexcept = default;
-  SymmWindow(ncclComm* comm, size_t size, int n_ranks, int device_id, cudaStream_t init_stream = nullptr);
+  SymmWindow(ncclComm* comm, size_t size, int n_ranks, int device_id, cudaStream_t init_stream = nullptr, bool enable_multimem = false);
 
   SymmWindow(const SymmWindow&) = delete;
   SymmWindow& operator=(const SymmWindow&) = delete;
@@ -127,6 +127,11 @@ class SymmWindow {
     return lsa_peer_addrs_;
   }
 
+  // NVSwitch multicast base pointer returned by ncclGetLsaMultimemDevicePointer when enable_multimem is true.
+  void* lsa_multimem_ptr() const noexcept {
+    return lsa_multimem_ptr_;
+  }
+
   ncclWindow_vidmem* raw_window() const noexcept {
     return win_;
   }
@@ -139,6 +144,7 @@ class SymmWindow {
   int device_id_ = -1;
   std::array<void*, kMaxLsaRanks> lsa_peer_ptrs_{};
   std::array<uint64_t, kMaxLsaRanks> lsa_peer_addrs_{};
+  void* lsa_multimem_ptr_ = nullptr;
 };
 
 } // namespace magi_attn_comm::grpcoll_symm
