@@ -90,6 +90,21 @@ __device__ __forceinline__ void fence_acq_rel_sys() {
   asm volatile("fence.acq_rel.sys;" ::: "memory");
 }
 
+__device__ __forceinline__ uint32_t atom_add_acq_rel_gpu_u32(uint32_t* addr, uint32_t val) {
+  uint32_t ret = 0;
+  asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], %2;" : "=r"(ret) : "l"(addr), "r"(val) : "memory");
+  return ret;
+}
+
+__device__ __forceinline__ void st_release_gpu_u32(uint32_t* ptr, uint32_t val) {
+  asm volatile("st.release.gpu.global.u32 [%0], %1;" ::"l"(ptr), "r"(val) : "memory");
+}
+
+template <typename T>
+__device__ __forceinline__ T warp_bcast_lane0(T val) {
+  return __shfl_sync(0xffffffffu, val, 0);
+}
+
 __device__ __forceinline__ void fence_proxy_async_shared_cta() {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

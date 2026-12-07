@@ -3146,6 +3146,195 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
             )
         self.assertEqual(recreated_qo.epoch, ep_before_overflow)
 
+    def _run_sync_single_stream_fast_path_and_stream_switching(
+        self,
+        mixed_case: SymmCastRouteCase,
+        asym_case: SymmCastRouteCase,
+    ) -> None:
+        ws = self.world_size
+        rank = self.rank
+        if rank == 0:
+            print(
+                f"[RUNNING] symm_group_cast sync_single_stream_and_stream_switching ws={ws}",
+                flush=True,
+            )
+
+        s1 = torch.cuda.Stream(device=self.device)
+        s2 = torch.cuda.Stream(device=self.device)
+        default_s = torch.cuda.default_stream(self.device)
+
+        # Exercise > 4 * num_slots (16 epochs) of rapid stream-switching across sync on s1 ->
+        # release on s2 -> async on s1 -> release on default_stream 0 -> sync on default_stream 0
+        # (both zero_copy=True and zero_copy=False, with in-kernel Phase D & F watchdog enabled)
+        # across mixed multicast and asymmetric 0-sender / 0-receiver routes.
+        with switch_env("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "5000"):
+            for rc in (mixed_case, asym_case):
+                in_splits = rc.input_split_sizes_per_rank[rank]
+                out_splits = rc.output_split_sizes_per_rank[rank]
+                dst_idxs = rc.dst_indices_per_rank[rank]
+                src_idx = rc.src_index_per_rank[rank]
+                in_tok = sum(in_splits)
+                actual_out = sum(out_splits)
+                hdict: dict[str, GrpCollHandle | None] = {}
+
+                epoch_data: list[
+                    tuple[
+                        torch.Tensor,
+                        torch.Tensor,
+                        list[torch.Tensor],
+                        torch.Tensor | None,
+                    ]
+                ] = []
+                for ep in range(16):
+                    x_ep = self._make_seeded_tensor(
+                        (in_tok, 2, 64),
+                        torch.bfloat16,
+                        seed=81000 + ep * 37 + rank,
+                    )
+                    l_ep = self._make_seeded_tensor(
+                        (in_tok, 5),
+                        torch.float32,
+                        seed=82000 + ep * 37 + rank,
+                    )
+                    ref_x, ref_l = self._run_a2av_reference([x_ep], l_ep, rc)
+                    epoch_data.append((x_ep, l_ep, ref_x, ref_l))
+
+                s1.wait_stream(default_s)
+                s2.wait_stream(default_s)
+
+                for ep, (x_ep, l_ep, ref_x, ref_l) in enumerate(epoch_data):
+                    mode = ep % 4
+                    if mode == 0:
+                        # Sync zero_copy=True on s1, consumed and released on s2.
+                        s1.wait_stream(default_s)
+                        with torch.cuda.stream(s1):
+                            w = group_cast(
+                                input=x_ep,
+                                output=None,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_indices=dst_idxs,
+                                src_index=src_idx,
+                                group=self.process_group,
+                                async_op=False,
+                                cast_lse=True,
+                                input_lse=l_ep,
+                                zero_copy=True,
+                                force_sm_send=True,
+                                native_grpcoll_handle_dict=hdict,
+                            )
+                            assert isinstance(w, GrpCollSymmCastResult)
+                            gx, gl = w.wait_post_process()
+                            s2.wait_stream(s1)
+                        with torch.cuda.stream(s2):
+                            gx_copy = gx.clone()
+                            gl_copy = gl.clone()
+                            w.release(stream=s2)
+                        default_s.wait_stream(s2)
+                        self._assert_bitwise_match(
+                            gx_copy,
+                            gl_copy,
+                            ref_x,
+                            ref_l,
+                            actual_out,
+                            f"sync_switch/{rc.name}/ep={ep}/m0",
+                        )
+                    elif mode == 1:
+                        # Async zero_copy=True issued on s1, waited and released on default_stream 0.
+                        s1.wait_stream(default_s)
+                        with torch.cuda.stream(s1):
+                            w = group_cast(
+                                input=x_ep,
+                                output=None,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_indices=dst_idxs,
+                                src_index=src_idx,
+                                group=self.process_group,
+                                async_op=True,
+                                cast_lse=True,
+                                input_lse=l_ep,
+                                zero_copy=True,
+                                force_sm_send=True,
+                                native_grpcoll_handle_dict=hdict,
+                            )
+                        assert isinstance(w, GrpCollSymmCastResult)
+                        with torch.cuda.stream(default_s):
+                            gx, gl = w.wait_post_process()
+                            gx_copy = gx.clone()
+                            gl_copy = gl.clone()
+                            w.release(stream=default_s)
+                        self._assert_bitwise_match(
+                            gx_copy,
+                            gl_copy,
+                            ref_x,
+                            ref_l,
+                            actual_out,
+                            f"sync_switch/{rc.name}/ep={ep}/m1",
+                        )
+                    elif mode == 2:
+                        # Sync zero_copy=False on default_stream 0.
+                        with torch.cuda.stream(default_s):
+                            w = group_cast(
+                                input=x_ep,
+                                output=None,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_indices=dst_idxs,
+                                src_index=src_idx,
+                                group=self.process_group,
+                                async_op=False,
+                                cast_lse=True,
+                                input_lse=l_ep,
+                                zero_copy=False,
+                                force_sm_send=True,
+                                native_grpcoll_handle_dict=hdict,
+                            )
+                            gx, gl = w.wait_post_process()
+                        self._assert_bitwise_match(
+                            gx,
+                            gl,
+                            ref_x,
+                            ref_l,
+                            actual_out,
+                            f"sync_switch/{rc.name}/ep={ep}/m2",
+                        )
+                    else:
+                        # Sync zero_copy=True on s2, released on s2.
+                        s2.wait_stream(default_s)
+                        with torch.cuda.stream(s2):
+                            w = group_cast(
+                                input=x_ep,
+                                output=None,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_indices=dst_idxs,
+                                src_index=src_idx,
+                                group=self.process_group,
+                                async_op=False,
+                                cast_lse=True,
+                                input_lse=l_ep,
+                                zero_copy=True,
+                                force_sm_send=True,
+                                native_grpcoll_handle_dict=hdict,
+                            )
+                            assert isinstance(w, GrpCollSymmCastResult)
+                            gx, gl = w.wait_post_process()
+                            gx_copy = gx.clone()
+                            gl_copy = gl.clone()
+                            w.release(stream=s2)
+                        default_s.wait_stream(s2)
+                        self._assert_bitwise_match(
+                            gx_copy,
+                            gl_copy,
+                            ref_x,
+                            ref_l,
+                            actual_out,
+                            f"sync_switch/{rc.name}/ep={ep}/m3",
+                        )
+
+        torch.cuda.synchronize(self.device)
+
     def _execute_full_symm_cast_suite(self) -> None:
         ws = self.world_size
         if self.rank == 0:
@@ -3164,6 +3353,9 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
             self._run_barrier_watchdog_and_sync_debug(route_cases[0], route_cases[2])
             self._run_negative_contracts_and_slot_lifecycle(route_cases[2])
             self._run_recreate_async_release_and_handle_regressions(route_cases[2])
+            self._run_sync_single_stream_fast_path_and_stream_switching(
+                route_cases[2], route_cases[3]
+            )
 
         dist.barrier(device_ids=[torch.cuda.current_device()])
         if self.rank == 0:
@@ -5852,8 +6044,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     pipe_hdict: dict[str, GrpCollHandle | None] = {}
                     works: list[Any] = []
                     refs: list[tuple[list[torch.Tensor], torch.Tensor | None]] = []
+                    out_args: list[torch.Tensor | None] = []
+                    lse_args: list[torch.Tensor | None] = []
 
-                    prod_stream.wait_stream(default_stream)
                     for st in range(inflight_depth):
                         init_o = (
                             self._make_seeded_tensor(
@@ -5884,13 +6077,25 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                             route_case=mixed_case,
                         )
                         refs.append((ref_o, ref_l))
-                        out_arg = init_o.clone() if init_o is not None else None
-                        lse_arg = init_l.clone() if init_l is not None else None
+                        out_args.append(init_o.clone() if init_o is not None else None)
+                        lse_args.append(init_l.clone() if init_l is not None else None)
 
-                        with torch.cuda.stream(prod_stream):
+                    prod_stream.wait_stream(default_stream)
+                    cons_stream.wait_stream(default_stream)
+                    with torch.cuda.stream(prod_stream):
+                        for st in range(inflight_depth):
+                            stage_xs[st].record_stream(prod_stream)
+                            if reduce_op == "lse":
+                                stage_lses[st].record_stream(prod_stream)
+                            out_st = out_args[st]
+                            if out_st is not None:
+                                out_st.record_stream(prod_stream)
+                            lse_st = lse_args[st]
+                            if lse_st is not None:
+                                lse_st.record_stream(prod_stream)
                             w_st = group_reduce(
                                 input=stage_xs[st],
-                                output=out_arg,
+                                output=out_st,
                                 input_split_sizes=in_splits,
                                 output_split_sizes=out_splits,
                                 dst_index=dst_idx,
@@ -5903,31 +6108,36 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                                 input_lse=stage_lses[st]
                                 if reduce_op == "lse"
                                 else None,
-                                output_lse=lse_arg,
+                                output_lse=lse_st,
                                 deterministic=True,
                                 buffer_name=GrpCollBufferName.GroupCastDefault,
                                 native_grpcoll_handle_dict=pipe_hdict,
                             )
-                        works.append(w_st)
+                            works.append(w_st)
 
                     # Exercise wait_stream == caller_stream (depth 1) and wait_stream != caller_stream (depth 2, 5).
                     wait_s = prod_stream if inflight_depth == 1 else cons_stream
+                    got_results: list[
+                        tuple[torch.Tensor | list[torch.Tensor], torch.Tensor | None]
+                    ] = []
                     with torch.cuda.stream(wait_s):
-                        for st, w_st in enumerate(works):
+                        for w_st in works:
                             res = w_st.wait_post_process()
                             gx, gl = res if reduce_op == "lse" else (res, None)
-                            ref_o, ref_l = refs[st]
-                            self._assert_reduce_match(
-                                gx,
-                                gl,
-                                ref_o,
-                                ref_l,
-                                out_tok,
-                                f"deferred_depth={inflight_depth}/{reduce_op}/acc={acc_flag}/st={st}",
-                                bitwise=True,
-                            )
+                            got_results.append((gx, gl))
                     default_stream.wait_stream(prod_stream)
                     default_stream.wait_stream(cons_stream)
+                    for st, (gx, gl) in enumerate(got_results):
+                        ref_o, ref_l = refs[st]
+                        self._assert_reduce_match(
+                            gx,
+                            gl,
+                            ref_o,
+                            ref_l,
+                            out_tok,
+                            f"deferred_depth={inflight_depth}/{reduce_op}/acc={acc_flag}/st={st}",
+                            bitwise=True,
+                        )
 
         # Shared output accumulator across 5 back-to-back in-flight stages (mirrors DistAttnFunc.backward dkv).
         shared_acc_hdict: dict[str, GrpCollHandle | None] = {}
@@ -6168,6 +6378,306 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     msg=f"large_a2a_8p5mb_per_peer mismatch async={async_mode}",
                 )
 
+    def _run_sync_fast_path_stream_switching_and_utmastg_readback(
+        self,
+        mixed_case: SymmReduceRouteCase,
+        asym_case: SymmReduceRouteCase,
+    ) -> None:
+        ws = self.world_size
+        rank = self.rank
+        if rank == 0:
+            print(
+                f"[RUNNING] symm_group_reduce sync_fast_path_stream_switching_and_utmastg_readback ws={ws}",
+                flush=True,
+            )
+
+        s1 = torch.cuda.Stream(device=self.device)
+        s2 = torch.cuda.Stream(device=self.device)
+        default_s = torch.cuda.default_stream(self.device)
+
+        # 1. Stream-switching interplay across > 4 * num_slots (12 epochs on N_B = 2) with
+        #    in-kernel watchdog enabled across mixed and asymmetric 0-send / 0-output routes:
+        #    sync single-stream on s1 -> async defer_epilogue=True on s1 waited on s2 ->
+        #    async defer_epilogue=False on s2 waited on default_stream 0 -> sync on default_stream 0.
+        with switch_env("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "5000"):
+            for rc in (mixed_case, asym_case):
+                in_splits = rc.input_split_sizes_per_rank[rank]
+                out_splits = rc.output_split_sizes_per_rank[rank]
+                dst_idx = rc.dst_index_per_rank[rank]
+                src_idxs = rc.src_indices_per_rank[rank]
+                in_tok = sum(in_splits)
+                out_tok = sum(out_splits)
+                hdict: dict[str, GrpCollHandle | None] = {}
+
+                prepared: list[
+                    tuple[
+                        torch.Tensor,
+                        torch.Tensor,
+                        torch.Tensor,
+                        torch.Tensor,
+                        torch.dtype,
+                        list[torch.Tensor],
+                        torch.Tensor | None,
+                    ]
+                ] = []
+                for ep in range(12):
+                    c_dtype = torch.bfloat16 if ep % 2 == 1 else torch.float32
+                    x_ep = self._make_seeded_tensor(
+                        (in_tok, 4, 32), torch.float32, seed=960000 + ep * 41 + rank
+                    )
+                    l_ep = self._make_seeded_tensor(
+                        (in_tok, 4), torch.float32, seed=961000 + ep * 41 + rank
+                    )
+                    o_ep = self._make_seeded_tensor(
+                        (out_tok, 4, 32), torch.float32, seed=962000 + ep * 41 + rank
+                    )
+                    ol_ep = self._make_seeded_tensor(
+                        (out_tok, 4), torch.float32, seed=963000 + ep * 41 + rank
+                    )
+                    ref_x, ref_l = self._run_exact_reduce_reference(
+                        inputs=[x_ep],
+                        init_outputs=[o_ep],
+                        input_lse=l_ep,
+                        init_output_lse=ol_ep,
+                        reduce_op="lse",
+                        acc_reduce=True,
+                        comm_dtype=c_dtype,
+                        route_case=rc,
+                    )
+                    prepared.append((x_ep, l_ep, o_ep, ol_ep, c_dtype, ref_x, ref_l))
+
+                for ep, (x_ep, l_ep, o_ep, ol_ep, c_dtype, ref_x, ref_l) in enumerate(
+                    prepared
+                ):
+                    mode = ep % 4
+                    if mode == 0:
+                        s1.wait_stream(default_s)
+                        with torch.cuda.stream(s1):
+                            out_buf = o_ep.clone()
+                            lse_buf = ol_ep.clone()
+                            group_reduce(
+                                input=x_ep,
+                                output=out_buf,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_index=dst_idx,
+                                src_indices=src_idxs,
+                                group=self.process_group,
+                                async_op=False,
+                                reduce_op="lse",
+                                acc_reduce=True,
+                                comm_dtype=c_dtype,
+                                input_lse=l_ep,
+                                output_lse=lse_buf,
+                                native_grpcoll_handle_dict=hdict,
+                            ).wait_post_process()
+                            readback_out = out_buf.clone()
+                            readback_lse = lse_buf.clone()
+                        default_s.wait_stream(s1)
+                    elif mode == 1:
+                        s1.wait_stream(default_s)
+                        with torch.cuda.stream(s1):
+                            out_buf = o_ep.clone()
+                            lse_buf = ol_ep.clone()
+                            w = group_reduce(
+                                input=x_ep,
+                                output=out_buf,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_index=dst_idx,
+                                src_indices=src_idxs,
+                                group=self.process_group,
+                                async_op=True,
+                                reduce_op="lse",
+                                acc_reduce=True,
+                                comm_dtype=c_dtype,
+                                input_lse=l_ep,
+                                output_lse=lse_buf,
+                                defer_epilogue=True,
+                                native_grpcoll_handle_dict=hdict,
+                            )
+                        s2.wait_stream(s1)
+                        with torch.cuda.stream(s2):
+                            w.wait_post_process()
+                            readback_out = out_buf.clone()
+                            readback_lse = lse_buf.clone()
+                        default_s.wait_stream(s2)
+                    elif mode == 2:
+                        s2.wait_stream(default_s)
+                        with torch.cuda.stream(s2):
+                            out_buf = o_ep.clone()
+                            lse_buf = ol_ep.clone()
+                            w = group_reduce(
+                                input=x_ep,
+                                output=out_buf,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_index=dst_idx,
+                                src_indices=src_idxs,
+                                group=self.process_group,
+                                async_op=True,
+                                reduce_op="lse",
+                                acc_reduce=True,
+                                comm_dtype=c_dtype,
+                                input_lse=l_ep,
+                                output_lse=lse_buf,
+                                defer_epilogue=False,
+                                native_grpcoll_handle_dict=hdict,
+                            )
+                        with torch.cuda.stream(default_s):
+                            w.wait_post_process()
+                            readback_out = out_buf.clone()
+                            readback_lse = lse_buf.clone()
+                    else:
+                        with torch.cuda.stream(default_s):
+                            out_buf = o_ep.clone()
+                            lse_buf = ol_ep.clone()
+                            group_reduce(
+                                input=x_ep,
+                                output=out_buf,
+                                input_split_sizes=in_splits,
+                                output_split_sizes=out_splits,
+                                dst_index=dst_idx,
+                                src_indices=src_idxs,
+                                group=self.process_group,
+                                async_op=False,
+                                reduce_op="lse",
+                                acc_reduce=True,
+                                comm_dtype=c_dtype,
+                                input_lse=l_ep,
+                                output_lse=lse_buf,
+                                native_grpcoll_handle_dict=hdict,
+                            ).wait_post_process()
+                            readback_out = out_buf.clone()
+                            readback_lse = lse_buf.clone()
+
+                    self._assert_reduce_match(
+                        readback_out,
+                        readback_lse,
+                        ref_x,
+                        ref_l,
+                        out_tok,
+                        f"reduce_switch/{rc.name}/ep={ep}",
+                        bitwise=True,
+                    )
+
+        # 2. Rapid multi-wave back-to-back consumer readback verification across UTMASTG (bf16/fp32
+        #    sum/avg/lse) and UTMAREDG (non-deterministic fp32 sum acc_reduce=True) without any
+        #    intervening host sync, plus large (> 32 MiB) synchronous cooperative macro-chunk streaming.
+        wave_toks = 1024
+        peers = [p for p in range(ws) if p != rank] if ws > 1 else [0]
+        wave_in_splits = [wave_toks] * len(peers)
+        wave_dst_idx = list(peers)
+        wave_out_splits = [wave_toks]
+        wave_src_idxs = [list(peers)]
+
+        base_vec = (
+            torch.arange(wave_toks * 8 * 64, dtype=torch.float32, device=self.device)
+            .remainder(19.0)
+            .sub(9.0)
+            .mul(0.0625)
+            .view(wave_toks, 8, 64)
+        )
+        wave_in_f32 = torch.cat(
+            [(base_vec * float((rank + 1) * (dst + 1))).contiguous() for dst in peers],
+            dim=0,
+        )
+        wave_expected_single = torch.zeros_like(base_vec)
+        for src in peers:
+            wave_expected_single = wave_expected_single + base_vec * float(
+                (src + 1) * (rank + 1)
+            )
+
+        wave_hdict: dict[str, GrpCollHandle | None] = {}
+        num_waves = 16
+        running_out = (base_vec * 0.5).contiguous()
+        consumer_snapshots: list[torch.Tensor] = []
+        s1.wait_stream(default_s)
+        with torch.cuda.stream(s1):
+            wave_in_f32.record_stream(s1)
+            running_out.record_stream(s1)
+            for w_idx in range(num_waves):
+                group_reduce(
+                    input=wave_in_f32,
+                    output=running_out,
+                    input_split_sizes=wave_in_splits,
+                    output_split_sizes=wave_out_splits,
+                    dst_index=wave_dst_idx,
+                    src_indices=wave_src_idxs,
+                    group=self.process_group,
+                    async_op=False,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    deterministic=(w_idx % 2 == 1),
+                    native_grpcoll_handle_dict=wave_hdict,
+                ).wait_post_process()
+                # Immediate back-to-back consumer kernel reading UTMASTG / UTMAREDG output on s1.
+                consumer_snapshots.append((running_out * 1.0 + 0.0).clone())
+
+        default_s.wait_stream(s1)
+        torch.cuda.synchronize(self.device)
+        expected_acc = base_vec * 0.5
+        for w_idx, snap in enumerate(consumer_snapshots):
+            expected_acc = expected_acc + wave_expected_single
+            torch.testing.assert_close(
+                snap,
+                expected_acc,
+                atol=1e-4,
+                rtol=1e-5,
+                msg=f"utmastg_utmaredg_back_to_back_wave_{w_idx}",
+            )
+
+        if ws >= 2:
+            # Large synchronous (> 16 MiB/peer and > 32 MiB total staging on every ws >= 2)
+            # dual-stream cooperative macro-chunk path.
+            target_large_bytes = max(36, 18 * max(1, ws - 1)) * 1024 * 1024
+            large_toks = ceil_toks = (
+                target_large_bytes // (max(1, ws - 1) * 16 * 64 * 2) + 17
+            )
+            large_pat = (
+                torch.arange(
+                    ceil_toks * 16 * 64, dtype=torch.float32, device=self.device
+                )
+                .remainder(13.0)
+                .sub(6.0)
+                .mul(0.0625)
+                .to(torch.bfloat16)
+                .view(large_toks, 16, 64)
+            )
+            rem_peers = [p for p in range(ws) if p != rank]
+            large_in = torch.cat(
+                [(large_pat * float(rank + 1 + p)).contiguous() for p in rem_peers],
+                dim=0,
+            )
+            large_exp_f32 = torch.zeros(
+                (large_toks, 16, 64), dtype=torch.float32, device=self.device
+            )
+            for src in rem_peers:
+                large_exp_f32 = (
+                    large_exp_f32 + (large_pat * float(src + 1 + rank)).float()
+                )
+            large_exp = large_exp_f32.to(torch.bfloat16)
+            large_hdict: dict[str, GrpCollHandle | None] = {}
+            for _ in range(4):
+                got_large = group_reduce(
+                    input=large_in,
+                    output=None,
+                    input_split_sizes=[large_toks] * len(rem_peers),
+                    output_split_sizes=[large_toks],
+                    dst_index=rem_peers,
+                    src_indices=[rem_peers],
+                    group=self.process_group,
+                    async_op=False,
+                    reduce_op="sum",
+                    acc_reduce=False,
+                    deterministic=True,
+                    native_grpcoll_handle_dict=large_hdict,
+                ).wait_post_process()
+                self.assertTrue(
+                    torch.equal(got_large, large_exp),
+                    msg=f"large_sync_dual_stream_coop_macro_chunk mismatch ws={ws}",
+                )
+
     def _execute_full_symm_reduce_suite(self) -> None:
         ws = self.world_size
         if self.rank == 0:
@@ -6194,6 +6704,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             )
             self._run_negative_contracts_and_epoch_invariants(reduce_cases[2])
             self._run_deferred_epilogue_macro_chunk_and_determinism(reduce_cases[2])
+            self._run_sync_fast_path_stream_switching_and_utmastg_readback(
+                reduce_cases[2], reduce_cases[3]
+            )
 
         dist.barrier(device_ids=[torch.cuda.current_device()])
         if self.rank == 0:

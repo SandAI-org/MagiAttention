@@ -84,7 +84,6 @@ resolve_tma_chunk_task(const ChunkTask& task, const CastInputPtrs& input_ptrs, c
   return ResolvedTmaChunk{src_ptr, dst_ptr, task.nbytes, task.group_idx, is_16b_aligned};
 }
 
-template <bool kSingleCtaRange>
 __device__ __forceinline__ void cast_tma_process_task_range(
     const ChunkTask* __restrict__ tasks,
     size_t task_begin,
@@ -97,12 +96,12 @@ __device__ __forceinline__ void cast_tma_process_task_range(
     int lane_id,
     bool is_leader,
     uint32_t (&parity)[kCastTmaStages]) {
-  const size_t warp_stride = kSingleCtaRange ? static_cast<size_t>(kCastTmaWarps) : (static_cast<size_t>(gridDim.x) * static_cast<size_t>(kCastTmaWarps));
-  size_t cur_task_idx = kSingleCtaRange ? (task_begin + static_cast<size_t>(warp_id))
-                                        : (task_begin + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kCastTmaWarps) + static_cast<size_t>(warp_id));
+  const size_t warp_stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(kCastTmaWarps);
+  size_t cur_task_idx = task_begin + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kCastTmaWarps) + static_cast<size_t>(warp_id);
 
   int stage = 0;
   int s2g_in_flight = 0;
+  bool issued_s2g = false;
   bool prefetched_g2s = false;
   ResolvedTmaChunk cur{};
 
@@ -151,6 +150,7 @@ __device__ __forceinline__ void cast_tma_process_task_range(
       }
       __syncwarp();
       parity[stage] ^= 1u;
+      issued_s2g = true;
       s2g_in_flight = prefetch_next ? 1 : ((prefetched_g2s ? s2g_in_flight : 0) + 1);
       stage = next_stage;
       prefetched_g2s = prefetch_next;
@@ -185,14 +185,14 @@ __device__ __forceinline__ void cast_tma_process_task_range(
     cur = next;
   }
 
-  if (is_leader && s2g_in_flight > 0) {
-    cp_async_bulk_wait_group_read_0();
+  if (is_leader && issued_s2g) {
+    cp_async_bulk_wait_group_0();
   }
   __syncwarp();
 }
 
 // Launched with gridDim.x >= 1 even when num_tasks == 0 so CTA 0 thread 0 unconditionally
-// arrives at kernel_barrier_d_val at entry and executes send_epilogue (or single-CTA macro-chunk notify).
+// arrives at kernel_barrier_d_val at entry and executes send_epilogue (or cooperative macro-chunk notify).
 template <int kBlockThreads = kCastTmaSendThreads, bool kMacroChunkNotify = false>
 __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     const ChunkTask* __restrict__ tasks,
@@ -203,15 +203,10 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     const void* __restrict__ input_lse_ptr,
     const __grid_constant__ LsaPeerAddrs slot_peer_addrs,
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
-    uint32_t* __restrict__ cta_done_counter,
-    int* __restrict__ kernel_barrier_d_val,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    uint8_t remote_notify_mask,
-    uint64_t epoch) {
+    const __grid_constant__ SendControlArgs ctrl) {
   SYMM_STATIC_ASSERT(kBlockThreads == kCastTmaWarps * kWarpSize, "cast_tma_send_kernel requires kCastTmaWarps warps per CTA");
-  kernel_barrier_arrive(kernel_barrier_d_val);
+  kernel_barrier_arrive(ctrl.kernel_barrier_d_val);
+  send_prologue_wait_release(ctrl);
 
   if (num_tasks > 0) {
     SYMM_DEVICE_ASSERT(tasks != nullptr, "tasks must not be null when num_tasks > 0");
@@ -221,7 +216,7 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     const int warp_id = static_cast<int>(threadIdx.x) / kWarpSize;
     const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
     // Elect one fixed leader lane per warp before the loop so all cp.async.bulk.commit_group
-    // and cp.async.bulk.wait_group.read calls execute on the same hardware thread's FIFO queue.
+    // and cp.async.bulk.wait_group calls execute on the same hardware thread's FIFO queue.
     const bool is_leader = elect_one_sync();
 
     if (is_leader) {
@@ -236,9 +231,13 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
 
     if constexpr (kMacroChunkNotify) {
       SYMM_DEVICE_ASSERT(macro_chunks != nullptr || num_macro_chunks == 0, "macro_chunks must not be null when num_macro_chunks > 0");
-      for (size_t mc_idx = static_cast<size_t>(blockIdx.x); mc_idx < num_macro_chunks; mc_idx += static_cast<size_t>(gridDim.x)) {
+      SYMM_DEVICE_ASSERT(
+          num_macro_chunks == 0 || (ctrl.macro_chunk_cta_count != nullptr && num_macro_chunks <= kMaxReduceMacroChunks),
+          "Invalid macro_chunk_cta_count or num_macro_chunks=%llu",
+          static_cast<unsigned long long>(num_macro_chunks));
+      for (size_t mc_idx = 0; mc_idx < num_macro_chunks; ++mc_idx) {
         const SendMacroChunkDesc mc = macro_chunks[mc_idx];
-        cast_tma_process_task_range<true>(
+        cast_tma_process_task_range(
             tasks,
             static_cast<size_t>(mc.task_begin),
             static_cast<size_t>(mc.task_end),
@@ -250,12 +249,12 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
             lane_id,
             is_leader,
             parity);
-        complete_macro_chunk_and_notify<true>(peer_ws_addrs, buf_idx, slot_idx, mc.dst_lsa_rank, mc.dst_chunk_idx, epoch);
+        complete_macro_chunk_and_notify(peer_ws_addrs, &ctrl.macro_chunk_cta_count[mc_idx], ctrl.buf_idx, ctrl.slot_idx, mc.dst_lsa_rank, mc.dst_chunk_idx, ctrl.epoch);
       }
     } else {
       (void)macro_chunks;
       (void)num_macro_chunks;
-      cast_tma_process_task_range<false>(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs, smem, warp_id, lane_id, is_leader, parity);
+      cast_tma_process_task_range(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs, smem, warp_id, lane_id, is_leader, parity);
     }
 
     if (is_leader) {
@@ -268,11 +267,9 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
   }
 
   if constexpr (!kMacroChunkNotify) {
-    send_epilogue(peer_ws_addrs, cta_done_counter, buf_idx, slot_idx, self_rank, remote_notify_mask, epoch);
+    send_epilogue(peer_ws_addrs, ctrl);
   } else {
-    (void)cta_done_counter;
-    (void)self_rank;
-    (void)remote_notify_mask;
+    SYMM_DEVICE_ASSERT(ctrl.remote_wait_mask == 0u, "kMacroChunkNotify mode must not request send_epilogue Phase F wait");
   }
 }
 

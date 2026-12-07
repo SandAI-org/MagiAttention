@@ -37,9 +37,12 @@
 namespace magi_attn_comm::grpcoll_symm {
 
 constexpr int kDefaultCastSendMaxCtas = 8;
+constexpr int kSyncCastSendMaxCtas = 8;
+constexpr int kSyncSinglePeerCastSendMaxCtas = 16;
 constexpr int kDefaultReduceSendMaxCtas = 16;
+constexpr int kSyncReduceSendMaxCtas = 16;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
-constexpr int kSyncReduceOwnerMaxCtas = 64;
+constexpr int kSyncReduceOwnerMaxCtas = 48;
 
 void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
@@ -53,13 +56,7 @@ void launch_cast_tma_send(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    uint32_t* cta_done_counter,
-    int* kernel_barrier_d_val,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    uint8_t remote_notify_mask,
-    uint64_t epoch,
+    const SendControlArgs& ctrl,
     bool macro_chunk_notify = false,
     int max_ctas = kDefaultCastSendMaxCtas);
 
@@ -75,13 +72,7 @@ void launch_reduce_cast_send(
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    uint32_t* cta_done_counter,
-    int* kernel_barrier_d_val,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    uint8_t remote_notify_mask,
-    uint64_t epoch,
+    const SendControlArgs& ctrl,
     bool macro_chunk_notify = false,
     int max_ctas = kDefaultReduceSendMaxCtas);
 
@@ -93,6 +84,8 @@ void launch_reduce_owner(
     size_t num_entries,
     const void* local_slot_base,
     const SymmWorkspace* local_ws,
+    const LsaPeerAddrs& peer_ws_addrs,
+    uint32_t* reduce_cta_done_counter,
     const std::array<void*, kMaxDataGroups>& output_ptrs,
     void* output_lse_ptr,
     int num_groups,
@@ -112,6 +105,7 @@ void launch_reduce_owner(
     int buf_idx,
     int slot_idx,
     int self_rank,
+    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms = 0,
     int max_ctas = kDefaultReduceOwnerMaxCtas);

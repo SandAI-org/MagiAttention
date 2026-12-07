@@ -90,8 +90,20 @@ class PreStagedDescriptors {
     return buffer_;
   }
 
+  void ensure_ready_on_stream(cudaStream_t exec_stream) const {
+    if (upload_done_event_ == nullptr || !upload_done_event_->valid()) {
+      return;
+    }
+    if (upload_done_event_->query()) {
+      upload_done_event_->release();
+      return;
+    }
+    upload_done_event_->wait_if_different_stream(exec_stream);
+  }
+
   PreStagedDescriptors(
       at::Tensor buffer,
+      std::shared_ptr<PooledCudaEvent> upload_done_event,
       uint64_t buffer_instance_id,
       uint64_t plan_id,
       int device_id,
@@ -101,6 +113,7 @@ class PreStagedDescriptors {
       size_t splits_bytes,
       size_t entries_bytes)
       : buffer_(std::move(buffer)),
+        upload_done_event_(std::move(upload_done_event)),
         buffer_instance_id_(buffer_instance_id),
         plan_id_(plan_id),
         device_id_(device_id),
@@ -111,6 +124,7 @@ class PreStagedDescriptors {
         entries_bytes_(entries_bytes) {}
 
   at::Tensor buffer_;
+  std::shared_ptr<PooledCudaEvent> upload_done_event_;
   uint64_t buffer_instance_id_ = 0;
   uint64_t plan_id_ = 0;
   int device_id_ = -1;
@@ -316,7 +330,6 @@ class SymmBuffer {
   bool destroyed_ = true;
 
   PooledCudaEvent last_reduce_epilogue_event_;
-  cudaStream_t last_reduce_epilogue_stream_ = nullptr;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};

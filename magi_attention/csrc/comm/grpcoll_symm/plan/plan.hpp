@@ -59,10 +59,11 @@ struct TransferPlan {
   std::array<size_t, kMaxDataGroups> comm_tb = {0, 0, 0};
   std::array<size_t, kMaxDataGroups> output_tb = {0, 0, 0};
 
-  // Token counts on this rank.
+  // Token counts and total staging payload bytes on this rank.
   size_t in_num_tokens = 0;
   size_t out_num_tokens = 0;
   size_t staging_num_tokens = 0;
+  uint64_t total_staging_bytes = 0;
   size_t total_send_tokens = 0;
   size_t total_recv_tokens = 0;
 

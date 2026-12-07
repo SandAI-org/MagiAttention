@@ -63,9 +63,9 @@ struct alignas(16) ChunkTask {
 SYMM_STATIC_ASSERT(sizeof(ChunkTask) == 16 && alignof(ChunkTask) == 16, "ChunkTask must be 16 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<ChunkTask>&& std::is_trivially_copyable_v<ChunkTask>, "ChunkTask must be standard-layout and trivially copyable");
 
-// 16-byte single-CTA macro-chunk descriptor for pipelined group_reduce sends.
-// A single CTA processes all ChunkTasks in [task_begin, task_end) and publishes
-// reduce_chunk_ready[buf_idx][slot_idx][dst_chunk_idx] = epoch on dst_lsa_rank.
+// 16-byte cooperative macro-chunk descriptor for pipelined group_reduce sends.
+// All send CTAs cooperatively process ChunkTasks in [task_begin, task_end), and the last
+// completing CTA publishes reduce_chunk_ready[buf_idx][slot_idx][dst_chunk_idx] = epoch on dst_lsa_rank.
 struct alignas(16) SendMacroChunkDesc {
   uint32_t task_begin;
   uint32_t task_end;

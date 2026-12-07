@@ -57,6 +57,7 @@ class PooledCudaEvent {
 
   void record(cudaStream_t stream = nullptr) const;
   void wait(cudaStream_t stream = nullptr) const;
+  void wait_if_different_stream(cudaStream_t stream = nullptr) const;
   void synchronize() const;
   bool query() const;
   void release() noexcept;
@@ -85,11 +86,16 @@ class PooledCudaEvent {
     return recorded_;
   }
 
+  cudaStream_t recorded_stream() const noexcept {
+    return recorded_stream_;
+  }
+
  private:
   cudaEvent_t event_ = nullptr;
   int device_id_ = -1;
   std::weak_ptr<EventPool> pool_;
   mutable bool recorded_ = false;
+  mutable cudaStream_t recorded_stream_ = nullptr;
   mutable DeferredWaitHook deferred_wait_hook_{};
 };
 
