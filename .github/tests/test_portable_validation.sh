@@ -57,12 +57,12 @@ cp "$standalone/tests/test.txt" "$consumer/vendor/MagiAttention/tests/test.txt"
 cp "$standalone/conftest.py" "$consumer/vendor/MagiAttention/conftest.py"
 cp "$standalone/extensions/package.txt" "$consumer/vendor/MagiAttention/extensions/package.txt"
 cp "$standalone/extensions/tests/test.txt" "$consumer/vendor/MagiAttention/extensions/tests/test.txt"
-# Record install constraints and stop run-test before pytest.
+# Record install constraints. The default failure exercises error propagation.
 mkdir -p "$standalone/scripts" "$consumer/vendor/MagiAttention/scripts"
 printf '%s\n' \
     '#!/bin/bash' \
     'echo "$PIP_CONSTRAINT" > "$FAKE_PIP_CONSTRAINT_RECORD"' \
-    'exit 1' \
+    'exit "${FAKE_FA4_INSTALL_STATUS:-1}"' \
     > "$standalone/scripts/install_flash_attn_cute.sh"
 cp "$standalone/scripts/install_flash_attn_cute.sh" "$consumer/vendor/MagiAttention/scripts/install_flash_attn_cute.sh"
 
@@ -161,6 +161,42 @@ for inherited in "" /etc/pip/constraint.txt; do
         exit 1
     }
 done
+
+# Check the pytest target and backend through the portable runner. Stub GPU
+# setup and pytest so this protocol test can also run on the Hopper job.
+python() {
+    if [[ "$1" == -c && "${2:-}" == 'import flash_attn_cute' ]]; then
+        return 0
+    fi
+    if [[ "$1" == */tools/precompile_ffa_fa4.py ]]; then
+        printf '%s\n' "$1" > "$PRECOMPILE_RECORD"
+        return 0
+    fi
+    if [[ "$1" == -m && "${2:-}" == pytest ]]; then
+        printf '%s\n' "$MAGI_ATTENTION_TEST_BACKEND" "${@: -1}" > "$PYTEST_RECORD"
+        return 0
+    fi
+    command python "$@"
+}
+export -f python
+export PRECOMPILE_RECORD="$workspace/precompile.txt"
+export PYTEST_RECORD="$workspace/pytest.txt"
+
+for platform in h100 b300 b300_fa4; do
+    rm -f "$PRECOMPILE_RECORD" "$PYTEST_RECORD"
+    (cd "$standalone" && TASK_CI_PLATFORM="$platform" RUNNER_TEMP="$workspace/runner_temp" \
+        FAKE_FA4_INSTALL_STATUS=0 FAKE_PIP_CONSTRAINT_RECORD="$constraint_record" \
+        bash .github/scripts/portable_validation.sh run-test magi_attention)
+    if [[ "$platform" == b300_fa4 ]]; then
+        [[ "$(cat "$PYTEST_RECORD")" == "$(printf 'fa4\n%s\n' "$standalone_root/tests/test_pipeline.py")" ]]
+        [[ "$(cat "$PRECOMPILE_RECORD")" == "$standalone_root/tools/precompile_ffa_fa4.py" ]]
+    else
+        [[ "$(cat "$PYTEST_RECORD")" == "$(printf 'ffa,sdpa\n%s\n' "$standalone_root/tests")" ]]
+        [[ ! -e "$PRECOMPILE_RECORD" ]]
+    fi
+done
+unset -f python
+unset PRECOMPILE_RECORD PYTEST_RECORD
 
 # Constraint content must affect the b300_fa4 fingerprint without affecting h100.
 printf '# changed\n' >> "$standalone/.github/configs/ci_constraints.txt"
