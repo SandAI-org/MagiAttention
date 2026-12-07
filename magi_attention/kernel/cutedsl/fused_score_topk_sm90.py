@@ -795,7 +795,7 @@ class _TopKCandidateEpilogue:
                 else:
                     ptr = quack_utils.elem_pointer(params.mCand, (pos,))
                     if m != 0:
-                        cute.arch.store(ptr.llvm_ptr, packed)
+                        cute.arch.store(ptr, packed)
                 rest = rest | (m & (m - 1))
             if const_expr(self.epi_mode == "wordnorest"):
                 rest = Int32(0)
