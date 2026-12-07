@@ -79,8 +79,16 @@ class PreStagedDescriptors {
     return entries_bytes_;
   }
 
+  size_t mm_tasks_bytes() const noexcept {
+    return mm_tasks_bytes_;
+  }
+
+  size_t mm_splits_bytes() const noexcept {
+    return mm_splits_bytes_;
+  }
+
   size_t total_bytes() const noexcept {
-    return tasks_bytes_ + macro_chunks_bytes_ + splits_bytes_ + entries_bytes_;
+    return tasks_bytes_ + macro_chunks_bytes_ + splits_bytes_ + entries_bytes_ + mm_tasks_bytes_ + mm_splits_bytes_;
   }
 
  private:
@@ -111,7 +119,9 @@ class PreStagedDescriptors {
       size_t tasks_bytes,
       size_t macro_chunks_bytes,
       size_t splits_bytes,
-      size_t entries_bytes)
+      size_t entries_bytes,
+      size_t mm_tasks_bytes = 0,
+      size_t mm_splits_bytes = 0)
       : buffer_(std::move(buffer)),
         upload_done_event_(std::move(upload_done_event)),
         buffer_instance_id_(buffer_instance_id),
@@ -121,7 +131,9 @@ class PreStagedDescriptors {
         tasks_bytes_(tasks_bytes),
         macro_chunks_bytes_(macro_chunks_bytes),
         splits_bytes_(splits_bytes),
-        entries_bytes_(entries_bytes) {}
+        entries_bytes_(entries_bytes),
+        mm_tasks_bytes_(mm_tasks_bytes),
+        mm_splits_bytes_(mm_splits_bytes) {}
 
   at::Tensor buffer_;
   std::shared_ptr<PooledCudaEvent> upload_done_event_;
@@ -133,6 +145,8 @@ class PreStagedDescriptors {
   size_t macro_chunks_bytes_ = 0;
   size_t splits_bytes_ = 0;
   size_t entries_bytes_ = 0;
+  size_t mm_tasks_bytes_ = 0;
+  size_t mm_splits_bytes_ = 0;
 };
 
 // Owns per-named-buffer multi-slot state (epoch progression, zero-copy slot occupancy,
@@ -255,10 +269,13 @@ class SymmBuffer {
     const SendMacroChunkDesc* d_macro_chunks = nullptr;
     const ReduceSplitDesc* d_splits = nullptr;
     const ReduceSrcEntry* d_entries = nullptr;
+    const ChunkTask* d_mm_tasks = nullptr;
+    const MultimemReduceSplitDesc* d_mm_splits = nullptr;
   };
 
   struct DeferredReduceState {
     bool pending = false;
+    bool use_multimem = false;
     uint64_t epoch = 0;
     std::weak_ptr<PooledCudaEvent> done_ev_weak;
     std::optional<at::cuda::CUDAStream> caller_cuda_stream;
@@ -270,6 +287,9 @@ class SymmBuffer {
     size_t num_splits = 0;
     const ReduceSrcEntry* d_entries = nullptr;
     size_t num_entries = 0;
+    const MultimemReduceSplitDesc* d_mm_splits = nullptr;
+    size_t num_mm_splits = 0;
+    const uint8_t* mc_slot_base = nullptr;
     uint8_t* local_slot_base = nullptr;
     int num_groups = 0;
     size_t out_num_tokens = 0;
@@ -277,6 +297,8 @@ class SymmBuffer {
     size_t num_heads = 0;
     size_t head_dim = 0;
     uint32_t group_stride_units = 0;
+    uint32_t mm_group_stride_units = 0;
+    uint32_t mm_unicast_group_stride_units = 0;
     uint32_t macro_chunk_tokens = 0;
     SymmDType out_symm_dtype = SymmDType::kBFloat16;
     SymmDType comm_symm_dtype = SymmDType::kBFloat16;
@@ -317,6 +339,14 @@ class SymmBuffer {
       const ReduceSrcEntry* host_entries,
       size_t entries_bytes,
       cudaStream_t stream);
+  StagedReduceDescriptors stage_multimem_descriptors(
+      int slot_idx,
+      size_t pinned_idx,
+      const ChunkTask* host_mm_tasks,
+      size_t mm_tasks_bytes,
+      const MultimemReduceSplitDesc* host_mm_splits,
+      size_t mm_splits_bytes,
+      cudaStream_t stream);
   void release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream);
 
   std::shared_ptr<SymmContext> ctx_;
@@ -332,6 +362,7 @@ class SymmBuffer {
   PooledCudaEvent last_reduce_epilogue_event_;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
+  std::array<bool, kMaxSlots> slot_prev_used_multimem_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_in_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_reduce_ready_{};

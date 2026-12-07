@@ -73,6 +73,10 @@ class SymmContext {
     return reinterpret_cast<uintptr_t>(comm_);
   }
 
+  bool supports_multimem() const noexcept {
+    return !closed_ && multimem_enabled_;
+  }
+
   // Control SymmWorkspace accessors.
   const SymmWindow& workspace_window() const {
     check_open();
@@ -98,6 +102,7 @@ class SymmContext {
   const SymmWindow& data_window(int buf_idx) const;
   void* local_data_ptr(int buf_idx) const;
   void* peer_data_ptr(int buf_idx, int lsa_rank) const;
+  void* multimem_data_ptr(int buf_idx) const;
   void deregister_data_window(int buf_idx);
 
   // Per-buffer epoch continuity and active zero-copy slot lease tracking across SymmBuffer lifetimes.
@@ -154,6 +159,7 @@ class SymmContext {
   std::array<int, kNumBuffers> retired_num_slots_{};
   std::array<bool, kNumBuffers> buffer_attached_{};
   std::array<int, kNumBuffers> active_slot_leases_{};
+  bool multimem_enabled_ = false;
   bool closed_ = true;
 };
 

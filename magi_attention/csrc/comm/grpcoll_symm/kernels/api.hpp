@@ -43,6 +43,8 @@ constexpr int kDefaultReduceSendMaxCtas = 16;
 constexpr int kSyncReduceSendMaxCtas = 16;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
 constexpr int kSyncReduceOwnerMaxCtas = 48;
+constexpr int kDefaultReduceMultimemMaxCtas = 16;
+constexpr int kSyncMultimemStageMaxCtas = 32;
 
 void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
@@ -109,6 +111,33 @@ void launch_reduce_owner(
     uint64_t epoch,
     uint64_t timeout_ms = 0,
     int max_ctas = kDefaultReduceOwnerMaxCtas);
+
+void launch_reduce_multimem(
+    cudaStream_t stream,
+    const MultimemReduceSplitDesc* d_splits,
+    size_t num_splits,
+    const void* mc_slot_base,
+    const void* local_slot_base,
+    const SymmWorkspace* local_ws,
+    const LsaPeerAddrs& peer_ws_addrs,
+    uint32_t* reduce_cta_done_counter,
+    const std::array<void*, kMaxDataGroups>& output_ptrs,
+    int num_groups,
+    size_t out_num_tokens,
+    size_t elems_per_token,
+    uint32_t mm_group_stride_units,
+    uint32_t uni_group_stride_units,
+    SymmDType output_dtype,
+    SymmDType comm_dtype,
+    bool acc_reduce,
+    uint8_t remote_wait_mask,
+    int buf_idx,
+    int slot_idx,
+    int self_rank,
+    int world_size,
+    uint64_t epoch,
+    uint64_t timeout_ms = 0,
+    int max_ctas = kDefaultReduceMultimemMaxCtas);
 
 void launch_debug_wait(
     cudaStream_t stream,

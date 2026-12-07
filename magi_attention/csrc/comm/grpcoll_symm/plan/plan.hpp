@@ -90,9 +90,25 @@ struct TransferPlan {
   std::vector<SendMacroChunkDesc> send_macro_chunks;
 
   // Owner reduction descriptors on this rank (populated when kind == TransferPlanKind::kReduce).
+  bool can_use_sync_single_stream = true;
   uint32_t reduce_macro_chunk_tokens = 0;
   std::vector<ReduceSplitDesc> reduce_splits;
   std::vector<ReduceSrcEntry> reduce_src_entries;
+
+  // NVSwitch LSA multimem single-hop sum-reduction descriptors on this rank
+  // (populated when kind == TransferPlanKind::kReduce && can_use_multimem).
+  bool can_use_multimem = false;
+  bool mm_can_use_ce = false;
+  bool mm_defer_prefer_unicast_ce = false;
+  size_t total_mm_tokens = 0;
+  uint64_t total_mm_bytes = 0;
+  uint32_t mm_group_stride_units = 0;
+  uint32_t mm_unicast_group_stride_units = 0;
+  std::vector<int> mm_remote_notify_ranks;
+  std::vector<int> mm_remote_wait_ranks;
+  std::vector<CeSegment> mm_ce_segments;
+  std::vector<ChunkTask> mm_chunk_tasks;
+  std::vector<MultimemReduceSplitDesc> mm_reduce_splits;
 };
 
 TransferPlan compile_group_cast_plan(

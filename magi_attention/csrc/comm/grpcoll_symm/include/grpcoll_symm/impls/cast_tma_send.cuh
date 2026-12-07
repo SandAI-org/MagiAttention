@@ -60,7 +60,8 @@ struct ResolvedTmaChunk {
   void* dst_ptr;
   uint32_t nbytes;
   uint8_t group_idx;
-  bool is_16b_aligned;
+  bool use_tma;
+  bool is_zero_fill;
 };
 
 __device__ __forceinline__ ResolvedTmaChunk
@@ -68,6 +69,12 @@ resolve_tma_chunk_task(const ChunkTask& task, const CastInputPtrs& input_ptrs, c
   SYMM_DEVICE_ASSERT(task.nbytes > 0 && task.nbytes <= kMaxTmaChunkBytes, "Invalid ChunkTask nbytes=%u", task.nbytes);
   SYMM_DEVICE_ASSERT(
       task.dst_lsa_rank < kMaxLsaRanks && slot_peer_addrs.addr[task.dst_lsa_rank] != 0, "Invalid dst_lsa_rank=%u", static_cast<unsigned>(task.dst_lsa_rank));
+
+  void* dst_ptr = reinterpret_cast<void*>(slot_peer_addrs.addr[task.dst_lsa_rank] + task.dst_byte_offset());
+  const bool is_zero_fill = (task.flags & kChunkTaskFlagZeroFill) != 0u;
+  if (is_zero_fill) {
+    return ResolvedTmaChunk{nullptr, dst_ptr, task.nbytes, task.group_idx, false, true};
+  }
 
   const uint8_t* src_base = nullptr;
   if (task.group_idx < kMaxDataGroups) {
@@ -79,9 +86,8 @@ resolve_tma_chunk_task(const ChunkTask& task, const CastInputPtrs& input_ptrs, c
   }
 
   const void* src_ptr = src_base + task.src_byte_offset();
-  void* dst_ptr = reinterpret_cast<void*>(slot_peer_addrs.addr[task.dst_lsa_rank] + task.dst_byte_offset());
   const bool is_16b_aligned = ((reinterpret_cast<uintptr_t>(src_ptr) | reinterpret_cast<uintptr_t>(dst_ptr) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u;
-  return ResolvedTmaChunk{src_ptr, dst_ptr, task.nbytes, task.group_idx, is_16b_aligned};
+  return ResolvedTmaChunk{src_ptr, dst_ptr, task.nbytes, task.group_idx, is_16b_aligned, false};
 }
 
 __device__ __forceinline__ void cast_tma_process_task_range(
@@ -107,7 +113,7 @@ __device__ __forceinline__ void cast_tma_process_task_range(
 
   if (cur_task_idx < task_end) {
     cur = resolve_tma_chunk_task(tasks[cur_task_idx], input_ptrs, input_lse_ptr, slot_peer_addrs);
-    if (cur.is_16b_aligned) {
+    if (cur.use_tma) {
       if (is_leader) {
         mbarrier_arrive_expect_tx(&smem->mbar[warp_id][0], cur.nbytes);
         cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][0], cur.src_ptr, cur.nbytes, &smem->mbar[warp_id][0]);
@@ -125,9 +131,9 @@ __device__ __forceinline__ void cast_tma_process_task_range(
       next = resolve_tma_chunk_task(tasks[next_task_idx], input_ptrs, input_lse_ptr, slot_peer_addrs);
     }
 
-    if (cur.is_16b_aligned) {
+    if (cur.use_tma) {
       const int next_stage = stage ^ 1;
-      const bool prefetch_next = has_next && next.is_16b_aligned;
+      const bool prefetch_next = has_next && next.use_tma;
       if (is_leader) {
         if (!prefetched_g2s) {
           if (s2g_in_flight > 0) {
@@ -154,6 +160,29 @@ __device__ __forceinline__ void cast_tma_process_task_range(
       s2g_in_flight = prefetch_next ? 1 : ((prefetched_g2s ? s2g_in_flight : 0) + 1);
       stage = next_stage;
       prefetched_g2s = prefetch_next;
+    } else if (cur.is_zero_fill) {
+      SYMM_DEVICE_ASSERT(
+          ((reinterpret_cast<uintptr_t>(cur.dst_ptr) | static_cast<uintptr_t>(cur.nbytes)) & 0xFu) == 0u,
+          "Zero-fill ChunkTask requires 16-byte alignment on dst and nbytes");
+      auto* dst_u4 = static_cast<uint4*>(cur.dst_ptr);
+      const uint32_t num_u4 = cur.nbytes >> 4;
+      for (uint32_t w = static_cast<uint32_t>(lane_id); w < num_u4; w += static_cast<uint32_t>(kWarpSize)) {
+        dst_u4[w] = uint4{0u, 0u, 0u, 0u};
+      }
+      if (has_next && next.use_tma) {
+        if (is_leader) {
+          if (s2g_in_flight > 0) {
+            cp_async_bulk_wait_group_read_0();
+          }
+          mbarrier_arrive_expect_tx(&smem->mbar[warp_id][stage], next.nbytes);
+          cp_async_bulk_g2s_evict_first(smem->chunk_buf[warp_id][stage], next.src_ptr, next.nbytes, &smem->mbar[warp_id][stage]);
+        }
+        s2g_in_flight = 0;
+        prefetched_g2s = true;
+      } else {
+        prefetched_g2s = false;
+      }
+      __syncwarp();
     } else {
       SYMM_DEVICE_ASSERT(
           cur.group_idx == kLseGroupIdx && (cur.nbytes & 0x3u) == 0u &&
@@ -165,7 +194,7 @@ __device__ __forceinline__ void cast_tma_process_task_range(
       for (uint32_t w = static_cast<uint32_t>(lane_id); w < num_words; w += static_cast<uint32_t>(kWarpSize)) {
         dst_u32[w] = src_u32[w];
       }
-      if (has_next && next.is_16b_aligned) {
+      if (has_next && next.use_tma) {
         if (is_leader) {
           if (s2g_in_flight > 0) {
             cp_async_bulk_wait_group_read_0();

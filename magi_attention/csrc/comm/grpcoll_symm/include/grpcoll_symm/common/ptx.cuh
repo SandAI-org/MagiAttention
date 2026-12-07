@@ -219,6 +219,83 @@ __device__ __forceinline__ void cp_reduce_async_bulk_add_f32(float* gmem_dst, co
 #endif
 }
 
+__device__ __forceinline__ void cp_reduce_async_bulk_add_bf16(__nv_bfloat16* gmem_dst, const void* smem_src, uint32_t nbytes) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+  const uint32_t smem_src_addr = cast_smem_ptr_to_uint(smem_src);
+  asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.bf16 [%0], [%1], %2;" : : "l"(gmem_dst), "r"(smem_src_addr), "r"(nbytes) : "memory");
+#else
+  (void)gmem_dst;
+  (void)smem_src;
+  (void)nbytes;
+  trap();
+#endif
+}
+
+__device__ __forceinline__ void cp_reduce_async_bulk_add_f16(__half* gmem_dst, const void* smem_src, uint32_t nbytes) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
+  const uint32_t smem_src_addr = cast_smem_ptr_to_uint(smem_src);
+  asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.noftz.f16 [%0], [%1], %2;" : : "l"(gmem_dst), "r"(smem_src_addr), "r"(nbytes) : "memory");
+#else
+  (void)gmem_dst;
+  (void)smem_src;
+  (void)nbytes;
+  trap();
+#endif
+}
+
+__device__ __forceinline__ uint4 multimem_ld_reduce_add_bf16x8(const void* mc_addr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint4 ret;
+  const uint64_t gaddr = static_cast<uint64_t>(__cvta_generic_to_global(mc_addr));
+  asm volatile("multimem.ld_reduce.global.add.acc::f32.v4.bf16x2 {%0, %1, %2, %3}, [%4];" : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(gaddr) : "memory");
+  return ret;
+#else
+  (void)mc_addr;
+  trap();
+  return uint4{0u, 0u, 0u, 0u};
+#endif
+}
+
+__device__ __forceinline__ uint4 multimem_ld_reduce_add_f16x8(const void* mc_addr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  uint4 ret;
+  const uint64_t gaddr = static_cast<uint64_t>(__cvta_generic_to_global(mc_addr));
+  asm volatile("multimem.ld_reduce.global.add.acc::f32.v4.f16x2 {%0, %1, %2, %3}, [%4];" : "=r"(ret.x), "=r"(ret.y), "=r"(ret.z), "=r"(ret.w) : "l"(gaddr) : "memory");
+  return ret;
+#else
+  (void)mc_addr;
+  trap();
+  return uint4{0u, 0u, 0u, 0u};
+#endif
+}
+
+__device__ __forceinline__ float4 multimem_ld_reduce_add_f32x4(const void* mc_addr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  float4 ret;
+  const uint64_t gaddr = static_cast<uint64_t>(__cvta_generic_to_global(mc_addr));
+  asm volatile("multimem.ld_reduce.global.add.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(ret.x), "=f"(ret.y), "=f"(ret.z), "=f"(ret.w) : "l"(gaddr) : "memory");
+  return ret;
+#else
+  (void)mc_addr;
+  trap();
+  return float4{0.0f, 0.0f, 0.0f, 0.0f};
+#endif
+}
+
+__device__ __forceinline__ void multimem_ld_reduce_add_f64x2(const void* mc_addr, double& d0, double& d1) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+  const uint64_t gaddr0 = static_cast<uint64_t>(__cvta_generic_to_global(mc_addr));
+  const uint64_t gaddr1 = gaddr0 + sizeof(double);
+  asm volatile("multimem.ld_reduce.global.add.f64 %0, [%1];" : "=d"(d0) : "l"(gaddr0) : "memory");
+  asm volatile("multimem.ld_reduce.global.add.f64 %0, [%1];" : "=d"(d1) : "l"(gaddr1) : "memory");
+#else
+  (void)mc_addr;
+  d0 = 0.0;
+  d1 = 0.0;
+  trap();
+#endif
+}
+
 __device__ __forceinline__ void cp_async_bulk_commit_group() {
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
   asm volatile("cp.async.bulk.commit_group;" ::: "memory");

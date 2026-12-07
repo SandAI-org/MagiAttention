@@ -2490,6 +2490,7 @@ class DistAttnRuntime:
             **partial_dkv_reduce_kwargs,
             buffer_name=buffer_name,
             kernel_barrier=kernel_barrier,
+            deterministic=self.deterministic or group_reduce_arg.deterministic,
         )
         nvtx.stop()
 
@@ -2595,6 +2596,7 @@ class DistAttnRuntime:
                 **partial_dq_reduce_kwargs,
                 buffer_name=buffer_name,
                 kernel_barrier=kernel_barrier,
+                deterministic=self.deterministic or group_reduce_arg.deterministic,
             )
             nvtx.stop()
         else:

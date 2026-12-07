@@ -63,7 +63,7 @@ void launch_reduce_owner_sum_avg_wait(uint32_t grid_x, bool is_avg, const Reduce
   constexpr size_t kSmemBytes = sizeof(ReduceOwnerSumAvgSmem<kReduceOwnerWarpsPerBlock, kWaitPerChunk>);
   static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerSumAvgSmem must fit within default 48 KiB dynamic shared memory");
 
-  if constexpr (std::is_same_v<OutT, float>) {
+  if constexpr (std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>) {
     if (!ctx.deterministic && ctx.acc_reduce && !is_avg) {
       reduce_owner_sum_avg_kernel<OutT, CommT, kWaitPerChunk, true, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, ctx.stream>>>(
           ctx.d_splits,
