@@ -14,6 +14,7 @@
 
 """Emit thresholded top-k candidates from a tiled score GEMM on SM100."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import NamedTuple, Optional
@@ -23,7 +24,6 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float16, Float32, Int32, Int64
 from cutlass._mlir import ir as mlir
-from cutlass.cutlass_dsl import JitCompiledFunction
 from quack import layout_utils
 from quack.compile_utils import make_fake_tensor
 from quack.cute_dsl_utils import (
@@ -290,10 +290,51 @@ class FusedScoreTopKSm100(GemmSm100):
         return ()
 
 
+def _compile_score_gemm(
+    kernel: FusedScoreTopKSm100,
+    *compile_args: object,
+    batched: bool,
+    ragged: bool,
+) -> Callable[..., None]:
+    """Compile a launcher across the QuACK layout and TVM-FFI stream ABIs."""
+    legacy_quack = not hasattr(GemmSm100, "rotate_batch_last")
+    gemm = kernel
+    if legacy_quack:
+        # QuACK 0.4.1 reads batch-last operands. Keep packed ragged A rank 2.
+        @cute.jit
+        def legacy_gemm(a, b, d, c, epilogue, scheduler, varlen, stream):
+            if cutlass.const_expr(batched):
+                b = layout_utils.select(b, [1, 2, 0])
+                if cutlass.const_expr(not ragged):
+                    a = layout_utils.select(a, [1, 2, 0])
+            elif cutlass.const_expr(not ragged):
+                a = layout_utils.expand(a, 2, 1)
+                b = layout_utils.expand(b, 2, 1)
+            kernel(a, b, d, c, epilogue, scheduler, varlen, stream)
+
+        gemm = legacy_gemm
+
+    compiled = cute.compile(
+        gemm,
+        *compile_args,
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        options="--enable-tvm-ffi",
+    )
+    if legacy_quack:
+        # CuTeDSL 4.4.2 omits the wrapper's environment stream from the ABI.
+        return compiled
+
+    def launch(*args: object) -> None:
+        # The direct QuACK 0.6.5 entry point retains the stream placeholder.
+        compiled(*args, None)
+
+    return launch
+
+
 @lru_cache(None)
 def _compile_fused_score_topk(
     has_window: bool, batched: bool, ragged: bool, fp16: bool
-) -> JitCompiledFunction:
+) -> Callable[..., None]:
     """Compile the candidate GEMM for the requested score layout."""
     s = cute.sym_int
     ab_dtype = Float16 if fp16 else Float32
@@ -331,24 +372,8 @@ def _compile_fused_score_topk(
         use_clc_persistence=True,
         use_pdl=False,
     )
-    gemm = kernel
-    if not hasattr(GemmSm100, "rotate_batch_last"):
-        # QuACK 0.4 expects batch-last operands at the GEMM entry point.
-        # Adapt the layouts at trace time and keep the caller's tensor ABI.
-        @cute.jit
-        def legacy_gemm(a, b, d, c, epilogue, scheduler, varlen, stream):
-            if cutlass.const_expr(batched):
-                b = layout_utils.select(b, [1, 2, 0])
-                if cutlass.const_expr(not ragged):
-                    a = layout_utils.select(a, [1, 2, 0])
-            elif cutlass.const_expr(not ragged):
-                a = layout_utils.expand(a, 2, 1)
-                b = layout_utils.expand(b, 2, 1)
-            kernel(a, b, d, c, epilogue, scheduler, varlen, stream)
-
-        gemm = legacy_gemm
-    return cute.compile(
-        gemm,
+    return _compile_score_gemm(
+        kernel,
         matrix(batched and not ragged),
         matrix(batched),
         None,
@@ -356,8 +381,8 @@ def _compile_fused_score_topk(
         args,
         make_fake_scheduler_args(False, False, s()),
         make_fake_varlen_args(True, False, False, s()) if ragged else None,
-        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-        options="--enable-tvm-ffi",
+        batched=batched,
+        ragged=ragged,
     )
 
 
@@ -395,7 +420,6 @@ def fused_score_topk_sm100(
         None,
         None,
     )
-    stream_arg = (None,) if hasattr(GemmSm100, "rotate_batch_last") else ()
     fn(
         a,
         b,
@@ -413,5 +437,4 @@ def fused_score_topk_sm100(
         ),
         sched,
         VarlenArguments(mCuSeqlensM=cu_rows) if panels is not None else None,
-        *stream_arg,
     )
