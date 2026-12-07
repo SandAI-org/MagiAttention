@@ -14,7 +14,6 @@ permissions:
   contents: read
 
 env:
-  CI_WORKSPACE_ROOT: /home/niubility2/ci_workspace
   STANDALONE_ARTIFACT_NAMESPACE: magi-attention
   # One H100-built wheel carries native code for both Hopper and Blackwell.
   MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY: '90,100,103'
@@ -105,6 +104,7 @@ jobs:
     environment: ${{ github.event_name == 'pull_request_target' && 'ci-internal' || '' }}
     runs-on: [ci-spot-job, h100]
     env:
+      CI_WORKSPACE_ROOT: ${{ secrets.CI_WORKSPACE_ROOT }}
       TASK_CI_PLATFORM: h100
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: 'safe.directory'
@@ -176,6 +176,7 @@ jobs:
     environment: ${{ github.event_name == 'pull_request_target' && 'ci-internal' || '' }}
     runs-on: [ci-spot-job, "${{ matrix.runner_label }}"]
     env:
+      CI_WORKSPACE_ROOT: ${{ secrets.CI_WORKSPACE_ROOT }}
       TASK_CI_PLATFORM: ${{ matrix.platform }}
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: 'safe.directory'

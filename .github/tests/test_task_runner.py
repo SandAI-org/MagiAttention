@@ -34,7 +34,7 @@ class TestTaskRunnerPreflight(unittest.TestCase):
         self.root = Path(tmp.name)
         commands = self.root / "bin"
         commands.mkdir()
-        # Run the real platform/profile validation; mock only the CUDA probes.
+        # Run the real platform/profile validation with simulated CUDA and mounts.
         python = commands / "python"
         python.write_text(
             "#!/bin/sh\n"
@@ -43,8 +43,16 @@ class TestTaskRunnerPreflight(unittest.TestCase):
         )
         smi = commands / "nvidia-smi"
         smi.write_text("#!/bin/sh\necho mocked-nvidia-smi\n")
+        findmnt = commands / "findmnt"
+        findmnt.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = "-T" ] && [ "$2" = "$CI_WORKSPACE_ROOT" ] || exit 1\n'
+            '[ -n "${MOCK_MOUNT_TARGET:-}" ] || exit 1\n'
+            'printf "%s\\n" "$MOCK_MOUNT_TARGET"\n'
+        )
         python.chmod(0o755)
         smi.chmod(0o755)
+        findmnt.chmod(0o755)
         self.env = dict(os.environ)
         # Host shell initialization can replace PATH and bypass the probe mocks.
         self.env.pop("BASH_ENV", None)
@@ -98,6 +106,46 @@ class TestTaskRunnerPreflight(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Untrusted CI must use runner-local storage", result.stderr)
         self.assertFalse((self.root / "wrong").exists())
+
+    def test_trusted_storage_accepts_a_mount_at_the_root_or_parent(self) -> None:
+        shared_root = self.root / "shared storage" / "ci"
+        shared_root.mkdir(parents=True)
+        self.env.update(
+            VALIDATION_CACHE_TRUSTED="true", CI_WORKSPACE_ROOT=str(shared_root)
+        )
+        for target in (shared_root, shared_root.parent):
+            with self.subTest(target=target):
+                self.env["MOCK_MOUNT_TARGET"] = str(target)
+                result = self._run()
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("cache_storage=shared", result.stdout)
+                self.assertNotIn(str(shared_root), result.stdout + result.stderr)
+                self.assertFalse(list(shared_root.glob(".*write-probe.*")))
+
+    def test_trusted_storage_rejects_absent_or_misplaced_mounts(self) -> None:
+        shared_root = self.root / "storage" / "ci"
+        shared_root.mkdir(parents=True)
+        self.env.update(
+            VALIDATION_CACHE_TRUSTED="true", CI_WORKSPACE_ROOT=str(shared_root)
+        )
+        for target in ("", "/", str(self.root)):
+            with self.subTest(target=target):
+                self.env["MOCK_MOUNT_TARGET"] = target
+                result = self._run()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Shared CI storage must be mounted", result.stderr)
+                self.assertNotIn(str(shared_root), result.stdout + result.stderr)
+                self.assertNotIn("mocked-CUDA-probe", result.stdout)
+
+    def test_trusted_storage_requires_a_configured_absolute_directory(self) -> None:
+        self.env["VALIDATION_CACHE_TRUSTED"] = "true"
+        for root in ("", "relative/path", str(self.root / "missing")):
+            with self.subTest(root=root):
+                self.env["CI_WORKSPACE_ROOT"] = root
+                result = self._run()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Set CI_WORKSPACE_ROOT", result.stderr)
+                self.assertNotIn("mocked-CUDA-probe", result.stdout)
 
     def test_invalid_platform_is_rejected(self) -> None:
         self.env["TASK_CI_PLATFORM"] = "not-a-platform"

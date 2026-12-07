@@ -38,6 +38,7 @@ from bench_sparse_analysis._common import (
     _find_free_gpu,
     _has_entry,
     _load_results,
+    _ncu_env,
     _out_dir,
     _results_path,
     _save_results,
@@ -545,11 +546,11 @@ def _phase6_ncu():
     scripts_dir = os.path.join(out, "ncu_scripts")
     os.makedirs(scripts_dir, exist_ok=True)
 
+    env = _ncu_env()
     script_template = """\
-import os, sys, torch
+import os
+import torch
 os.environ["CUDA_VISIBLE_DEVICES"] = "{GPU}"
-sys.path.insert(0, "/home/niubility2/cenzhiyao/MagiAttention")
-sys.path.insert(0, "/home/niubility2/cenzhiyao/MagiAttention/exps/attn/sparse")
 from magi_attention.functional import flex_flash_attn_func
 from magi_attention.utils.sparse_utils import generate_ranges_from_topk_indices
 torch.manual_seed(42)
@@ -612,7 +613,9 @@ print("[DONE]")
         ]
         print(f"  [{_ts()}] NCU {name}...", end=" ", flush=True)
         with open(csv_path, "w") as out_f:
-            subprocess.run(cmd, stdout=out_f, stderr=subprocess.STDOUT, timeout=1800)
+            subprocess.run(
+                cmd, stdout=out_f, stderr=subprocess.STDOUT, timeout=1800, env=env
+            )
         print("done", flush=True)
 
     print(f"\n[{_ts()}] Phase 6 NCU results in {out}/ncu_*.csv")

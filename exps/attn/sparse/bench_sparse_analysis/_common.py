@@ -18,6 +18,7 @@ import datetime
 import gc
 import json
 import os
+from pathlib import Path
 
 # ── Global config ──────────────────────────────────────────────
 NHQ, NHK, HD, KBS = 128, 1, 128, 128
@@ -52,6 +53,14 @@ def _out_dir(phase):
 
 def _results_path(phase):
     return os.path.join(_out_dir(phase), "results.json")
+
+
+def _ncu_env() -> dict[str, str]:
+    """Make the checkout and benchmark modules importable from the NCU child."""
+    python_paths = [str(Path(_SCRIPT_DIR).parents[2]), _SCRIPT_DIR]
+    if pythonpath := os.environ.get("PYTHONPATH"):
+        python_paths.append(pythonpath)
+    return {**os.environ, "PYTHONPATH": os.pathsep.join(python_paths)}
 
 
 # ── GPU selection ──────────────────────────────────────────────
