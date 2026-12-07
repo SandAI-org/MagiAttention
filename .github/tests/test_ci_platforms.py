@@ -79,7 +79,7 @@ def main() -> None:
 
     assert "MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED" not in h100
     assert b300["MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED"] == "1"
-    assert b300_fa4["MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED"] == "1"
+    assert "MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED" not in b300_fa4
 
     assert h100["CI_TEST_EXTENSIONS"] == "true"
     assert b300["CI_TEST_EXTENSIONS"] == "true"

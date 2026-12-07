@@ -27,7 +27,6 @@
       "runner_label": "b300",
       "test_environment": {
         "CI_TEST_EXTENSIONS": "false",
-        "MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED": "1",
         "MAGI_ATTENTION_JIT_COMPILE_DISABLED": "1",
         "MAGI_ATTENTION_TEST_FLASH_ATTN_CUTE_ARCHS": "sm100",
         "MAGI_ATTENTION_TEST_BACKEND": "fa4",
