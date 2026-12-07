@@ -96,13 +96,20 @@ constexpr size_t kMaxTmaChunkBytes = 32768;
 constexpr size_t kMaxCeSegments = 64;
 constexpr uint64_t kMinAvgCeSegmentBytes = 8ULL * 1024ULL * 1024ULL;
 
-// Per-slot macro-chunk signaling bounds for pipelined group_reduce streaming:
-// each single-CTA macro-chunk targets up to 4 MiB (~128 x 32 KiB TMA transfers), scales down
-// to 128 KiB on small payloads so all 8 send CTAs participate, and scales up dynamically on
-// multi-GiB payloads so total receiver chunks stay <= kMaxReduceMacroChunks.
+// Per-slot macro-chunk signaling bounds for cooperative all-CTA group_reduce streaming:
+// per-peer chunks stay <= kMaxReduceMacroChunksPerPeer so both sender and receiver chunk tables
+// remain bounded by kMaxReduceMacroChunks across any fan-in or fan-out routing topology.
 constexpr size_t kMaxReduceMacroChunks = 2048;
-constexpr uint64_t kTargetReduceMacroChunkBytes = 4ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kMinReduceMacroChunkBytes = 128ULL * 1024ULL;
+constexpr size_t kMaxReduceMacroChunksPerPeer = kMaxReduceMacroChunks / static_cast<size_t>(kMaxLsaRanks);
+constexpr uint64_t kMultiPeerReduceMacroChunkBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMinPairReduceMacroChunkBytes = 2ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxPairReduceMacroChunkBytes = 16ULL * 1024ULL * 1024ULL;
+
+// Synchronous single-stream group_reduce base threshold on caller_stream:
+// payloads up to max(kSyncSingleStreamReduceMaxBytes, num_remote_wait_ranks * kMultiPeerReduceMacroChunkBytes)
+// execute send and full-SM owner reduction back-to-back on caller_stream without cross-stream events
+// or per-chunk TMA drains.
+constexpr uint64_t kSyncSingleStreamReduceMaxBytes = 32ULL * 1024ULL * 1024ULL;
 
 // Slot base alignment matches NCCL symmetric window alignment (4096 B).
 constexpr size_t kSlotAlignBytes = 4096;
@@ -122,6 +129,7 @@ static_assert(kSlotAlignBytes % kGroupAlignBytes == 0, "kSlotAlignBytes must be 
 static_assert(kWinAlignBytes % kSlotAlignBytes == 0, "kWinAlignBytes must be a multiple of kSlotAlignBytes");
 static_assert(kMaxTmaChunkBytes % kDataUnitBytes == 0, "kMaxTmaChunkBytes must be a multiple of kDataUnitBytes");
 static_assert(kMaxReduceMacroChunks > static_cast<size_t>(kMaxLsaRanks), "kMaxReduceMacroChunks must exceed kMaxLsaRanks");
+static_assert((kMaxReduceMacroChunks % static_cast<size_t>(kMaxLsaRanks)) == 0, "kMaxReduceMacroChunks must be divisible by kMaxLsaRanks");
 static_assert((kMaxReduceMacroChunks % 32) == 0, "kMaxReduceMacroChunks must be divisible by 32 for warp bitset caching");
 
 } // namespace magi_attn_comm::grpcoll_symm

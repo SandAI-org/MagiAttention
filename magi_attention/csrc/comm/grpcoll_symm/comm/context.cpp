@@ -98,6 +98,7 @@ PooledCudaEvent::PooledCudaEvent(PooledCudaEvent&& other) noexcept
       device_id_(std::exchange(other.device_id_, -1)),
       pool_(std::move(other.pool_)),
       recorded_(std::exchange(other.recorded_, false)),
+      recorded_stream_(std::exchange(other.recorded_stream_, nullptr)),
       deferred_wait_hook_(std::exchange(other.deferred_wait_hook_, nullptr)) {}
 
 PooledCudaEvent& PooledCudaEvent::operator=(PooledCudaEvent&& other) noexcept {
@@ -107,6 +108,7 @@ PooledCudaEvent& PooledCudaEvent::operator=(PooledCudaEvent&& other) noexcept {
     device_id_ = std::exchange(other.device_id_, -1);
     pool_ = std::move(other.pool_);
     recorded_ = std::exchange(other.recorded_, false);
+    recorded_stream_ = std::exchange(other.recorded_stream_, nullptr);
     deferred_wait_hook_ = std::exchange(other.deferred_wait_hook_, nullptr);
   }
   return *this;
@@ -121,6 +123,7 @@ void PooledCudaEvent::record(cudaStream_t stream) const {
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaEventRecord(event_, stream));
   recorded_ = true;
+  recorded_stream_ = stream;
 }
 
 void PooledCudaEvent::wait(cudaStream_t stream) const {
@@ -133,6 +136,18 @@ void PooledCudaEvent::wait(cudaStream_t stream) const {
     }
   }
   if (!recorded_) {
+    return;
+  }
+  CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream, event_, 0));
+}
+
+void PooledCudaEvent::wait_if_different_stream(cudaStream_t stream) const {
+  SYMM_HOST_ASSERT(event_ != nullptr, "Cannot wait on an empty PooledCudaEvent");
+  if (deferred_wait_hook_) {
+    wait(stream);
+    return;
+  }
+  if (!recorded_ || (recorded_stream_ == stream && stream != cudaStreamPerThread)) {
     return;
   }
   CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream, event_, 0));
@@ -180,6 +195,7 @@ void PooledCudaEvent::release() noexcept {
     }
   }
   recorded_ = false;
+  recorded_stream_ = nullptr;
   if (event_ == nullptr) {
     return;
   }

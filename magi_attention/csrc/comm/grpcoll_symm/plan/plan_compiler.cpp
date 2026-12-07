@@ -419,6 +419,11 @@ TransferPlan compile_group_cast_plan(
   plan.in_num_tokens = in_tokens_per_rank[rank];
   plan.out_num_tokens = out_tokens_per_rank[rank];
   plan.staging_num_tokens = out_tokens_per_rank[rank];
+  uint64_t cast_staging_bytes = static_cast<uint64_t>(plan.staging_num_tokens) * static_cast<uint64_t>(lse_row_bytes);
+  for (int g = 0; g < num_groups; ++g) {
+    cast_staging_bytes += static_cast<uint64_t>(plan.staging_num_tokens) * static_cast<uint64_t>(plan.comm_tb[g]);
+  }
+  plan.total_staging_bytes = cast_staging_bytes;
   plan.total_recv_tokens = out_tokens_per_rank[rank];
   plan.local_cast_layout = cast_layouts[rank];
   plan.local_slot_bytes = cast_layouts[rank].slot_bytes;
@@ -624,11 +629,19 @@ TransferPlan compile_group_reduce_plan(
     // Group staging tokens contiguously per source rank so multi-split sender streams coalesce
     // into contiguous transfers and map monotonically to per-source macro-chunk indices.
     size_t staging_cursor = 0;
+    size_t max_src_tokens_r = 0;
+    int num_remote_srcs_r = 0;
     for (int src = 0; src < world_size; ++src) {
       src_staging_base[r][src] = staging_cursor;
       const size_t tok_cnt = recv_tokens_from_src[r][src];
       SYMM_HOST_ASSERT(tok_cnt <= std::numeric_limits<size_t>::max() - staging_cursor, "Reduce staging token count overflow");
       staging_cursor += tok_cnt;
+      if (tok_cnt > max_src_tokens_r) {
+        max_src_tokens_r = tok_cnt;
+      }
+      if (src != r && tok_cnt > 0) {
+        ++num_remote_srcs_r;
+      }
     }
     staging_tokens_per_rank[r] = staging_cursor;
 
@@ -638,11 +651,11 @@ TransferPlan compile_group_reduce_plan(
         staging_cursor == 0 || bytes_per_staging_tok <= std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(staging_cursor),
         "Total staging byte size overflow");
     const uint64_t total_staging_bytes_r = static_cast<uint64_t>(staging_cursor) * bytes_per_staging_tok;
-    const uint64_t wave_scaled_bytes = std::max<uint64_t>(kMinReduceMacroChunkBytes, ceil_div(total_staging_bytes_r, uint64_t{24}));
-    const uint64_t target_chunk_bytes = std::min<uint64_t>(kTargetReduceMacroChunkBytes, wave_scaled_bytes);
+    const uint64_t target_chunk_bytes = (num_remote_srcs_r >= 4)
+        ? kMultiPeerReduceMacroChunkBytes
+        : std::clamp<uint64_t>(ceil_div(total_staging_bytes_r, uint64_t{16}), kMinPairReduceMacroChunkBytes, kMaxPairReduceMacroChunkBytes);
     const size_t target_mc_tokens = static_cast<size_t>(ceil_div(target_chunk_bytes, bytes_per_staging_tok));
-    constexpr size_t kMaxChunksBudget = kMaxReduceMacroChunks - static_cast<size_t>(kMaxLsaRanks);
-    const size_t budget_mc_tokens = staging_cursor > 0 ? ceil_div(staging_cursor, kMaxChunksBudget) : size_t{1};
+    const size_t budget_mc_tokens = max_src_tokens_r > 0 ? ceil_div(max_src_tokens_r, kMaxReduceMacroChunksPerPeer) : size_t{1};
     const size_t mc_tokens_r = align_up(std::max<size_t>(1, std::max(target_mc_tokens, budget_mc_tokens)), size_t{4});
     SYMM_HOST_ASSERT(mc_tokens_r <= std::numeric_limits<uint32_t>::max(), "macro_chunk_tokens overflows uint32_t");
     macro_chunk_tokens_per_rank[r] = static_cast<uint32_t>(mc_tokens_r);
@@ -652,7 +665,9 @@ TransferPlan compile_group_reduce_plan(
       chunk_slot_base[r][src] = static_cast<uint16_t>(chunk_cursor);
       const size_t tok_cnt = recv_tokens_from_src[r][src];
       if (tok_cnt > 0) {
-        chunk_cursor += ceil_div(tok_cnt, mc_tokens_r);
+        const size_t src_chunks = ceil_div(tok_cnt, mc_tokens_r);
+        SYMM_HOST_ASSERT(src_chunks <= kMaxReduceMacroChunksPerPeer, "Per-source macro-chunk count exceeds kMaxReduceMacroChunksPerPeer");
+        chunk_cursor += src_chunks;
       }
     }
     SYMM_HOST_ASSERT(chunk_cursor <= kMaxReduceMacroChunks, "Receiver macro-chunk count exceeds kMaxReduceMacroChunks");
@@ -745,6 +760,7 @@ TransferPlan compile_group_reduce_plan(
   plan.in_num_tokens = in_tokens_per_rank[rank];
   plan.out_num_tokens = out_tokens_per_rank[rank];
   plan.staging_num_tokens = staging_tokens_per_rank[rank];
+  plan.total_staging_bytes = static_cast<uint64_t>(plan.staging_num_tokens) * bytes_per_staging_tok;
   plan.total_recv_tokens = staging_tokens_per_rank[rank];
   plan.local_reduce_layout = reduce_layouts[rank];
   plan.local_slot_bytes = reduce_layouts[rank].slot_bytes;
@@ -778,8 +794,8 @@ TransferPlan compile_group_reduce_plan(
   }
 
   // Emit per-destination staging transfers in rotated peer order (rank + 1 + dst_step) % world_size
-  // sliced along receiver macro-chunk boundaries so each single CTA can publish macro-chunk arrival
-  // independently, while also collecting unsplit bulk Copy Engine segments for deferred epilogues.
+  // sliced along receiver macro-chunk boundaries so all send CTAs cooperate on one peer's macro-chunk
+  // at a time before publishing macro-chunk arrival, while also collecting unsplit Copy Engine segments.
   const bool candidate_for_ce = (!requires_dtype_cast && !has_lse && plan.input_tb == plan.comm_tb);
   std::vector<TokenTransferInterval> chunk_ivs;
   for (int dst_step = 0; dst_step < world_size; ++dst_step) {
@@ -875,6 +891,7 @@ TransferPlan compile_group_reduce_plan(
     }
     SYMM_HOST_ASSERT(iv_idx == coalesced.size() && iv_rel == 0, "Unconsumed coalesced transfer interval after macro-chunk slicing");
   }
+  SYMM_HOST_ASSERT(plan.send_macro_chunks.size() <= kMaxReduceMacroChunks, "Sender macro-chunk count exceeds kMaxReduceMacroChunks");
   std::sort(plan.remote_notify_ranks.begin(), plan.remote_notify_ranks.end());
 
   if (candidate_for_ce && !plan.ce_segments.empty() && plan.ce_segments.size() <= kMaxCeSegments) {

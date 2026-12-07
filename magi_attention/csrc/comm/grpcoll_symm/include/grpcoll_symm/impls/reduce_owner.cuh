@@ -155,11 +155,6 @@ __device__ __forceinline__ AccT reduce_fma_rn(AccT a, AccT b, AccT c) {
   }
 }
 
-template <typename T>
-__device__ __forceinline__ T warp_bcast_lane0(T val) {
-  return __shfl_sync(0xffffffffu, val, 0);
-}
-
 __device__ __forceinline__ size_t find_reduce_split_idx(const ReduceSplitDesc* __restrict__ splits, size_t num_splits, uint32_t sched_tok) {
   size_t lo = 0;
   size_t hi = num_splits;
@@ -198,6 +193,7 @@ __device__ __forceinline__ void wait_reduce_chunk_ready(
   const uint64_t* addr = local_ws->reduce_chunk_ready_ptr(buf_idx, slot_idx, static_cast<size_t>(chunk_idx));
   const uint64_t start_ns = (timeout_ms > 0 && lane_id == 0) ? globaltimer_ns() : 0ULL;
   const uint64_t timeout_ns = timeout_ms * 1000000ULL;
+  uint32_t sleep_ns = 128u;
 
   while (true) {
     uint32_t lane0_state = 0u; // bit 0: ready, bit 1: timed out
@@ -231,7 +227,10 @@ __device__ __forceinline__ void wait_reduce_chunk_ready(
       __syncwarp();
       trap();
     }
-    nanosleep_u32(256u);
+    nanosleep_u32(sleep_ns);
+    if (sleep_ns < 1024u) {
+      sleep_ns <<= 1;
+    }
   }
 
   // Execute one coalesced warp-wide system-scope acquire load after lane 0 observes epoch arrival
@@ -291,12 +290,14 @@ __device__ __forceinline__ void ensure_split_token_chunks_ready(
 }
 
 template <typename OutT, typename CommT, bool kWaitPerChunk, bool kUseBulkAtomicAddF32, int kBlockThreads = kReduceOwnerThreads>
-__global__ __launch_bounds__(kBlockThreads) void reduce_owner_sum_avg_kernel(
+__global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
     const ReduceSrcEntry* __restrict__ d_entries,
     const uint8_t* __restrict__ local_slot_base,
     const SymmWorkspace* __restrict__ local_ws,
+    const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
+    uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
     int num_groups,
     size_t out_num_tokens,
@@ -308,6 +309,7 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_sum_avg_kernel(
     int buf_idx,
     int slot_idx,
     int self_rank,
+    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms) {
   SYMM_STATIC_ASSERT(!kUseBulkAtomicAddF32 || std::is_same_v<OutT, float>, "kUseBulkAtomicAddF32 requires OutT == float");
@@ -339,10 +341,6 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_sum_avg_kernel(
   } else {
     (void)local_ws;
     (void)macro_chunk_tokens;
-    (void)buf_idx;
-    (void)slot_idx;
-    (void)self_rank;
-    (void)epoch;
     (void)timeout_ms;
   }
 
@@ -677,21 +675,18 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_sum_avg_kernel(
     }
   }
 
-  if (s2g_in_flight > 0) {
-    if (is_leader) {
-      cp_async_bulk_wait_group_0();
-    }
-    __syncwarp();
-  }
+  reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);
 }
 
 template <typename OutT, typename CommT, typename LseT, bool kWaitPerChunk, int kBlockThreads = kReduceOwnerThreads>
-__global__ __launch_bounds__(kBlockThreads) void reduce_owner_lse_kernel(
+__global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
     const ReduceSrcEntry* __restrict__ d_entries,
     const uint8_t* __restrict__ local_slot_base,
     const SymmWorkspace* __restrict__ local_ws,
+    const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
+    uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
     LseT* __restrict__ output_lse_ptr,
     int num_groups,
@@ -704,6 +699,7 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_lse_kernel(
     int buf_idx,
     int slot_idx,
     int self_rank,
+    int world_size,
     uint64_t epoch,
     uint64_t timeout_ms) {
   if (num_splits == 0 || out_num_tokens == 0) {
@@ -733,10 +729,6 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_lse_kernel(
   } else {
     (void)local_ws;
     (void)macro_chunk_tokens;
-    (void)buf_idx;
-    (void)slot_idx;
-    (void)self_rank;
-    (void)epoch;
     (void)timeout_ms;
   }
 
@@ -926,12 +918,7 @@ __global__ __launch_bounds__(kBlockThreads) void reduce_owner_lse_kernel(
     }
   }
 
-  if (s2g_in_flight > 0) {
-    if (is_leader) {
-      cp_async_bulk_wait_group_0();
-    }
-    __syncwarp();
-  }
+  reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);
 }
 
 #endif // __CUDACC__

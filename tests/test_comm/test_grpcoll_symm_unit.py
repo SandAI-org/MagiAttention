@@ -522,6 +522,36 @@ class TestGrpCollSymmUnit(TestCase):
             frag_plan.max_slot_bytes, frag_splits * (ws - 1) * 3 * 2048
         )
 
+    def test_compile_group_reduce_plan_asymmetric_fanout_per_peer_macro_chunk_bound(
+        self,
+    ) -> None:
+        # Asymmetric 1-to-7 fan-out where rank 0 sends 2 GiB to each of ranks 1..7 (14 GiB total
+        # outgoing on rank 0 while each receiver only has 1 remote source) must bound per-peer
+        # macro-chunks to <= 256 so sender send_macro_chunks stays <= 2048 on rank 0.
+        ws = 8
+        toks_per_dst = 524_288  # 524,288 * 4096 B = 2 GiB per destination rank
+        in_splits = [
+            [toks_per_dst for dst in range(1, ws)] if r == 0 else [] for r in range(ws)
+        ]
+        dst_idx = [list(range(1, ws)) if r == 0 else [] for r in range(ws)]
+        out_splits = [[] if r == 0 else [toks_per_dst] for r in range(ws)]
+        src_idxs = [[] if r == 0 else [[0]] for r in range(ws)]
+        tb = [4096]
+
+        for r in range(ws):
+            plan = magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=r,
+                world_size=ws,
+                input_split_sizes_per_rank=in_splits,
+                output_split_sizes_per_rank=out_splits,
+                dst_index_per_rank=dst_idx,
+                src_indices_per_rank=src_idxs,
+                input_tb=tb,
+                comm_tb=tb,
+                output_tb=tb,
+            )
+            self.assertGreaterEqual(plan.max_slot_bytes, toks_per_dst * tb[0])
+
 
 class TestGrpCollSymmHandleAndArg(TestCase):
     """Pure-Python host unit tests for GrpCollSymmHandle and SymmGroupCollectiveArg."""
