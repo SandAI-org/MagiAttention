@@ -718,6 +718,9 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             gc_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
                 self.process_group, GrpCollBufferName.GroupCastDefault
             )
+            gr_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                self.process_group, GrpCollBufferName.GroupReduceDefault
+            )
 
         for hide_tail in ("0", "1"):
             for degree in ALL_OVERLAP_DEGREES:
@@ -741,7 +744,8 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                     overlap_config=ov_cfg,
                     extra_env=extra,
                 )
-                epoch_before = gc_def_buf.epoch
+                gc_epoch_before = gc_def_buf.epoch
+                gr_epoch_before = gr_def_buf.epoch
                 symm_res = self._run_dist_attn_step(
                     native_mode="symm",
                     q_global=q,
@@ -758,10 +762,11 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 runtime = symm_res["mgr"].dist_attn_runtime
                 self.assertEqual(runtime.overlap_degree, degree)
                 self.assertEqual(symm_res["save_tail_stage"], hide_tail == "1")
-                expected_epoch_delta = (
-                    (3 * degree - 1) if hide_tail == "1" else (3 * degree)
+                expected_gc_delta = (
+                    (2 * degree - 1) if hide_tail == "1" else (2 * degree)
                 )
-                self.assertEqual(gc_def_buf.epoch - epoch_before, expected_epoch_delta)
+                self.assertEqual(gc_def_buf.epoch - gc_epoch_before, expected_gc_delta)
+                self.assertEqual(gr_def_buf.epoch - gr_epoch_before, degree)
                 self._assert_matches_a2av_and_reference(
                     case_name=f"ws{ws}_d{degree}_tail{hide_tail}",
                     symm_res=symm_res,
@@ -804,7 +809,8 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                     overlap_config=ov_doc,
                     extra_env=extra,
                 )
-                epoch_before = gc_def_buf.epoch
+                gc_epoch_before = gc_def_buf.epoch
+                gr_epoch_before = gr_def_buf.epoch
                 symm_doc = self._run_dist_attn_step(
                     native_mode="symm",
                     q_global=q,
@@ -821,10 +827,11 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertEqual(
                     symm_doc["mgr"].dist_attn_runtime.overlap_degree, degree
                 )
-                expected_epoch_delta = (
-                    (3 * degree - 1) if hide_tail == "1" else (3 * degree)
+                expected_gc_delta = (
+                    (2 * degree - 1) if hide_tail == "1" else (2 * degree)
                 )
-                self.assertEqual(gc_def_buf.epoch - epoch_before, expected_epoch_delta)
+                self.assertEqual(gc_def_buf.epoch - gc_epoch_before, expected_gc_delta)
+                self.assertEqual(gr_def_buf.epoch - gr_epoch_before, degree)
                 self._assert_matches_a2av_and_reference(
                     case_name=f"ws{ws}_varlen_doc_d{degree}_tail{hide_tail}",
                     symm_res=symm_doc,
@@ -1408,8 +1415,13 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             gc_empty_buf = grpcoll_buffer_mgr.get_symm_buffer(
                 self.process_group, GrpCollBufferName.GroupCastDefault
             )
+            gr_empty_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                self.process_group, GrpCollBufferName.GroupReduceDefault
+            )
             self.assertEqual(gc_empty_buf.epoch, 0)
             self.assertGreater(gc_empty_buf.slot_stride_bytes, 0)
+            self.assertEqual(gr_empty_buf.epoch, 0)
+            self.assertGreater(gr_empty_buf.slot_stride_bytes, 0)
 
         self._run_dist_attn_step(
             native_mode="symm",
@@ -1682,6 +1694,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             max_num_chunks=128,
         )
         prev_stride = 0
+        prev_gr_stride = 0
         last_inputs: (
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None
         ) = None
@@ -1717,13 +1730,18 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             )
             last_a2av_res = a2av_growth
 
-            epoch_before = 0
+            gc_epoch_before = 0
+            gr_epoch_before = 0
             if idx > 0:
                 with switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
                     gc_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
                         self.process_group, GrpCollBufferName.GroupCastDefault
                     )
-                epoch_before = gc_def_buf.epoch
+                    gr_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                        self.process_group, GrpCollBufferName.GroupReduceDefault
+                    )
+                gc_epoch_before = gc_def_buf.epoch
+                gr_epoch_before = gr_def_buf.epoch
 
             symm_res = self._run_dist_attn_step(
                 native_mode="symm",
@@ -1742,12 +1760,24 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 gc_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
                     self.process_group, GrpCollBufferName.GroupCastDefault
                 )
+                gr_def_buf = grpcoll_buffer_mgr.get_symm_buffer(
+                    self.process_group, GrpCollBufferName.GroupReduceDefault
+                )
             cur_stride = gc_def_buf.slot_stride_bytes
+            cur_gr_stride = gr_def_buf.slot_stride_bytes
             self.assertGreater(cur_stride, 0)
+            self.assertGreater(cur_gr_stride, 0)
             if idx > 0:
                 self.assertGreater(cur_stride, prev_stride)
-                expected_delta = (3 * 3 - 1) if symm_res["save_tail_stage"] else (3 * 3)
-                self.assertEqual(gc_def_buf.epoch - epoch_before, expected_delta)
+                if idx > 1:
+                    self.assertGreater(cur_gr_stride, prev_gr_stride)
+                else:
+                    self.assertGreaterEqual(cur_gr_stride, prev_gr_stride)
+                expected_gc_delta = (
+                    (2 * 3 - 1) if symm_res["save_tail_stage"] else (2 * 3)
+                )
+                self.assertEqual(gc_def_buf.epoch - gc_epoch_before, expected_gc_delta)
+                self.assertEqual(gr_def_buf.epoch - gr_epoch_before, 3)
             self._assert_matches_a2av_and_reference(
                 case_name=f"ws{ws}_window_growth_step{idx}",
                 symm_res=symm_res,
@@ -1761,6 +1791,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 mask_types=[AttnMaskType.FULL],
             )
             prev_stride = cur_stride
+            prev_gr_stride = cur_gr_stride
 
         assert last_inputs is not None and last_a2av_res is not None
         q_last, k_last, v_last, do_last = last_inputs

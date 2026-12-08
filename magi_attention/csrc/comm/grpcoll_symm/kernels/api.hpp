@@ -39,12 +39,15 @@ namespace magi_attn_comm::grpcoll_symm {
 constexpr int kDefaultCastSendMaxCtas = 8;
 constexpr int kSyncCastSendMaxCtas = 8;
 constexpr int kSyncSinglePeerCastSendMaxCtas = 16;
-constexpr int kDefaultReduceSendMaxCtas = 16;
+constexpr int kDefaultReduceSendMaxCtas = 8;
 constexpr int kSyncReduceSendMaxCtas = 16;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
 constexpr int kSyncReduceOwnerMaxCtas = 48;
-constexpr int kDefaultReduceMultimemMaxCtas = 16;
+constexpr int kDefaultReduceMultimemMaxCtas = 8;
 constexpr int kSyncMultimemStageMaxCtas = 32;
+constexpr int kDefaultDirectReduceSendMaxCtas = 8;
+constexpr int kDefaultDirectCastReduceSendMaxCtas = 16;
+constexpr int kSyncDirectReduceSendMaxCtas = 32;
 
 void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
@@ -77,6 +80,18 @@ void launch_reduce_cast_send(
     const SendControlArgs& ctrl,
     bool macro_chunk_notify = false,
     int max_ctas = kDefaultReduceSendMaxCtas);
+
+void launch_direct_reduce_send(
+    cudaStream_t stream,
+    const ChunkTask* d_tasks,
+    size_t num_tasks,
+    const std::array<const void*, kMaxDataGroups>& input_ptrs,
+    SymmDType input_dtype,
+    SymmDType output_dtype,
+    const DirectOutputPeerAddrs& out_peer_addrs,
+    const LsaPeerAddrs& peer_ws_addrs,
+    const SendControlArgs& ctrl,
+    int max_ctas = kDefaultDirectReduceSendMaxCtas);
 
 void launch_reduce_owner(
     cudaStream_t stream,

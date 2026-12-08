@@ -52,7 +52,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("can_use_multimem", &TransferPlan::can_use_multimem)
       .def_readonly("mm_can_use_ce", &TransferPlan::mm_can_use_ce)
       .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
-      .def_readonly("total_mm_tokens", &TransferPlan::total_mm_tokens);
+      .def_readonly("total_mm_tokens", &TransferPlan::total_mm_tokens)
+      .def_property_readonly("num_chunk_tasks", [](const TransferPlan& p) { return p.chunk_tasks.size(); })
+      .def_property_readonly("num_direct_chunk_tasks", [](const TransferPlan& p) { return p.direct_chunk_tasks.size(); });
 
   m.def(
       "compile_group_cast_plan",
@@ -157,7 +159,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("device_id", &SymmContext::device_id)
       .def_property_readonly("group_rank", &SymmContext::group_rank)
       .def_property_readonly("group_size", &SymmContext::group_size)
-      .def_property_readonly("supports_multimem", &SymmContext::supports_multimem);
+      .def_property_readonly("supports_multimem", &SymmContext::supports_multimem)
+      .def("allocate_symm_tensor", &SymmContext::allocate_symm_tensor, py::arg("sizes"), py::arg("dtype"))
+      .def("clear_symm_tensors", &SymmContext::clear_symm_tensors);
 
   py::class_<SymmBuffer, std::shared_ptr<SymmBuffer>>(m, "SymmBuffer")
       .def(py::init<std::shared_ptr<SymmContext>, int, int>(), py::arg("ctx"), py::arg("buf_idx"), py::arg("num_slots"))

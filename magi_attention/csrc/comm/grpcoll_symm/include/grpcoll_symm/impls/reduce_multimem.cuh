@@ -41,6 +41,15 @@ namespace magi_attn_comm::grpcoll_symm {
 constexpr int kReduceMultimemThreads = 256;
 constexpr int kReduceMultimemWarpsPerBlock = kReduceMultimemThreads / kWarpSize;
 constexpr size_t kReduceMultimemMaxLaneVecBytes = 128;
+constexpr size_t kReduceMultimemSmemStageBytes = static_cast<size_t>(kWarpSize) * kReduceMultimemMaxLaneVecBytes;
+
+template <int kWarpsPerBlock = kReduceMultimemWarpsPerBlock>
+struct alignas(128) ReduceMultimemSmem {
+  alignas(128) uint8_t stage_buf[kWarpsPerBlock][2][kReduceMultimemSmemStageBytes];
+};
+
+SYMM_STATIC_ASSERT(alignof(ReduceMultimemSmem<>) == 128, "ReduceMultimemSmem must be 128-byte aligned");
+SYMM_STATIC_ASSERT(sizeof(ReduceMultimemSmem<>) <= 227 * 1024, "ReduceMultimemSmem must fit within SM90+ per-CTA dynamic shared memory limit");
 
 template <typename OutT, typename CommT>
 __host__ __device__ __forceinline__ constexpr int reduce_multimem_unroll() noexcept {
@@ -99,8 +108,8 @@ __device__ __forceinline__ void multimem_load_reduce_vec(AlignedVec<CommT, kVec>
   }
 }
 
-template <typename OutT, typename CommT, int kBlockThreads = kReduceMultimemThreads>
-__global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
+template <typename OutT, typename CommT, bool kUseBulkAtomicAdd, int kBlockThreads = kReduceMultimemThreads>
+__global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
     const MultimemReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
     const uint8_t* __restrict__ mc_slot_base,
@@ -122,6 +131,9 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
     int world_size,
     uint64_t epoch,
     uint64_t timeout_ms) {
+  SYMM_STATIC_ASSERT(
+      !kUseBulkAtomicAdd || std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>,
+      "kUseBulkAtomicAdd requires OutT in {float, __nv_bfloat16, __half}");
   if (num_splits == 0 || out_num_tokens == 0) {
     return;
   }
@@ -138,10 +150,16 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
   constexpr int kVec = reduce_owner_vec_elems<OutT, CommT>();
   constexpr int kUnroll = reduce_multimem_unroll<OutT, CommT>();
   constexpr size_t kWarpTileVecs = reduce_multimem_warp_tile_vecs<OutT, CommT>();
+  constexpr size_t kOutVecBytes = sizeof(OutT) * static_cast<size_t>(kVec);
   constexpr int kWarpsPerBlock = kBlockThreads / kWarpSize;
+  using SmemT = ReduceMultimemSmem<kWarpsPerBlock>;
+
+  extern __shared__ __align__(128) uint8_t smem_raw[];
+  auto* smem = reinterpret_cast<SmemT*>(smem_raw);
 
   const int warp_id = static_cast<int>(threadIdx.x) / kWarpSize;
   const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
+  const bool is_leader = elect_one_sync();
 
   const size_t vecs_per_token = elems_per_token / static_cast<size_t>(kVec);
   const size_t total_vecs_per_group = out_num_tokens * vecs_per_token;
@@ -151,6 +169,9 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
 
   bool has_cached_split = false;
   MultimemReduceSplitDesc cached_sp{};
+  size_t cached_split_idx = 0;
+  int stage = 0;
+  int s2g_in_flight = 0;
 
   for (size_t cta_tile = static_cast<size_t>(blockIdx.x); cta_tile < num_cta_tiles; cta_tile += static_cast<size_t>(gridDim.x)) {
     const size_t tile_idx = cta_tile * static_cast<size_t>(kWarpsPerBlock) + static_cast<size_t>(warp_id);
@@ -164,11 +185,13 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
     if (tile_vec_start >= total_vecs_per_group) {
       continue;
     }
+    const size_t rem_vecs = total_vecs_per_group - tile_vec_start;
+    const size_t valid_vecs = rem_vecs < kWarpTileVecs ? rem_vecs : kWarpTileVecs;
 
     const uint32_t start_sched_tok = static_cast<uint32_t>(tile_vec_start / vecs_per_token);
     if (!has_cached_split || start_sched_tok < cached_sp.sched_token_off || (start_sched_tok - cached_sp.sched_token_off) >= cached_sp.num_tokens) {
-      const size_t split_idx = find_multimem_split_idx(d_splits, num_splits, start_sched_tok);
-      cached_sp = d_splits[split_idx];
+      cached_split_idx = find_multimem_split_idx(d_splits, num_splits, start_sched_tok);
+      cached_sp = d_splits[cached_split_idx];
       has_cached_split = true;
     }
 
@@ -185,6 +208,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
 
       const size_t split_rel_vec = tile_vec_start - split_vec_begin;
       const size_t out_vec_base = static_cast<size_t>(sp.out_token_off) * vecs_per_token + split_rel_vec;
+      OutT* out_tile_ptr = out_group_ptr + out_vec_base * static_cast<size_t>(kVec);
 
       AlignedVec<CommT, kVec> mm_vec[kUnroll];
       if (sp_mode == MultimemSplitMode::kMultimem) {
@@ -205,46 +229,97 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
         }
       }
 
-      AlignedVec<OutT, kVec> old_vec[kUnroll];
-      if (acc_reduce) {
+      if constexpr (kUseBulkAtomicAdd) {
+        if (s2g_in_flight >= 2) {
+          if (is_leader) {
+            cp_async_bulk_wait_group_read_1();
+          }
+          __syncwarp();
+        }
+        auto* smem_stage_out = reinterpret_cast<OutT*>(smem->stage_buf[warp_id][stage]);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
-          const size_t out_vec_idx = out_vec_base + static_cast<size_t>(u * kWarpSize + lane_id);
-          old_vec[u].load(out_group_ptr + out_vec_idx * static_cast<size_t>(kVec));
+          AlignedVec<OutT, kVec> res_vec;
+          convert_aligned_vec<CommT, OutT, kVec>(res_vec, mm_vec[u]);
+          res_vec.store(smem_stage_out + static_cast<size_t>(u * kWarpSize + lane_id) * static_cast<size_t>(kVec));
         }
-      }
+        __syncwarp();
+        if (is_leader) {
+          fence_proxy_async_shared_cta();
+          constexpr uint32_t kFullTileBytes = static_cast<uint32_t>(kWarpTileVecs * kOutVecBytes);
+          cp_reduce_async_bulk_add_typed(out_tile_ptr, smem_stage_out, kFullTileBytes);
+          cp_async_bulk_commit_group();
+        }
+        __syncwarp();
+        stage ^= 1;
+        if (s2g_in_flight < 2) {
+          ++s2g_in_flight;
+        }
+      } else {
+        AlignedVec<OutT, kVec> old_vec[kUnroll];
+        if (acc_reduce) {
+#pragma unroll
+          for (int u = 0; u < kUnroll; ++u) {
+            old_vec[u].load(out_tile_ptr + static_cast<size_t>(u * kWarpSize + lane_id) * static_cast<size_t>(kVec));
+          }
+        }
 
-#pragma unroll
-      for (int u = 0; u < kUnroll; ++u) {
-        AlignedVec<OutT, kVec> res_vec;
-        if (sp_mode == MultimemSplitMode::kZeroSource) {
-#pragma unroll
-          for (int v = 0; v < kVec; ++v) {
-            res_vec.data.elems[v] = symm_cast_scalar<OutT>(AccT(0));
+        if (s2g_in_flight >= 2) {
+          if (is_leader) {
+            cp_async_bulk_wait_group_read_1();
           }
-        } else if (acc_reduce) {
-#pragma unroll
-          for (int v = 0; v < kVec; ++v) {
-            const AccT sum_val = symm_cast_scalar<AccT>(old_vec[u].data.elems[v]) + symm_cast_scalar<AccT>(mm_vec[u].data.elems[v]);
-            res_vec.data.elems[v] = symm_cast_scalar<OutT>(sum_val);
-          }
-        } else {
-#pragma unroll
-          for (int v = 0; v < kVec; ++v) {
-            res_vec.data.elems[v] = symm_cast_scalar<OutT>(mm_vec[u].data.elems[v]);
-          }
+          __syncwarp();
         }
-        const size_t out_vec_idx = out_vec_base + static_cast<size_t>(u * kWarpSize + lane_id);
-        res_vec.store(out_group_ptr + out_vec_idx * static_cast<size_t>(kVec));
+        auto* smem_stage_out = reinterpret_cast<OutT*>(smem->stage_buf[warp_id][stage]);
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) {
+          AlignedVec<OutT, kVec> res_vec;
+          if (sp_mode == MultimemSplitMode::kZeroSource) {
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+              res_vec.data.elems[v] = symm_cast_scalar<OutT>(AccT(0));
+            }
+          } else if (acc_reduce) {
+#pragma unroll
+            for (int v = 0; v < kVec; ++v) {
+              const AccT sum_val = symm_cast_scalar<AccT>(old_vec[u].data.elems[v]) + symm_cast_scalar<AccT>(mm_vec[u].data.elems[v]);
+              res_vec.data.elems[v] = symm_cast_scalar<OutT>(sum_val);
+            }
+          } else {
+            convert_aligned_vec<CommT, OutT, kVec>(res_vec, mm_vec[u]);
+          }
+          res_vec.store(smem_stage_out + static_cast<size_t>(u * kWarpSize + lane_id) * static_cast<size_t>(kVec));
+        }
+        __syncwarp();
+        if (is_leader) {
+          fence_proxy_async_shared_cta();
+          constexpr uint32_t kFullTileBytes = static_cast<uint32_t>(kWarpTileVecs * kOutVecBytes);
+          cp_async_bulk_s2g(out_tile_ptr, smem_stage_out, kFullTileBytes);
+          cp_async_bulk_commit_group();
+        }
+        __syncwarp();
+        stage ^= 1;
+        if (s2g_in_flight < 2) {
+          ++s2g_in_flight;
+        }
       }
     } else {
+      if (s2g_in_flight >= 2) {
+        if (is_leader) {
+          cp_async_bulk_wait_group_read_1();
+        }
+        __syncwarp();
+      }
+      auto* smem_stage_out = reinterpret_cast<OutT*>(smem->stage_buf[warp_id][stage]);
+
       MultimemReduceSplitDesc lane_sp = sp;
 #pragma unroll
       for (int u = 0; u < kUnroll; ++u) {
-        const size_t global_vec = tile_vec_start + static_cast<size_t>(u * kWarpSize + lane_id);
-        if (global_vec >= total_vecs_per_group) {
+        const size_t vec_in_tile = static_cast<size_t>(u * kWarpSize + lane_id);
+        if (vec_in_tile >= valid_vecs) {
           continue;
         }
+        const size_t global_vec = tile_vec_start + vec_in_tile;
         const uint32_t sched_tok = static_cast<uint32_t>(global_vec / vecs_per_token);
         if (sched_tok < lane_sp.sched_token_off || (sched_tok - lane_sp.sched_token_off) >= lane_sp.num_tokens) {
           const size_t split_idx = find_multimem_split_idx(d_splits, num_splits, sched_tok);
@@ -258,7 +333,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
 
         const size_t lane_split_vec_begin = static_cast<size_t>(lane_sp.sched_token_off) * vecs_per_token;
         const size_t lane_rel_vec = global_vec - lane_split_vec_begin;
-        const size_t out_vec_idx = static_cast<size_t>(lane_sp.out_token_off) * vecs_per_token + lane_rel_vec;
 
         AlignedVec<CommT, kVec> mm_v;
         if (lane_mode == MultimemSplitMode::kMultimem) {
@@ -274,12 +348,15 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
         }
 
         AlignedVec<OutT, kVec> res_v;
-        if (lane_mode == MultimemSplitMode::kZeroSource) {
+        if constexpr (kUseBulkAtomicAdd) {
+          convert_aligned_vec<CommT, OutT, kVec>(res_v, mm_v);
+        } else if (lane_mode == MultimemSplitMode::kZeroSource) {
 #pragma unroll
           for (int v = 0; v < kVec; ++v) {
             res_v.data.elems[v] = symm_cast_scalar<OutT>(AccT(0));
           }
         } else if (acc_reduce) {
+          const size_t out_vec_idx = static_cast<size_t>(lane_sp.out_token_off) * vecs_per_token + lane_rel_vec;
           AlignedVec<OutT, kVec> old_v;
           old_v.load(out_group_ptr + out_vec_idx * static_cast<size_t>(kVec));
 #pragma unroll
@@ -288,12 +365,54 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_multimem_sum_kernel(
             res_v.data.elems[v] = symm_cast_scalar<OutT>(sum_val);
           }
         } else {
-#pragma unroll
-          for (int v = 0; v < kVec; ++v) {
-            res_v.data.elems[v] = symm_cast_scalar<OutT>(mm_v.data.elems[v]);
-          }
+          convert_aligned_vec<CommT, OutT, kVec>(res_v, mm_v);
         }
-        res_v.store(out_group_ptr + out_vec_idx * static_cast<size_t>(kVec));
+        res_v.store(smem_stage_out + vec_in_tile * static_cast<size_t>(kVec));
+      }
+      __syncwarp();
+
+      bool tile_emitted_bulk = false;
+      if (is_leader) {
+        fence_proxy_async_shared_cta();
+        const size_t tile_vec_end = tile_vec_start + valid_vecs;
+        size_t cur_vec = tile_vec_start;
+        size_t run_idx = cached_split_idx;
+        MultimemReduceSplitDesc run_sp = sp;
+        while (cur_vec < tile_vec_end) {
+          const uint32_t cur_tok = static_cast<uint32_t>(cur_vec / vecs_per_token);
+          while (run_idx + 1 < num_splits && (cur_tok < run_sp.sched_token_off || (cur_tok - run_sp.sched_token_off) >= run_sp.num_tokens)) {
+            ++run_idx;
+            run_sp = d_splits[run_idx];
+          }
+          const size_t run_sp_begin = static_cast<size_t>(run_sp.sched_token_off) * vecs_per_token;
+          const size_t run_sp_end = (static_cast<size_t>(run_sp.sched_token_off) + static_cast<size_t>(run_sp.num_tokens)) * vecs_per_token;
+          const size_t run_end = tile_vec_end < run_sp_end ? tile_vec_end : run_sp_end;
+          const size_t run_vecs = run_end - cur_vec;
+          const MultimemSplitMode run_mode = run_sp.mode();
+
+          if (!(acc_reduce && run_mode == MultimemSplitMode::kZeroSource)) {
+            OutT* out_run_ptr = out_group_ptr + (static_cast<size_t>(run_sp.out_token_off) * vecs_per_token + (cur_vec - run_sp_begin)) * static_cast<size_t>(kVec);
+            const OutT* smem_run_ptr = smem_stage_out + (cur_vec - tile_vec_start) * static_cast<size_t>(kVec);
+            const uint32_t run_bytes = static_cast<uint32_t>(run_vecs * kOutVecBytes);
+            if constexpr (kUseBulkAtomicAdd) {
+              cp_reduce_async_bulk_add_typed(out_run_ptr, smem_run_ptr, run_bytes);
+            } else {
+              cp_async_bulk_s2g(out_run_ptr, smem_run_ptr, run_bytes);
+            }
+            tile_emitted_bulk = true;
+          }
+          cur_vec = run_end;
+        }
+        if (tile_emitted_bulk) {
+          cp_async_bulk_commit_group();
+        }
+      }
+      const uint32_t emitted_flag = __ballot_sync(0xffffffffu, is_leader && tile_emitted_bulk);
+      if (emitted_flag != 0u) {
+        stage ^= 1;
+        if (s2g_in_flight < 2) {
+          ++s2g_in_flight;
+        }
       }
     }
   }

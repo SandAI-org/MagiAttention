@@ -7089,6 +7089,545 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     w_uni.wait_post_process()
                     torch.testing.assert_close(uni_out_i, uni_ref, atol=1e-3, rtol=1e-3)
 
+    def _run_direct_symm_output_and_tma_bulk_optimizations(
+        self,
+        mixed_case: SymmReduceRouteCase,
+    ) -> None:
+        ws = self.world_size
+        rank = self.rank
+        if rank == 0:
+            print(
+                f"[RUNNING] symm_group_reduce direct_symm_output_and_tma_bulk_optimizations ws={ws}",
+                flush=True,
+            )
+
+        gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
+            self.process_group, GrpCollBufferName.GroupReduceDefault
+        )
+
+        # 1. Item 4A: 1-hop direct symmetric output TMA atomic group_reduce across:
+        #    - mixed_case (0-source + 1-source + multi-source splits) and 1-source multi-chunk a2a,
+        #    - distinct per-rank slice offsets inside a shared collective symmetric tensor,
+        #    - same-dtype (bf16, fp16, fp32 -> direct_tma_atomic_send_kernel) and
+        #      cross-dtype (fp32 -> bf16 -> direct_cast_atomic_send_kernel),
+        #    - multi-group [symm_g0, symm_g1] and mixed [symm_g0, plain_g1] fallback,
+        #    - async_op=False, async_op=True (defer_epilogue=False and defer_epilogue=True).
+        direct_routes: list[SymmReduceRouteCase] = [mixed_case]
+        if ws >= 2:
+            a2a_tok = (
+                97  # 97 * 4 * 64 * 2B = 49,664 B (> 32 KiB TMA sub-chunk boundary)
+            )
+            a2a_in = [[a2a_tok] * (ws - 1) for _ in range(ws)]
+            a2a_dst = [[d for d in range(ws) if d != r] for r in range(ws)]
+            a2a_out = [[a2a_tok] * (ws - 1) for _ in range(ws)]
+            a2a_src = [[[s] for s in range(ws) if s != r] for r in range(ws)]
+            direct_routes.append(
+                SymmReduceRouteCase(
+                    name="direct_symm_1src_a2a_multichunk",
+                    world_size=ws,
+                    input_split_sizes_per_rank=a2a_in,
+                    output_split_sizes_per_rank=a2a_out,
+                    dst_index_per_rank=a2a_dst,
+                    src_indices_per_rank=a2a_src,
+                )
+            )
+
+            fanin_tok = 73
+            fanin_in = [[fanin_tok] * ws for _ in range(ws)]
+            fanin_dst = [list(range(ws)) for _ in range(ws)]
+            fanin_out = [[fanin_tok] for _ in range(ws)]
+            fanin_src = [[list(range(ws))] for _ in range(ws)]
+            direct_routes.append(
+                SymmReduceRouteCase(
+                    name="direct_symm_balanced_fanin",
+                    world_size=ws,
+                    input_split_sizes_per_rank=fanin_in,
+                    output_split_sizes_per_rank=fanin_out,
+                    dst_index_per_rank=fanin_dst,
+                    src_indices_per_rank=fanin_src,
+                )
+            )
+
+        max_route_out_tok = max(
+            sum(rc.output_split_sizes_per_rank[r])
+            for rc in direct_routes
+            for r in range(ws)
+        )
+        stride_per_rank = max_route_out_tok + 16
+        total_symm_rows = stride_per_rank * ws + 16
+
+        symm_dtype_cases: list[tuple[torch.dtype, torch.dtype, int, float]] = [
+            (torch.bfloat16, torch.bfloat16, 2, 2e-2),
+            (torch.float16, torch.float16, 1, 1e-2),
+            (torch.float32, torch.float32, 2, 1e-4),
+            (torch.float32, torch.bfloat16, 2, 2e-2),
+        ]
+
+        try:
+            for dt_idx, (in_dt, out_dt, num_groups, tol) in enumerate(symm_dtype_cases):
+                symm_pools = [
+                    gr_buf.allocate_symm_tensor((total_symm_rows, 4, 64), dtype=out_dt)
+                    for _ in range(num_groups)
+                ]
+                for pool_t in symm_pools:
+                    self.assertEqual(int(pool_t.count_nonzero().item()), 0)
+
+                for rc in direct_routes:
+                    in_splits = rc.input_split_sizes_per_rank[rank]
+                    out_splits = rc.output_split_sizes_per_rank[rank]
+                    dst_idx = rc.dst_index_per_rank[rank]
+                    src_idxs = rc.src_indices_per_rank[rank]
+                    in_tok = sum(in_splits)
+                    out_tok = sum(out_splits)
+                    # Distinct non-zero slice offset per rank inside the collective symmetric window!
+                    rank_row_off = rank * stride_per_rank + 3
+
+                    inputs = [
+                        self._make_seeded_tensor(
+                            (in_tok, 4, 64),
+                            in_dt,
+                            seed=990000 + dt_idx * 131 + rank * 11 + g,
+                        )
+                        for g in range(num_groups)
+                    ]
+                    init_outs = [
+                        self._make_seeded_tensor(
+                            (out_tok, 4, 64),
+                            out_dt,
+                            seed=995000 + dt_idx * 131 + rank * 11 + g,
+                        )
+                        for g in range(num_groups)
+                    ]
+                    ref_outs, _ = self._run_exact_reduce_reference(
+                        inputs=inputs,
+                        init_outputs=init_outs,
+                        input_lse=None,
+                        init_output_lse=None,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        comm_dtype=out_dt,
+                        route_case=rc,
+                    )
+
+                    hdict: dict[str, GrpCollHandle | None] = {}
+                    for async_flag, defer_flag in (
+                        (False, None),
+                        (True, False),
+                        (True, True),
+                    ):
+                        out_views = []
+                        for g in range(num_groups):
+                            symm_pools[g].fill_(-7.5)
+                            view_g = symm_pools[g][
+                                rank_row_off : rank_row_off + out_tok
+                            ]
+                            view_g.copy_(init_outs[g])
+                            out_views.append(view_g)
+
+                        kw_opt: dict[str, Any] = {}
+                        if defer_flag is not None:
+                            kw_opt["defer_epilogue"] = defer_flag
+
+                        w_dir = group_reduce(
+                            input=inputs[0] if num_groups == 1 else inputs,
+                            output=out_views[0] if num_groups == 1 else out_views,
+                            input_split_sizes=in_splits,
+                            output_split_sizes=out_splits,
+                            dst_index=dst_idx,
+                            src_indices=src_idxs,
+                            group=self.process_group,
+                            async_op=async_flag,
+                            reduce_op="sum",
+                            acc_reduce=True,
+                            comm_dtype=out_dt,
+                            deterministic=False,
+                            native_grpcoll_handle_dict=hdict,
+                            **kw_opt,
+                        )
+                        got_dir = w_dir.wait_post_process()
+                        self._assert_reduce_match(
+                            got_dir,
+                            None,
+                            ref_outs,
+                            None,
+                            out_tok,
+                            f"direct_symm/{rc.name}/{in_dt}->{out_dt}/async={async_flag}/defer={defer_flag}",
+                            bitwise=False,
+                            atol=tol,
+                            rtol=tol,
+                        )
+                        # Guard sentinel rows surrounding the per-rank slice must remain untouched (-7.5).
+                        for g in range(num_groups):
+                            self.assertTrue(
+                                bool(
+                                    torch.all(
+                                        symm_pools[g][:rank_row_off] == -7.5
+                                    ).item()
+                                )
+                            )
+                            self.assertTrue(
+                                bool(
+                                    torch.all(
+                                        symm_pools[g][rank_row_off + out_tok :] == -7.5
+                                    ).item()
+                                )
+                            )
+
+                    # Mixed [symm_view, plain_tensor] falls back to 2-hop staging cleanly.
+                    if num_groups == 2:
+                        symm_pools[0].fill_(0.0)
+                        mixed_g0 = symm_pools[0][rank_row_off : rank_row_off + out_tok]
+                        mixed_g0.copy_(init_outs[0])
+                        mixed_g1 = init_outs[1].clone()
+                        got_mixed = group_reduce(
+                            input=inputs,
+                            output=[mixed_g0, mixed_g1],
+                            input_split_sizes=in_splits,
+                            output_split_sizes=out_splits,
+                            dst_index=dst_idx,
+                            src_indices=src_idxs,
+                            group=self.process_group,
+                            async_op=True,
+                            reduce_op="sum",
+                            acc_reduce=True,
+                            comm_dtype=out_dt,
+                            deterministic=False,
+                            native_grpcoll_handle_dict=hdict,
+                        ).wait_post_process()
+                        self._assert_reduce_match(
+                            got_mixed,
+                            None,
+                            ref_outs,
+                            None,
+                            out_tok,
+                            f"mixed_symm_plain_fallback/{rc.name}/{in_dt}->{out_dt}",
+                            bitwise=False,
+                            atol=tol,
+                            rtol=tol,
+                        )
+
+                del symm_pools
+                gr_buf.clear_symm_tensors()
+
+            # 2. Item 1: Multimem TMA atomic add epilogue on split-straddling odd token counts
+            #    ([1, 3, 5, 17] x [1, 8] -> 16B/32B/64B per token so 128-vec warp tiles cross multiple splits).
+            if ws >= 2:
+                odd_splits = [1, 3, 5, 17]
+                odd_out = [odd_splits for _ in range(ws)]
+                odd_src = [[list(range(ws)) for _ in odd_splits] for _ in range(ws)]
+                odd_in = [odd_splits * ws for _ in range(ws)]
+                odd_dst = [
+                    [dst for dst in range(ws) for _ in odd_splits] for _ in range(ws)
+                ]
+                odd_rc = SymmReduceRouteCase(
+                    name="mm_odd_straddling_splits",
+                    world_size=ws,
+                    input_split_sizes_per_rank=odd_in,
+                    output_split_sizes_per_rank=odd_out,
+                    dst_index_per_rank=odd_dst,
+                    src_indices_per_rank=odd_src,
+                )
+                odd_in_tok = sum(odd_in[rank])
+                odd_out_tok = sum(odd_splits)
+                odd_hdict: dict[str, GrpCollHandle | None] = {}
+                for odd_dt, odd_tol in (
+                    (torch.bfloat16, 2e-2),
+                    (torch.float16, 1e-2),
+                    (torch.float32, 1e-5),
+                    (torch.float64, 1e-11),
+                ):
+                    x_odd = self._make_seeded_tensor(
+                        (odd_in_tok, 1, 8), odd_dt, seed=1010000 + rank
+                    )
+                    init_odd = self._make_seeded_tensor(
+                        (odd_out_tok, 1, 8), odd_dt, seed=1015000 + rank
+                    )
+                    for acc_odd in (False, True):
+                        ref_odd, _ = self._run_exact_reduce_reference(
+                            inputs=[x_odd],
+                            init_outputs=[init_odd] if acc_odd else None,
+                            input_lse=None,
+                            init_output_lse=None,
+                            reduce_op="sum",
+                            acc_reduce=acc_odd,
+                            comm_dtype=odd_dt,
+                            route_case=odd_rc,
+                        )
+                        out_odd = init_odd.clone() if acc_odd else None
+                        got_odd = group_reduce(
+                            input=x_odd,
+                            output=out_odd,
+                            input_split_sizes=odd_in[rank],
+                            output_split_sizes=odd_splits,
+                            dst_index=odd_dst[rank],
+                            src_indices=odd_src[rank],
+                            group=self.process_group,
+                            async_op=False,
+                            reduce_op="sum",
+                            acc_reduce=acc_odd,
+                            deterministic=False,
+                            native_grpcoll_handle_dict=odd_hdict,
+                        ).wait_post_process()
+                        self._assert_reduce_match(
+                            got_odd,
+                            None,
+                            ref_odd,
+                            None,
+                            odd_out_tok,
+                            f"mm_odd_splits/{odd_dt}/acc={acc_odd}",
+                            bitwise=False,
+                            atol=odd_tol,
+                            rtol=odd_tol,
+                        )
+
+            # 3. Item 2: Multi-subchunk (> 256 KiB per split) cross-dtype double-buffered TMA send
+            #    with 4B-aligned (num_heads=3) and 16B-aligned (num_heads=4) LSE + sum reductions.
+            cast_toks = 131
+            ring_dst = (rank + 1) % ws
+            ring_src = (rank - 1 + ws) % ws
+            ring_rc = SymmReduceRouteCase(
+                name="multi_subchunk_cast_tma_ring",
+                world_size=ws,
+                input_split_sizes_per_rank=[[cast_toks] for _ in range(ws)],
+                output_split_sizes_per_rank=[[cast_toks] for _ in range(ws)],
+                dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
+                src_indices_per_rank=[[[(r - 1 + ws) % ws]] for r in range(ws)],
+            )
+            for s_dt, c_dt, tol_c in (
+                (torch.float32, torch.bfloat16, 2e-2),
+                (torch.float32, torch.float16, 1e-2),
+                (torch.float64, torch.bfloat16, 2e-2),
+                (torch.bfloat16, torch.float32, 1e-5),
+            ):
+                x_c = self._make_seeded_tensor(
+                    (cast_toks, 8, 64), s_dt, seed=1020000 + rank
+                )
+                init_c = self._make_seeded_tensor(
+                    (cast_toks, 8, 64), s_dt, seed=1025000 + rank
+                )
+                ref_c, _ = self._run_exact_reduce_reference(
+                    inputs=[x_c],
+                    init_outputs=[init_c],
+                    input_lse=None,
+                    init_output_lse=None,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    comm_dtype=c_dt,
+                    route_case=ring_rc,
+                )
+                got_c = init_c.clone()
+                group_reduce(
+                    input=x_c,
+                    output=got_c,
+                    input_split_sizes=[cast_toks],
+                    output_split_sizes=[cast_toks],
+                    dst_index=[ring_dst],
+                    src_indices=[[ring_src]],
+                    group=self.process_group,
+                    async_op=True,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    comm_dtype=c_dt,
+                    deterministic=True,
+                ).wait_post_process()
+                is_exact_bitwise = not (
+                    s_dt == torch.float64 and c_dt in (torch.bfloat16, torch.float16)
+                )
+                self._assert_reduce_match(
+                    got_c,
+                    None,
+                    ref_c,
+                    None,
+                    cast_toks,
+                    f"cast_tma_multichunk/{s_dt}->{c_dt}",
+                    bitwise=is_exact_bitwise,
+                    atol=tol_c,
+                    rtol=tol_c,
+                )
+
+            for lse_heads in (3, 4):
+                x_l = self._make_seeded_tensor(
+                    (cast_toks, lse_heads, 64), torch.float32, seed=1030000 + rank
+                )
+                lse_in = self._make_seeded_tensor(
+                    (cast_toks, lse_heads), torch.float32, seed=1035000 + rank
+                )
+                init_xl = self._make_seeded_tensor(
+                    (cast_toks, lse_heads, 64), torch.float32, seed=1037000 + rank
+                )
+                init_ll = self._make_seeded_tensor(
+                    (cast_toks, lse_heads), torch.float32, seed=1039000 + rank
+                )
+                ref_xl, ref_ll = self._run_exact_reduce_reference(
+                    inputs=[x_l],
+                    init_outputs=[init_xl],
+                    input_lse=lse_in,
+                    init_output_lse=init_ll,
+                    reduce_op="lse",
+                    acc_reduce=True,
+                    comm_dtype=torch.bfloat16,
+                    route_case=ring_rc,
+                )
+                got_xl = init_xl.clone()
+                got_ll = init_ll.clone()
+                group_reduce(
+                    input=x_l,
+                    output=got_xl,
+                    input_lse=lse_in,
+                    output_lse=got_ll,
+                    input_split_sizes=[cast_toks],
+                    output_split_sizes=[cast_toks],
+                    dst_index=[ring_dst],
+                    src_indices=[[ring_src]],
+                    group=self.process_group,
+                    async_op=True,
+                    reduce_op="lse",
+                    acc_reduce=True,
+                    comm_dtype=torch.bfloat16,
+                ).wait_post_process()
+                self._assert_reduce_match(
+                    got_xl,
+                    got_ll,
+                    ref_xl,
+                    ref_ll,
+                    cast_toks,
+                    f"cast_tma_lse_heads={lse_heads}",
+                    bitwise=False,
+                    atol=2e-2,
+                    rtol=2e-2,
+                )
+
+            # 4. 24-epoch cross-protocol slot-wraparound stress on GroupCastDefault:
+            #    interleave 1-hop direct_symm_out, 1-hop multimem, 2-hop deterministic, and zero-copy group_cast.
+            if ws >= 2:
+                wrap_tok = 64
+                wrap_symm = gr_buf.allocate_symm_tensor(
+                    (wrap_tok, 4, 64), dtype=torch.bfloat16
+                )
+                wrap_x_ring = self._make_seeded_tensor(
+                    (wrap_tok, 4, 64), torch.bfloat16, seed=1040000 + rank
+                )
+                wrap_x_fan = self._make_seeded_tensor(
+                    (wrap_tok * ws, 4, 64), torch.bfloat16, seed=1042000 + rank
+                )
+                fan_rc = SymmReduceRouteCase(
+                    name="wrap_fan",
+                    world_size=ws,
+                    input_split_sizes_per_rank=[[wrap_tok] * ws for _ in range(ws)],
+                    output_split_sizes_per_rank=[[wrap_tok] for _ in range(ws)],
+                    dst_index_per_rank=[list(range(ws)) for _ in range(ws)],
+                    src_indices_per_rank=[[list(range(ws))] for _ in range(ws)],
+                )
+                ring_wrap_rc = SymmReduceRouteCase(
+                    name="wrap_ring",
+                    world_size=ws,
+                    input_split_sizes_per_rank=[[wrap_tok] for _ in range(ws)],
+                    output_split_sizes_per_rank=[[wrap_tok] for _ in range(ws)],
+                    dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
+                    src_indices_per_rank=[[[(r - 1 + ws) % ws]] for r in range(ws)],
+                )
+                ref_ring_w, _ = self._run_exact_reduce_reference(
+                    inputs=[wrap_x_ring],
+                    init_outputs=[torch.zeros_like(wrap_x_ring)],
+                    input_lse=None,
+                    init_output_lse=None,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    comm_dtype=torch.bfloat16,
+                    route_case=ring_wrap_rc,
+                )
+                ref_fan_w, _ = self._run_exact_reduce_reference(
+                    inputs=[wrap_x_fan],
+                    init_outputs=[torch.zeros_like(wrap_x_ring)],
+                    input_lse=None,
+                    init_output_lse=None,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    comm_dtype=torch.bfloat16,
+                    route_case=fan_rc,
+                )
+                h_dir_w: dict[str, GrpCollHandle | None] = {}
+                h_fan_w: dict[str, GrpCollHandle | None] = {}
+                h_cast_w: dict[str, GrpCollHandle | None] = {}
+                for _ in range(6):
+                    wrap_symm.zero_()
+                    group_reduce(
+                        input=wrap_x_ring,
+                        output=wrap_symm,
+                        input_split_sizes=[wrap_tok],
+                        output_split_sizes=[wrap_tok],
+                        dst_index=[ring_dst],
+                        src_indices=[[ring_src]],
+                        group=self.process_group,
+                        async_op=True,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        deterministic=False,
+                        buffer_name=GrpCollBufferName.GroupCastDefault,
+                        native_grpcoll_handle_dict=h_dir_w,
+                    ).wait_post_process()
+                    self.assertTrue(torch.equal(wrap_symm, ref_ring_w[0]))
+
+                    mm_plain = torch.zeros_like(wrap_x_ring)
+                    w_mm_plain = group_reduce(
+                        input=wrap_x_fan,
+                        output=mm_plain,
+                        input_split_sizes=[wrap_tok] * ws,
+                        output_split_sizes=[wrap_tok],
+                        dst_index=list(range(ws)),
+                        src_indices=[list(range(ws))],
+                        group=self.process_group,
+                        async_op=False,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        deterministic=False,
+                        buffer_name=GrpCollBufferName.GroupCastDefault,
+                        native_grpcoll_handle_dict=h_fan_w,
+                    )
+                    w_mm_plain.wait_post_process()
+                    torch.testing.assert_close(
+                        mm_plain.float(), ref_fan_w[0].float(), atol=2e-2, rtol=2e-2
+                    )
+
+                    det_plain = torch.zeros_like(wrap_x_ring)
+                    group_reduce(
+                        input=wrap_x_fan,
+                        output=det_plain,
+                        input_split_sizes=[wrap_tok] * ws,
+                        output_split_sizes=[wrap_tok],
+                        dst_index=list(range(ws)),
+                        src_indices=[list(range(ws))],
+                        group=self.process_group,
+                        async_op=True,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        deterministic=True,
+                        buffer_name=GrpCollBufferName.GroupCastDefault,
+                        native_grpcoll_handle_dict=h_fan_w,
+                    ).wait_post_process()
+                    self.assertTrue(torch.equal(det_plain, ref_fan_w[0]))
+
+                    w_zc = group_cast(
+                        input=wrap_x_ring,
+                        output=None,
+                        input_split_sizes=[wrap_tok],
+                        output_split_sizes=[wrap_tok],
+                        dst_indices=[[ring_dst]],
+                        src_index=[ring_src],
+                        group=self.process_group,
+                        async_op=True,
+                        zero_copy=True,
+                        buffer_name=GrpCollBufferName.GroupCastDefault,
+                        native_grpcoll_handle_dict=h_cast_w,
+                    )
+                    assert isinstance(w_zc, GrpCollSymmCastResult)
+                    zc_v = w_zc.wait_post_process()
+                    self.assertTrue(torch.equal(zc_v, ref_ring_w[0]))
+                    w_zc.release()
+                del wrap_symm
+        finally:
+            gr_buf.clear_symm_tensors()
+
     def _execute_full_symm_reduce_suite(self) -> None:
         ws = self.world_size
         if self.rank == 0:
@@ -7121,6 +7660,7 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             self._run_multimem_single_hop_and_deterministic_toggle_matrix(
                 reduce_cases[2], reduce_cases[3]
             )
+            self._run_direct_symm_output_and_tma_bulk_optimizations(reduce_cases[2])
 
         dist.barrier(device_ids=[torch.cuda.current_device()])
         if self.rank == 0:

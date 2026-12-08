@@ -147,6 +147,17 @@ struct alignas(16) LsaPeerAddrs {
 SYMM_STATIC_ASSERT(sizeof(LsaPeerAddrs) == 64 && alignof(LsaPeerAddrs) == 16, "LsaPeerAddrs must be 64 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<LsaPeerAddrs>&& std::is_trivially_copyable_v<LsaPeerAddrs>, "LsaPeerAddrs must be standard-layout and trivially copyable");
 
+struct alignas(16) DirectOutputPeerAddrs {
+  LsaPeerAddrs group[kMaxDataGroups];
+  uint64_t self_byte_off[kMaxDataGroups];
+  uint64_t pad0;
+};
+
+SYMM_STATIC_ASSERT(sizeof(DirectOutputPeerAddrs) == 224 && alignof(DirectOutputPeerAddrs) == 16, "DirectOutputPeerAddrs must be 224 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<DirectOutputPeerAddrs>&& std::is_trivially_copyable_v<DirectOutputPeerAddrs>,
+    "DirectOutputPeerAddrs must be standard-layout and trivially copyable");
+
 enum class MultimemSplitMode : uint32_t {
   kMultimem = 0u,
   kUnicast = 1u,

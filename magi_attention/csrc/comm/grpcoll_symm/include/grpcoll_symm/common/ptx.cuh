@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include <grpcoll_symm/common/config.cuh>
 
@@ -241,6 +242,19 @@ __device__ __forceinline__ void cp_reduce_async_bulk_add_f16(__half* gmem_dst, c
   (void)nbytes;
   trap();
 #endif
+}
+
+template <typename OutT>
+__device__ __forceinline__ void cp_reduce_async_bulk_add_typed(OutT* gmem_dst, const void* smem_src, uint32_t nbytes) {
+  if constexpr (std::is_same_v<OutT, float>) {
+    cp_reduce_async_bulk_add_f32(gmem_dst, smem_src, nbytes);
+  } else if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
+    cp_reduce_async_bulk_add_bf16(gmem_dst, smem_src, nbytes);
+  } else if constexpr (std::is_same_v<OutT, __half>) {
+    cp_reduce_async_bulk_add_f16(gmem_dst, smem_src, nbytes);
+  } else {
+    static_assert(sizeof(OutT) == 0, "cp_reduce_async_bulk_add_typed supports only float, __nv_bfloat16, and __half");
+  }
 }
 
 __device__ __forceinline__ uint4 multimem_ld_reduce_add_bf16x8(const void* mc_addr) {
