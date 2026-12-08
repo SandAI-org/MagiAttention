@@ -88,9 +88,11 @@ struct TransferPlan {
   std::vector<CeSegment> ce_segments;
   std::vector<ChunkTask> chunk_tasks;
   std::vector<SendMacroChunkDesc> send_macro_chunks;
+  std::vector<ChunkTask> direct_chunk_tasks;
 
   // Owner reduction descriptors on this rank (populated when kind == TransferPlanKind::kReduce).
   bool can_use_sync_single_stream = true;
+  bool all_senders_prefer_bulk_ce = false;
   uint32_t reduce_macro_chunk_tokens = 0;
   std::vector<ReduceSplitDesc> reduce_splits;
   std::vector<ReduceSrcEntry> reduce_src_entries;

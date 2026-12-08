@@ -87,8 +87,12 @@ class PreStagedDescriptors {
     return mm_splits_bytes_;
   }
 
+  size_t direct_tasks_bytes() const noexcept {
+    return direct_tasks_bytes_;
+  }
+
   size_t total_bytes() const noexcept {
-    return tasks_bytes_ + macro_chunks_bytes_ + splits_bytes_ + entries_bytes_ + mm_tasks_bytes_ + mm_splits_bytes_;
+    return tasks_bytes_ + macro_chunks_bytes_ + splits_bytes_ + entries_bytes_ + mm_tasks_bytes_ + mm_splits_bytes_ + direct_tasks_bytes_;
   }
 
  private:
@@ -121,7 +125,8 @@ class PreStagedDescriptors {
       size_t splits_bytes,
       size_t entries_bytes,
       size_t mm_tasks_bytes = 0,
-      size_t mm_splits_bytes = 0)
+      size_t mm_splits_bytes = 0,
+      size_t direct_tasks_bytes = 0)
       : buffer_(std::move(buffer)),
         upload_done_event_(std::move(upload_done_event)),
         buffer_instance_id_(buffer_instance_id),
@@ -133,7 +138,8 @@ class PreStagedDescriptors {
         splits_bytes_(splits_bytes),
         entries_bytes_(entries_bytes),
         mm_tasks_bytes_(mm_tasks_bytes),
-        mm_splits_bytes_(mm_splits_bytes) {}
+        mm_splits_bytes_(mm_splits_bytes),
+        direct_tasks_bytes_(direct_tasks_bytes) {}
 
   at::Tensor buffer_;
   std::shared_ptr<PooledCudaEvent> upload_done_event_;
@@ -147,6 +153,7 @@ class PreStagedDescriptors {
   size_t entries_bytes_ = 0;
   size_t mm_tasks_bytes_ = 0;
   size_t mm_splits_bytes_ = 0;
+  size_t direct_tasks_bytes_ = 0;
 };
 
 // Owns per-named-buffer multi-slot state (epoch progression, zero-copy slot occupancy,
@@ -276,6 +283,7 @@ class SymmBuffer {
   struct DeferredReduceState {
     bool pending = false;
     bool use_multimem = false;
+    bool use_direct_symm_out = false;
     uint64_t epoch = 0;
     std::weak_ptr<PooledCudaEvent> done_ev_weak;
     std::optional<at::cuda::CUDAStream> caller_cuda_stream;

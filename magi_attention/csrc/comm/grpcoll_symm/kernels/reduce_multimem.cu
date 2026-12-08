@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 
 #include <grpcoll_symm/common/math.cuh>
 #include <grpcoll_symm/impls/reduce_multimem.cuh>
@@ -25,6 +26,26 @@
 namespace magi_attn_comm::grpcoll_symm {
 
 namespace {
+
+constexpr size_t kMaxTrackedCudaDevices = 64;
+
+template <typename OutT, typename CommT, bool kUseBulkAtomicAdd>
+void ensure_reduce_multimem_smem_attribute() {
+  constexpr size_t kSmemBytes = sizeof(ReduceMultimemSmem<kReduceMultimemWarpsPerBlock>);
+  if constexpr (kSmemBytes > 48 * 1024) {
+    int dev = -1;
+    CUDA_RUNTIME_CHECK(cudaGetDevice(&dev));
+    SYMM_HOST_ASSERT(dev >= 0 && static_cast<size_t>(dev) < kMaxTrackedCudaDevices, "Invalid CUDA device ordinal in launch_reduce_multimem");
+
+    static std::array<std::once_flag, kMaxTrackedCudaDevices> once_flags{};
+    std::call_once(once_flags[static_cast<size_t>(dev)], []() {
+      CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(
+          reduce_multimem_sum_kernel<OutT, CommT, kUseBulkAtomicAdd, kReduceMultimemThreads>,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          static_cast<int>(kSmemBytes)));
+    });
+  }
+}
 
 struct ReduceMultimemLaunchCtx {
   cudaStream_t stream;
@@ -52,20 +73,12 @@ struct ReduceMultimemLaunchCtx {
   int max_ctas;
 };
 
-template <typename OutT, typename CommT>
-void dispatch_reduce_multimem_typed(const ReduceMultimemLaunchCtx& ctx) {
-  constexpr size_t kVec = static_cast<size_t>(reduce_owner_vec_elems<OutT, CommT>());
-  constexpr size_t kWarpTileVecs = reduce_multimem_warp_tile_vecs<OutT, CommT>();
-  SYMM_HOST_ASSERT(ctx.elems_per_token > 0 && (ctx.elems_per_token % kVec) == 0, "elems_per_token must be > 0 and divisible by 16-byte vector width");
+template <typename OutT, typename CommT, bool kUseBulkAtomicAdd>
+void launch_reduce_multimem_kernel(uint32_t grid_x, const ReduceMultimemLaunchCtx& ctx) {
+  constexpr size_t kSmemBytes = sizeof(ReduceMultimemSmem<kReduceMultimemWarpsPerBlock>);
+  ensure_reduce_multimem_smem_attribute<OutT, CommT, kUseBulkAtomicAdd>();
 
-  const size_t vecs_per_token = ctx.elems_per_token / kVec;
-  const size_t total_vecs_per_group = ctx.out_num_tokens * vecs_per_token;
-  const size_t tiles_per_group = ceil_div(total_vecs_per_group, kWarpTileVecs);
-  const size_t total_warps = static_cast<size_t>(ctx.num_groups) * tiles_per_group;
-  const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceMultimemWarpsPerBlock));
-  const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(ctx.max_ctas)));
-
-  reduce_multimem_sum_kernel<OutT, CommT, kReduceMultimemThreads><<<grid_x, kReduceMultimemThreads, 0, ctx.stream>>>(
+  reduce_multimem_sum_kernel<OutT, CommT, kUseBulkAtomicAdd, kReduceMultimemThreads><<<grid_x, kReduceMultimemThreads, kSmemBytes, ctx.stream>>>(
       ctx.d_splits,
       ctx.num_splits,
       ctx.mc_slot_base,
@@ -88,6 +101,28 @@ void dispatch_reduce_multimem_typed(const ReduceMultimemLaunchCtx& ctx) {
       ctx.epoch,
       ctx.timeout_ms);
   CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename OutT, typename CommT>
+void dispatch_reduce_multimem_typed(const ReduceMultimemLaunchCtx& ctx) {
+  constexpr size_t kVec = static_cast<size_t>(reduce_owner_vec_elems<OutT, CommT>());
+  constexpr size_t kWarpTileVecs = reduce_multimem_warp_tile_vecs<OutT, CommT>();
+  SYMM_HOST_ASSERT(ctx.elems_per_token > 0 && (ctx.elems_per_token % kVec) == 0, "elems_per_token must be > 0 and divisible by 16-byte vector width");
+
+  const size_t vecs_per_token = ctx.elems_per_token / kVec;
+  const size_t total_vecs_per_group = ctx.out_num_tokens * vecs_per_token;
+  const size_t tiles_per_group = ceil_div(total_vecs_per_group, kWarpTileVecs);
+  const size_t total_warps = static_cast<size_t>(ctx.num_groups) * tiles_per_group;
+  const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceMultimemWarpsPerBlock));
+  const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(ctx.max_ctas)));
+
+  if constexpr (std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>) {
+    if (ctx.acc_reduce) {
+      launch_reduce_multimem_kernel<OutT, CommT, true>(grid_x, ctx);
+      return;
+    }
+  }
+  launch_reduce_multimem_kernel<OutT, CommT, false>(grid_x, ctx);
 }
 
 template <typename OutT>

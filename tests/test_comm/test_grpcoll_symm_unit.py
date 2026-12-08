@@ -688,6 +688,80 @@ class TestGrpCollSymmUnit(TestCase):
             )
             self.assertFalse(p_sp.can_use_multimem)
 
+    def test_compile_group_reduce_plan_direct_chunk_tasks(self) -> None:
+        ws = 4
+        # 1. Single-group and multi-group plans without LSE emit direct_chunk_tasks scaled by num_groups.
+        in_splits = [[16] * ws for _ in range(ws)]
+        dst_idx = [list(range(ws)) for _ in range(ws)]
+        out_splits = [[16] * ws for _ in range(ws)]
+        src_idxs = [[[s] for s in range(ws)] for _ in range(ws)]
+
+        p_1g = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=in_splits,
+            output_split_sizes_per_rank=out_splits,
+            dst_index_per_rank=dst_idx,
+            src_indices_per_rank=src_idxs,
+            input_tb=[4096],
+            comm_tb=[4096],
+            output_tb=[4096],
+        )
+        p_2g = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=in_splits,
+            output_split_sizes_per_rank=out_splits,
+            dst_index_per_rank=dst_idx,
+            src_indices_per_rank=src_idxs,
+            input_tb=[8192, 8192],
+            comm_tb=[4096, 4096],
+            output_tb=[4096, 4096],
+            requires_dtype_cast=True,
+        )
+        self.assertEqual(p_1g.num_direct_chunk_tasks, 8)
+        self.assertEqual(p_2g.num_direct_chunk_tasks, 16)
+
+        # 2. Plans with LSE omit direct_chunk_tasks because LSE requires log-sum-exp reduction.
+        p_lse = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=in_splits,
+            output_split_sizes_per_rank=out_splits,
+            dst_index_per_rank=dst_idx,
+            src_indices_per_rank=src_idxs,
+            input_tb=[4096],
+            num_heads=8,
+            lse_elem_bytes=4,
+        )
+        self.assertEqual(p_lse.num_direct_chunk_tasks, 0)
+
+        # 3. Idle sender rank (0 outgoing tokens) has 0 direct_chunk_tasks while active senders have > 0.
+        skew_in = [[] if r == 0 else [32] for r in range(ws)]
+        skew_dst = [[] if r == 0 else [0] for r in range(ws)]
+        skew_out = [[32] if r == 0 else [] for r in range(ws)]
+        skew_src = [[list(range(1, ws))] if r == 0 else [] for r in range(ws)]
+        p_idle = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=skew_in,
+            output_split_sizes_per_rank=skew_out,
+            dst_index_per_rank=skew_dst,
+            src_indices_per_rank=skew_src,
+            input_tb=[4096],
+        )
+        p_sender = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=1,
+            world_size=ws,
+            input_split_sizes_per_rank=skew_in,
+            output_split_sizes_per_rank=skew_out,
+            dst_index_per_rank=skew_dst,
+            src_indices_per_rank=skew_src,
+            input_tb=[4096],
+        )
+        self.assertEqual(p_idle.num_direct_chunk_tasks, 0)
+        self.assertGreater(p_sender.num_direct_chunk_tasks, 0)
+
 
 class TestGrpCollSymmHandleAndArg(TestCase):
     """Pure-Python host unit tests for GrpCollSymmHandle and SymmGroupCollectiveArg."""

@@ -235,6 +235,18 @@ class SymmGrpCollBuffer:
             raise ValueError(f"min_slot_bytes must be >= 0, got {min_slot_bytes}")
         return int(self._buffer.ensure_capacity(int(min_slot_bytes)))
 
+    def allocate_symm_tensor(
+        self,
+        shape: tuple[int, ...] | list[int],
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        """Collectively allocate a zero-initialized NCCL symmetric-window tensor across all group ranks."""
+        return self._ctx.allocate_symm_tensor([int(d) for d in shape], dtype)
+
+    def clear_symm_tensors(self) -> None:
+        """Collectively deregister and free all user symmetric tensors on this buffer's SymmContext."""
+        self._ctx.clear_symm_tensors()
+
     def release_slot(
         self,
         slot_idx: int,

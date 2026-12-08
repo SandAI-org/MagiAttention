@@ -52,11 +52,31 @@ struct alignas(kSymmWorkspaceCellBytes) SymmAlignedCell {
 using SymmSignalCell = SymmAlignedCell<uint64_t>;
 using SymmCounterCell = SymmAlignedCell<uint32_t>;
 
+struct alignas(kSymmWorkspaceCellBytes) SymmDirectOutCell {
+  uint64_t value;
+  uint64_t group_byte_off[kMaxDataGroups];
+  uint8_t pad[kSymmWorkspaceCellBytes - sizeof(uint64_t) * (1 + kMaxDataGroups)];
+
+  __host__ __device__ __forceinline__ uint64_t* ptr() noexcept {
+    return &value;
+  }
+
+  __host__ __device__ __forceinline__ const uint64_t* ptr() const noexcept {
+    return &value;
+  }
+};
+
 SYMM_STATIC_ASSERT(sizeof(SymmSignalCell) == kSymmWorkspaceCellBytes, "SymmSignalCell must be 64 bytes");
 SYMM_STATIC_ASSERT(alignof(SymmSignalCell) == kSymmWorkspaceCellBytes, "SymmSignalCell must be 64-byte aligned");
 SYMM_STATIC_ASSERT(offsetof(SymmSignalCell, value) == 0, "SymmSignalCell::value must sit at offset 0");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<SymmSignalCell>, "SymmSignalCell must have standard layout");
 SYMM_STATIC_ASSERT(std::is_trivially_copyable_v<SymmSignalCell>, "SymmSignalCell must be trivially copyable");
+
+SYMM_STATIC_ASSERT(sizeof(SymmDirectOutCell) == kSymmWorkspaceCellBytes, "SymmDirectOutCell must be 64 bytes");
+SYMM_STATIC_ASSERT(alignof(SymmDirectOutCell) == kSymmWorkspaceCellBytes, "SymmDirectOutCell must be 64-byte aligned");
+SYMM_STATIC_ASSERT(offsetof(SymmDirectOutCell, value) == 0, "SymmDirectOutCell::value must sit at offset 0");
+SYMM_STATIC_ASSERT(std::is_standard_layout_v<SymmDirectOutCell>, "SymmDirectOutCell must have standard layout");
+SYMM_STATIC_ASSERT(std::is_trivially_copyable_v<SymmDirectOutCell>, "SymmDirectOutCell must be trivially copyable");
 
 SYMM_STATIC_ASSERT(sizeof(SymmCounterCell) == kSymmWorkspaceCellBytes, "SymmCounterCell must be 64 bytes");
 SYMM_STATIC_ASSERT(alignof(SymmCounterCell) == kSymmWorkspaceCellBytes, "SymmCounterCell must be 64-byte aligned");
@@ -74,6 +94,11 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
   // Written remotely by releaser `peer_rank` (via st.release.sys.global.u64) into sender's LSA mapping
   // when `peer_rank` finishes consuming slot (b, s); polled locally by sender via WAIT_VALUE_64(GEQ).
   SymmSignalCell released_from[kNumBuffers][kMaxSlots][kMaxLsaRanks];
+
+  // Written remotely by destination `dst_rank` into sender's LSA mapping when `dst_rank`'s symmetric
+  // output tensor initialization on caller_stream has completed for direct 1-hop atomic accumulation,
+  // carrying `dst_rank`'s per-group byte offsets within the registered symmetric output window.
+  SymmDirectOutCell direct_out_ready[kNumBuffers][kMaxSlots][kMaxLsaRanks];
 
   // Written locally via WRITE_VALUE_64 on comm_stream[b] to stage the 8B epoch value pushed by
   // the second Copy Engine batch into remote peers' data_ready_epoch[b][s][self_rank].
@@ -104,6 +129,11 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
   static __host__ __device__ __forceinline__ constexpr size_t released_from_offset(int buf_idx, int slot_idx, int lsa_rank) noexcept {
     return offsetof(SymmWorkspace, released_from) +
+        ((static_cast<size_t>(buf_idx) * kMaxSlots + static_cast<size_t>(slot_idx)) * kMaxLsaRanks + static_cast<size_t>(lsa_rank)) * sizeof(SymmSignalCell);
+  }
+
+  static __host__ __device__ __forceinline__ constexpr size_t direct_out_ready_offset(int buf_idx, int slot_idx, int lsa_rank) noexcept {
+    return offsetof(SymmWorkspace, direct_out_ready) +
         ((static_cast<size_t>(buf_idx) * kMaxSlots + static_cast<size_t>(slot_idx)) * kMaxLsaRanks + static_cast<size_t>(lsa_rank)) * sizeof(SymmSignalCell);
   }
 
@@ -143,6 +173,18 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
   __host__ __device__ __forceinline__ const uint64_t* released_from_ptr(int buf_idx, int slot_idx, int lsa_rank) const noexcept {
     return released_from[buf_idx][slot_idx][lsa_rank].ptr();
+  }
+
+  __host__ __device__ __forceinline__ uint64_t* direct_out_ready_ptr(int buf_idx, int slot_idx, int lsa_rank) noexcept {
+    return direct_out_ready[buf_idx][slot_idx][lsa_rank].ptr();
+  }
+
+  __host__ __device__ __forceinline__ const uint64_t* direct_out_ready_ptr(int buf_idx, int slot_idx, int lsa_rank) const noexcept {
+    return direct_out_ready[buf_idx][slot_idx][lsa_rank].ptr();
+  }
+
+  __host__ __device__ __forceinline__ const SymmDirectOutCell* direct_out_cell_ptr(int buf_idx, int slot_idx, int lsa_rank) const noexcept {
+    return &direct_out_ready[buf_idx][slot_idx][lsa_rank];
   }
 
   __host__ __device__ __forceinline__ uint64_t* epoch_staging_ptr(int buf_idx, int slot_idx) noexcept {
@@ -193,6 +235,14 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
     return advance_ptr<uint64_t>(ws_base, static_cast<ptrdiff_t>(released_from_offset(buf_idx, slot_idx, lsa_rank)));
   }
 
+  static __host__ __device__ __forceinline__ uint64_t* direct_out_ready_ptr(void* ws_base, int buf_idx, int slot_idx, int lsa_rank) noexcept {
+    return advance_ptr<uint64_t>(ws_base, static_cast<ptrdiff_t>(direct_out_ready_offset(buf_idx, slot_idx, lsa_rank)));
+  }
+
+  static __host__ __device__ __forceinline__ SymmDirectOutCell* direct_out_cell_ptr(void* ws_base, int buf_idx, int slot_idx, int lsa_rank) noexcept {
+    return advance_ptr<SymmDirectOutCell>(ws_base, static_cast<ptrdiff_t>(direct_out_ready_offset(buf_idx, slot_idx, lsa_rank)));
+  }
+
   static __host__ __device__ __forceinline__ uint64_t* reduce_chunk_ready_ptr(void* ws_base, int buf_idx, int slot_idx, size_t chunk_idx) noexcept {
     return advance_ptr<uint64_t>(ws_base, static_cast<ptrdiff_t>(reduce_chunk_ready_offset(buf_idx, slot_idx, chunk_idx)));
   }
@@ -200,7 +250,7 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
 SYMM_STATIC_ASSERT(alignof(SymmWorkspace) == kSlotAlignBytes, "SymmWorkspace must be 4096-byte aligned");
 SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) % kSlotAlignBytes == 0, "SymmWorkspace size must be a multiple of 4096 bytes");
-SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) == 412 * kSlotAlignBytes, "SymmWorkspace must occupy 1687552 bytes");
+SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) == 414 * kSlotAlignBytes, "SymmWorkspace must occupy 1695744 bytes");
 SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) <= kWinAlignBytes, "SymmWorkspace must fit within a single 2 MiB symmetric allocation page");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<SymmWorkspace>, "SymmWorkspace must have standard layout");
 SYMM_STATIC_ASSERT(std::is_trivially_copyable_v<SymmWorkspace>, "SymmWorkspace must be trivially copyable");
@@ -212,8 +262,12 @@ SYMM_STATIC_ASSERT(
     "released_from must immediately follow data_ready_epoch");
 SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, released_from) % kSymmWorkspaceCellBytes == 0, "released_from must be 64-byte aligned");
 SYMM_STATIC_ASSERT(
-    offsetof(SymmWorkspace, epoch_staging) == offsetof(SymmWorkspace, released_from) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots * kMaxLsaRanks,
-    "epoch_staging must immediately follow released_from");
+    offsetof(SymmWorkspace, direct_out_ready) == offsetof(SymmWorkspace, released_from) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots * kMaxLsaRanks,
+    "direct_out_ready must immediately follow released_from");
+SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, direct_out_ready) % kSymmWorkspaceCellBytes == 0, "direct_out_ready must be 64-byte aligned");
+SYMM_STATIC_ASSERT(
+    offsetof(SymmWorkspace, epoch_staging) == offsetof(SymmWorkspace, direct_out_ready) + sizeof(SymmDirectOutCell) * kNumBuffers * kMaxSlots * kMaxLsaRanks,
+    "epoch_staging must immediately follow direct_out_ready");
 SYMM_STATIC_ASSERT(offsetof(SymmWorkspace, epoch_staging) % kSymmWorkspaceCellBytes == 0, "epoch_staging must be 64-byte aligned");
 SYMM_STATIC_ASSERT(
     offsetof(SymmWorkspace, cta_done_counter) == offsetof(SymmWorkspace, epoch_staging) + sizeof(SymmSignalCell) * kNumBuffers * kMaxSlots,

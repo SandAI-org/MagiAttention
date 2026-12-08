@@ -53,6 +53,7 @@ constexpr size_t kReduceChunkBitsetWords = kMaxReduceMacroChunks / 32;
 template <int kWarpsPerBlock, bool kWaitPerChunk>
 struct alignas(128) ReduceOwnerSumAvgSmem {
   alignas(128) uint8_t stage_buf[kWarpsPerBlock][2][kReduceOwnerSmemStageBytes];
+  alignas(8) uint64_t mbar[kWarpsPerBlock][2];
   uint32_t warp_chunk_ready_bits[kWaitPerChunk ? kWarpsPerBlock : 1][kWaitPerChunk ? kReduceChunkBitsetWords : 1];
 };
 
@@ -289,19 +290,6 @@ __device__ __forceinline__ void ensure_split_token_chunks_ready(
   ready_tok_span = back_room + fwd_room;
 }
 
-template <typename OutT>
-__device__ __forceinline__ void cp_reduce_async_bulk_add_typed(OutT* gmem_dst, const void* smem_src, uint32_t nbytes) {
-  if constexpr (std::is_same_v<OutT, float>) {
-    cp_reduce_async_bulk_add_f32(gmem_dst, smem_src, nbytes);
-  } else if constexpr (std::is_same_v<OutT, __nv_bfloat16>) {
-    cp_reduce_async_bulk_add_bf16(gmem_dst, smem_src, nbytes);
-  } else if constexpr (std::is_same_v<OutT, __half>) {
-    cp_reduce_async_bulk_add_f16(gmem_dst, smem_src, nbytes);
-  } else {
-    static_assert(sizeof(OutT) == 0, "cp_reduce_async_bulk_add_typed supports only float, __nv_bfloat16, and __half");
-  }
-}
-
 template <typename OutT, typename CommT, bool kWaitPerChunk, bool kUseBulkAtomicAdd, int kBlockThreads = kReduceOwnerThreads>
 __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
@@ -346,6 +334,17 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
   const int warp_id = static_cast<int>(threadIdx.x) / kWarpSize;
   const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
   const bool is_leader = elect_one_sync();
+  constexpr bool kEnableSingleSrcTmaG2S = kUseBulkAtomicAdd && std::is_same_v<OutT, CommT>;
+
+  if constexpr (kEnableSingleSrcTmaG2S) {
+    if (is_leader) {
+#pragma unroll
+      for (int st = 0; st < 2; ++st) {
+        mbarrier_init(&smem->mbar[warp_id][st], 1u);
+      }
+    }
+    __syncwarp();
+  }
 
   if constexpr (kWaitPerChunk) {
 #pragma unroll
@@ -374,6 +373,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
   size_t ready_tok_span = 0;
   int stage = 0;
   int s2g_in_flight = 0;
+  uint32_t parity[2] = {0u, 0u};
 
   for (size_t cta_tile = static_cast<size_t>(blockIdx.x); cta_tile < num_cta_tiles; cta_tile += static_cast<size_t>(gridDim.x)) {
     const size_t tile_idx = cta_tile * static_cast<size_t>(kWarpsPerBlock) + static_cast<size_t>(warp_id);
@@ -459,6 +459,33 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     OutT* out_tile_ptr = out_group_ptr + out_tok_sz * elems_per_token + tile_vec_base * static_cast<size_t>(kVec);
     const size_t staged_tok_elem_off = tok_in_split * elems_per_token + tile_vec_base * static_cast<size_t>(kVec);
     const uint32_t entry_off = sp.src_entry_off();
+
+    if constexpr (kEnableSingleSrcTmaG2S) {
+      if (num_srcs == 1u) {
+        const ReduceSrcEntry entry0 = d_entries[entry_off];
+        const auto* staged0_ptr = reinterpret_cast<const OutT*>(local_slot_base + entry0.group_byte_offset(g, group_stride_units)) + staged_tok_elem_off;
+        const uint32_t copy_bytes = static_cast<uint32_t>(valid_vecs * kOutVecBytes);
+        auto* smem_stage_out = reinterpret_cast<OutT*>(smem->stage_buf[warp_id][stage]);
+        if (is_leader) {
+          if (s2g_in_flight >= 2) {
+            cp_async_bulk_wait_group_read_1();
+          }
+          mbarrier_arrive_expect_tx(&smem->mbar[warp_id][stage], copy_bytes);
+          cp_async_bulk_g2s_evict_first(smem_stage_out, staged0_ptr, copy_bytes, &smem->mbar[warp_id][stage]);
+          mbarrier_wait_parity(&smem->mbar[warp_id][stage], parity[stage]);
+          fence_proxy_async_shared_cta();
+          cp_reduce_async_bulk_add_typed(out_tile_ptr, smem_stage_out, copy_bytes);
+          cp_async_bulk_commit_group();
+        }
+        __syncwarp();
+        parity[stage] ^= 1u;
+        stage ^= 1;
+        if (s2g_in_flight < 2) {
+          ++s2g_in_flight;
+        }
+        continue;
+      }
+    }
 
     AccT acc[kUnroll][kVec];
     if (full_tile) {
@@ -688,6 +715,16 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         ++s2g_in_flight;
       }
     }
+  }
+
+  if constexpr (kEnableSingleSrcTmaG2S) {
+    if (is_leader) {
+#pragma unroll
+      for (int st = 0; st < 2; ++st) {
+        mbarrier_inval(&smem->mbar[warp_id][st]);
+      }
+    }
+    __syncwarp();
   }
 
   reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);

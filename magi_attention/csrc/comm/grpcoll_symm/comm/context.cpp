@@ -732,6 +732,13 @@ void SymmContext::close_impl(bool from_dtor) {
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
 
+  while (!user_windows_.empty()) {
+    std::shared_ptr<SymmWindow> user_win = std::move(user_windows_.back());
+    user_windows_.pop_back();
+    if (user_win != nullptr && user_win->is_registered()) {
+      user_win->deregister();
+    }
+  }
   for (int b = 0; b < kNumBuffers; ++b) {
     if (data_windows_[static_cast<size_t>(b)].is_registered()) {
       data_windows_[static_cast<size_t>(b)].deregister();
@@ -832,6 +839,81 @@ void SymmContext::deregister_data_window(int buf_idx) {
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
   win.deregister();
+}
+
+at::Tensor SymmContext::allocate_symm_tensor(const std::vector<int64_t>& sizes, at::ScalarType dtype) {
+  check_open();
+  SYMM_HOST_ASSERT(!sizes.empty(), "allocate_symm_tensor requires at least 1 dimension");
+  SYMM_HOST_ASSERT(
+      dtype == at::kBFloat16 || dtype == at::kHalf || dtype == at::kFloat || dtype == at::kDouble, "allocate_symm_tensor dtype must be bf16, fp16, fp32, or fp64");
+
+  size_t numel = 1;
+  for (int64_t dim_sz : sizes) {
+    SYMM_HOST_ASSERT(dim_sz >= 0, "allocate_symm_tensor dimensions must be non-negative");
+    const size_t d_u = static_cast<size_t>(dim_sz);
+    if (d_u == 0) {
+      numel = 0;
+    } else if (numel > 0) {
+      SYMM_HOST_ASSERT(numel <= std::numeric_limits<size_t>::max() / d_u, "allocate_symm_tensor element count overflow");
+      numel *= d_u;
+    }
+  }
+
+  const size_t elem_bytes = static_cast<size_t>(c10::elementSize(dtype));
+  SYMM_HOST_ASSERT(numel == 0 || numel <= kMaxSlotAlignableSize / elem_bytes, "allocate_symm_tensor byte size overflow");
+  const size_t raw_bytes = numel * elem_bytes;
+  const size_t alloc_bytes = align_up(std::max<size_t>(kSlotAlignBytes, raw_bytes), kSlotAlignBytes);
+
+  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
+  auto user_win = std::make_shared<SymmWindow>(comm_, alloc_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/false);
+  void* local_ptr = user_win->local_ptr();
+  user_windows_.push_back(std::move(user_win));
+
+  const auto opts = torch::TensorOptions().dtype(dtype).device(torch::kCUDA, device_id_);
+  return torch::from_blob(local_ptr, sizes, opts);
+}
+
+void SymmContext::clear_symm_tensors() {
+  check_open();
+  if (user_windows_.empty()) {
+    return;
+  }
+  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
+  CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+  while (!user_windows_.empty()) {
+    std::shared_ptr<SymmWindow> user_win = std::move(user_windows_.back());
+    user_windows_.pop_back();
+    if (user_win != nullptr && user_win->is_registered()) {
+      user_win->deregister();
+    }
+  }
+}
+
+bool SymmContext::resolve_symm_tensor(const void* ptr, size_t min_bytes, LsaPeerAddrs& out_peer_bases, uint64_t& out_self_byte_off) const noexcept {
+  if (closed_ || ptr == nullptr || (reinterpret_cast<uintptr_t>(ptr) % kDataUnitBytes) != 0) {
+    return false;
+  }
+  const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+  for (const auto& user_win : user_windows_) {
+    if (user_win == nullptr || !user_win->is_registered()) {
+      continue;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(user_win->local_ptr());
+    const size_t win_sz = user_win->size();
+    if (p >= base && (p - base) <= win_sz) {
+      const size_t byte_off = static_cast<size_t>(p - base);
+      if (min_bytes > win_sz - byte_off) {
+        return false;
+      }
+      const auto& peer_bases = user_win->lsa_peer_addrs();
+      for (int r = 0; r < group_size_; ++r) {
+        out_peer_bases.addr[r] = static_cast<uintptr_t>(peer_bases[static_cast<size_t>(r)]);
+      }
+      out_self_byte_off = static_cast<uint64_t>(byte_off);
+      return true;
+    }
+  }
+  return false;
 }
 
 uint64_t SymmContext::attach_buffer(int buf_idx, int num_slots) {

@@ -622,6 +622,7 @@ TransferPlan compile_group_reduce_plan(
   std::vector<std::array<uint16_t, kMaxLsaRanks>> chunk_slot_base(ws);
   std::vector<std::vector<std::vector<SplitSpan>>> send_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
   std::vector<std::vector<std::vector<SplitSpan>>> recv_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
+  std::vector<std::vector<std::vector<SplitSpan>>> direct_out_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
 
   std::vector<PendingReduceEntry> local_pending_entries;
   std::vector<std::vector<RawReduceSplit>> raw_splits_per_rank(ws);
@@ -786,6 +787,7 @@ TransferPlan compile_group_reduce_plan(
         const size_t rel_tok = src_rel_cursor[src];
         const size_t staging_tok = src_staging_base[r][src] + rel_tok;
         recv_splits[src][r].push_back(SplitSpan{staging_tok, rsp.num_tokens});
+        direct_out_splits[src][r].push_back(SplitSpan{rsp.out_tok_off, rsp.num_tokens});
         if (r == rank) {
           SYMM_HOST_ASSERT(rel_tok <= std::numeric_limits<uint32_t>::max(), "ReduceSrcEntry src_rel_tok_off overflows uint32_t");
           local_pending_entries.push_back(
@@ -1002,6 +1004,62 @@ TransferPlan compile_group_reduce_plan(
     }
   }
 
+  // Compile direct single-hop destination-output ChunkTasks targeting peer symmetric output tensors.
+  if (!has_lse) {
+    std::vector<CeSegment> unused_direct_ce;
+    for (int dst_step = 0; dst_step < world_size; ++dst_step) {
+      const int dst = (rank + 1 + dst_step) % world_size;
+      const auto direct_coal = coalesce_token_intervals(send_splits[rank][dst], direct_out_splits[rank][dst]);
+      if (direct_coal.empty()) {
+        continue;
+      }
+      for (int g = 0; g < num_groups; ++g) {
+        emit_data_transfers_for_target(
+            dst,
+            static_cast<uint8_t>(g),
+            direct_coal,
+            /*dst_group_offset=*/0,
+            plan.input_tb[g],
+            plan.output_tb[g],
+            /*emit_ce=*/false,
+            unused_direct_ce,
+            plan.direct_chunk_tasks);
+      }
+    }
+  }
+
+  // Compute rank-independent global Copy Engine bulk preference across all active senders so all ranks
+  // select identical execution protocols even on asymmetric routing topologies.
+  if (!has_lse && world_size >= 2 && candidate_for_ce) {
+    bool any_det_sender_active = false;
+    bool all_active_senders_det_ce = true;
+    for (int s_rank = 0; s_rank < world_size; ++s_rank) {
+      size_t det_seg_count = 0;
+      uint64_t det_ce_bytes = 0;
+      for (int dst_step = 0; dst_step < world_size; ++dst_step) {
+        const int dst = (s_rank + 1 + dst_step) % world_size;
+        const auto coal = coalesce_token_intervals(send_splits[s_rank][dst], recv_splits[s_rank][dst]);
+        if (coal.empty()) {
+          continue;
+        }
+        det_seg_count += static_cast<size_t>(num_groups) * coal.size();
+        for (int g = 0; g < num_groups; ++g) {
+          for (const auto& iv : coal) {
+            det_ce_bytes += static_cast<uint64_t>(iv.num_tokens) * static_cast<uint64_t>(plan.input_tb[g]);
+          }
+        }
+      }
+      if (det_seg_count > 0) {
+        any_det_sender_active = true;
+        if (det_seg_count > kMaxCeSegments || det_ce_bytes < static_cast<uint64_t>(det_seg_count) * kMinAvgCeSegmentBytes) {
+          all_active_senders_det_ce = false;
+          break;
+        }
+      }
+    }
+    plan.all_senders_prefer_bulk_ce = any_det_sender_active && all_active_senders_det_ce;
+  }
+
   // Compile optional NVSwitch LSA multimem single-hop sum-reduction descriptors when
   // !has_lse && world_size >= 2 and multi-source splits (num_srcs >= 2) are present.
   if (!has_lse && world_size >= 2) {
@@ -1071,39 +1129,9 @@ TransferPlan compile_group_reduce_plan(
         plan.mm_group_stride_units = mm_layout.group_stride_units;
         plan.mm_unicast_group_stride_units = unicast_tokens_per_rank[rank] > 0 ? unicast_layouts[rank].group_stride_units : 0u;
 
-        // Compute rank-independent global deferred Copy Engine preference so all ranks select
-        // identical execution protocols even on asymmetric or single-owner routing topologies.
-        bool any_det_sender_active = false;
-        bool all_active_senders_det_ce = candidate_for_ce;
-        if (candidate_for_ce) {
-          for (int s_rank = 0; s_rank < world_size; ++s_rank) {
-            size_t det_seg_count = 0;
-            uint64_t det_ce_bytes = 0;
-            for (int dst_step = 0; dst_step < world_size; ++dst_step) {
-              const int dst = (s_rank + 1 + dst_step) % world_size;
-              const auto coal = coalesce_token_intervals(send_splits[s_rank][dst], recv_splits[s_rank][dst]);
-              if (coal.empty()) {
-                continue;
-              }
-              det_seg_count += static_cast<size_t>(num_groups) * coal.size();
-              for (int g = 0; g < num_groups; ++g) {
-                for (const auto& iv : coal) {
-                  det_ce_bytes += static_cast<uint64_t>(iv.num_tokens) * static_cast<uint64_t>(plan.input_tb[g]);
-                }
-              }
-            }
-            if (det_seg_count > 0) {
-              any_det_sender_active = true;
-              if (det_seg_count > kMaxCeSegments || det_ce_bytes < static_cast<uint64_t>(det_seg_count) * kMinAvgCeSegmentBytes) {
-                all_active_senders_det_ce = false;
-                break;
-              }
-            }
-          }
-        }
         const size_t max_det_staging_tokens = *std::max_element(staging_tokens_per_rank.begin(), staging_tokens_per_rank.end());
         const uint64_t max_det_staging_bytes = static_cast<uint64_t>(max_det_staging_tokens) * bytes_per_staging_tok;
-        plan.mm_defer_prefer_unicast_ce = any_det_sender_active && all_active_senders_det_ce && (total_mm_bytes * 3ULL > max_det_staging_bytes);
+        plan.mm_defer_prefer_unicast_ce = plan.all_senders_prefer_bulk_ce && (total_mm_bytes * 3ULL > max_det_staging_bytes);
 
         struct ExpectedOwnerRecv {
           bool is_mm = false;

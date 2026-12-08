@@ -808,6 +808,17 @@ class DistAttnRuntime:
             overlap_stage (int): given remote overlap stage
         """
 
+        dkv_buffer_name = (
+            GrpCollBufferName.GroupReduceDefault
+            if self.use_symm_grpcoll
+            else GrpCollBufferName.GroupCastDefault
+        )
+        dq_buffer_name = (
+            GrpCollBufferName.GroupReduceQO
+            if self.use_symm_grpcoll
+            else GrpCollBufferName.GroupCastQO
+        )
+
         # reduce ith partial dkv
         (
             self.partial_dkv_reduce_work_per_stage[overlap_stage]
@@ -816,10 +827,7 @@ class DistAttnRuntime:
             partial_local_dkv=partial_local_dkv,
             ref_remote_dkv=ref_remote_kv,
             overlap_stage=overlap_stage,
-            # HACK: use the same buffer as group cast to avoid OOM
-            # and unexpected hang bug (TODO: find the root cause and remove this hack)
-            # buffer_name=GrpCollBufferName.GroupReduceDefault,
-            buffer_name=GrpCollBufferName.GroupCastDefault,
+            buffer_name=dkv_buffer_name,
             kernel_barrier=kernel_barrier,
         )
 
@@ -832,10 +840,7 @@ class DistAttnRuntime:
             partial_local_dq=partial_local_dq,
             ref_remote_dq=ref_remote_q,
             overlap_stage=overlap_stage,
-            # HACK: use the same buffer as group cast to avoid OOM
-            # and unexpected hang bug (TODO: find the root cause and remove this hack)
-            # buffer_name=GrpCollBufferName.GroupReduceQO,
-            buffer_name=GrpCollBufferName.GroupCastQO,
+            buffer_name=dq_buffer_name,
             kernel_barrier=kernel_barrier,
         )
 
@@ -1133,11 +1138,7 @@ class DistAttnRuntime:
             )
 
         if need_bwd:
-            dkv_buf_name = (
-                GrpCollBufferName.GroupReduceDefault
-                if self.no_overlap
-                else GrpCollBufferName.GroupCastDefault
-            )
+            dkv_buf_name = GrpCollBufferName.GroupReduceDefault
             dkv_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
                 self.cp_group_gr, dkv_buf_name
             )
@@ -1266,9 +1267,6 @@ class DistAttnRuntime:
                 )
 
             if need_bwd:
-                gc_qo_gr_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-                    self.cp_group_gr, GrpCollBufferName.GroupCastQO
-                )
                 qo_do_cast_tb = (
                     eff_nhq * d_qk * q_dtype.itemsize,
                     eff_nhq * d_v * q_dtype.itemsize,
@@ -1307,7 +1305,7 @@ class DistAttnRuntime:
                         q_dtype,
                         skipped_bwd_hp if stage_qo_bwd_skipped else backend_emits_hp,
                     )
-                    dq_reduce_plan, _ = gc_qo_gr_buf._get_or_compile_reduce_plan(
+                    dq_reduce_plan, _ = gr_qo_buf._get_or_compile_reduce_plan(
                         handle=qo_handle,
                         input_tb=(dq_elems * remote_dq_dtype.itemsize,),
                         comm_tb=(dq_elems * dq_comm_dtype.itemsize,),
@@ -1318,7 +1316,7 @@ class DistAttnRuntime:
                     )
                     _record_req(
                         self.cp_group_gr,
-                        GrpCollBufferName.GroupCastQO,
+                        GrpCollBufferName.GroupReduceQO,
                         int(dq_reduce_plan.max_slot_bytes),
                     )
 
@@ -2315,6 +2313,8 @@ class DistAttnRuntime:
                         ref_remote_out.dtype, self.fwd_hp_reduce
                     ),
                 )
+                if self.use_symm_grpcoll and not self.no_overlap:
+                    partial_out_lse_reduce_kwargs["defer_epilogue"] = True
 
             nvtx.start(
                 self._grpcoll_nvtx_event_name(
@@ -2471,6 +2471,8 @@ class DistAttnRuntime:
                 reduce_op="sum",
                 comm_dtype=self._maybe_hp_dtype(dtype, self.bwd_hp_reduce),
             )
+            if self.use_symm_grpcoll and not self.no_overlap:
+                partial_dkv_reduce_kwargs["defer_epilogue"] = True
 
         nvtx.start(
             self._grpcoll_nvtx_event_name(
@@ -2577,6 +2579,8 @@ class DistAttnRuntime:
                         ref_remote_dq.dtype, self.bwd_hp_reduce
                     ),
                 )
+                if self.use_symm_grpcoll and not self.no_overlap:
+                    partial_dq_reduce_kwargs["defer_epilogue"] = True
 
             nvtx.start(
                 self._grpcoll_nvtx_event_name(
