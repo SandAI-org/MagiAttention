@@ -184,9 +184,15 @@ export PYTEST_RECORD="$workspace/pytest.txt"
 
 for platform in h100 b300 b300_fa4; do
     rm -f "$PRECOMPILE_RECORD" "$PYTEST_RECORD"
-    (cd "$standalone" && TASK_CI_PLATFORM="$platform" RUNNER_TEMP="$workspace/runner_temp" \
-        FAKE_FA4_INSTALL_STATUS=0 FAKE_PIP_CONSTRAINT_RECORD="$constraint_record" \
-        bash .github/scripts/portable_validation.sh run-test magi_attention)
+    (
+        cd "$standalone"
+        # CI has already exported its own platform's environment. Let the
+        # fixture's profile decide whether to install and precompile FA4.
+        unset MAGI_ATTENTION_TEST_FLASH_ATTN_CUTE_ARCHS
+        TASK_CI_PLATFORM="$platform" RUNNER_TEMP="$workspace/runner_temp" \
+            FAKE_FA4_INSTALL_STATUS=0 FAKE_PIP_CONSTRAINT_RECORD="$constraint_record" \
+            bash .github/scripts/portable_validation.sh run-test magi_attention
+    )
     if [[ "$platform" == b300_fa4 ]]; then
         [[ "$(cat "$PYTEST_RECORD")" == "$(printf 'fa4\n%s\n' "$standalone_root/tests/test_pipeline.py")" ]]
         [[ "$(cat "$PRECOMPILE_RECORD")" == "$standalone_root/tools/precompile_ffa_fa4.py" ]]
