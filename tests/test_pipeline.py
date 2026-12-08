@@ -1566,27 +1566,13 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     dtype=dtype,
                     run_bwd=run_bwd,
                     test_case=test_case,
-                    err_ratio_dict={
-                        # FA4 rounds each dV partial before the FP16 cross-rank sum.
-                        "dv_norm_rtol_ratio": NORM_RTOL_RATIO * 1.5
-                        if backend == MagiAttentionKernelBackend.FA4
-                        and dtype == torch.float16
-                        and self.world_size > 1
-                        else NORM_RTOL_RATIO,
-                        "dsink_mismatch_thres_ratio": MISMATCH_THRES_RATIO * 1.5,
-                        "dsink_min_mismatch_thres": max(
-                            2 / (total_seqlen_sink * num_heads_q), 5e-2
-                        )
-                        if total_seqlen_sink > 0 and sink_layout == "sh"
-                        else 5e-2,
-                        "dsink_min_norm_rtol": 0.15,
-                        "dsink_norm_rtol_ratio": NORM_RTOL_RATIO * 2,
-                        "dsink_atol": 2e-4 if sink_layout == "sh" else EPSILON,
-                        "dsink_rtol": 0.15,
-                        "lse_min_norm_rtol": 2e-5
-                        if backend == MagiAttentionKernelBackend.FA4
-                        else 0.0,
-                    },
+                    err_ratio_dict=self._get_reference_error_tolerances(
+                        backend=backend,
+                        dtype=dtype,
+                        total_seqlen_sink=total_seqlen_sink,
+                        num_heads_q=num_heads_q,
+                        sink_layout=sink_layout,
+                    ),
                     backend=backend,
                 )
 
@@ -1599,6 +1585,34 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
 
         if self.rank == 0:
             print(f"[test_pipeline] PASSED: {test_case}", flush=True)
+
+    def _get_reference_error_tolerances(
+        self,
+        *,
+        backend: MagiAttentionKernelBackend,
+        dtype: torch.dtype,
+        total_seqlen_sink: int,
+        num_heads_q: int,
+        sink_layout: AttnSinkLayout,
+    ) -> dict[str, float]:
+        is_fa4 = backend == MagiAttentionKernelBackend.FA4
+        has_shared_sink = sink_layout == "sh"
+
+        return {
+            # FA4 rounds each dV partial before the FP16 cross-rank sum.
+            "dv_norm_rtol_ratio": NORM_RTOL_RATIO * 1.5
+            if is_fa4 and dtype == torch.float16 and self.world_size > 1
+            else NORM_RTOL_RATIO,
+            "dsink_mismatch_thres_ratio": MISMATCH_THRES_RATIO * 1.5,
+            "dsink_min_mismatch_thres": max(2 / (total_seqlen_sink * num_heads_q), 5e-2)
+            if total_seqlen_sink > 0 and has_shared_sink
+            else 5e-2,
+            "dsink_min_norm_rtol": 0.15,
+            "dsink_norm_rtol_ratio": NORM_RTOL_RATIO * 2,
+            "dsink_atol": 2e-4 if has_shared_sink else EPSILON,
+            "dsink_rtol": 0.15,
+            "lse_min_norm_rtol": 2e-5 if is_fa4 else 0.0,
+        }
 
     def _assert_close_to_torch_ref(
         self,
