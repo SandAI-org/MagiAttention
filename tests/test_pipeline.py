@@ -1567,6 +1567,12 @@ class TestPipelineBaseWithWorldSize1(DistTestBase):
                     run_bwd=run_bwd,
                     test_case=test_case,
                     err_ratio_dict={
+                        # FA4 rounds each dV partial before the FP16 cross-rank sum.
+                        "dv_norm_rtol_ratio": NORM_RTOL_RATIO * 1.5
+                        if backend == MagiAttentionKernelBackend.FA4
+                        and dtype == torch.float16
+                        and self.world_size > 1
+                        else NORM_RTOL_RATIO,
                         "dsink_mismatch_thres_ratio": MISMATCH_THRES_RATIO * 1.5,
                         "dsink_min_mismatch_thres": max(
                             2 / (total_seqlen_sink * num_heads_q), 5e-2
