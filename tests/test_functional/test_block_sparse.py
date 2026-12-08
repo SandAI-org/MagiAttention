@@ -177,6 +177,7 @@ class TestBlockSparseSweep(DistTestBase):
                 range_merge=True,
                 pack_gqa=True,
                 swap_bwd_qk_loop=swap,
+                sparse_k_block_size=kbs if block_sparse else 1,
             )
             out.backward(do)
             return out.detach(), q.grad, k.grad, v.grad
@@ -395,6 +396,7 @@ class TestBlockSparseComprehensiveSweep(DistTestBase):
                 block_sparse=True,
                 swap_bwd_qk_loop=swap_bwd_qk_loop,
                 ref_block_size=(64, 128),
+                sparse_k_block_size=k_size,
             )
             o_ffa.backward(do_packed)
         torch.cuda.synchronize()

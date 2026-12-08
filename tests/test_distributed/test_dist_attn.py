@@ -40,6 +40,7 @@ from magi_attention.testing.dist_common import (
 )
 from magi_attention.testing.flag_generator import FlagCombGenerator
 from magi_attention.testing.precision import EPSILON, assert_close
+from magi_attention.testing.precompile import add_ffa_spec
 from magi_attention.testing.utils import (
     switch_env,
     switch_envvar_context,
@@ -92,6 +93,33 @@ FULL_ATTN_CASES = [
 
 
 class TestDistAttn(DistTestBase):
+    @classmethod
+    def precompile_kernel_specs(cls):
+        specs: dict = {}
+        for _, head_dim, backend, _, _, dtype, softcap, _ in FULL_ATTN_CASES:
+            if backend != MagiAttentionKernelBackend.FFA or softcap <= 0.0:
+                continue
+
+            # The local stage stores directly and the remote stage accumulates.
+            for disable_atomic in (True, False):
+                add_ffa_spec(
+                    specs,
+                    direction="fwd",
+                    head_dim=head_dim,
+                    compute_dtype=dtype,
+                    output_dtype=torch.float32,
+                    softcap=True,
+                    disable_atomic=disable_atomic,
+                )
+            add_ffa_spec(
+                specs,
+                direction="bwd",
+                head_dim=head_dim,
+                compute_dtype=dtype,
+                softcap=True,
+            )
+        return specs
+
     def init_pg(self) -> None:
         super().init_pg()
 
