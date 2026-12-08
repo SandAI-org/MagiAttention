@@ -65,7 +65,6 @@ from magi_attention.utils.dtype import to_cute_dtype
 from .cache_utils import get_jit_cache
 from .cutedsl_utils import (
     atom_add_gpu,
-    bf16x2_to_f16x2,
     cp_async_16_zfill,
     cp_async_mbar_arrive_noinc,
     cp_async_wait_all,
@@ -188,6 +187,7 @@ class FFAFwdSm120Index:
                 cute.struct.MemRange[Uint32, self.kv_stages * 4], 16
             ]
             flag: cute.struct.MemRange[Int32, 4]
+            # The K/V ring is byte-addressed and both operands use 16-bit elements.
             kv: cute.struct.Align[
                 cute.struct.MemRange[
                     self.dtype, self.kv_stages * self.tile_n * self.head_dim
@@ -829,8 +829,6 @@ class FFAFwdSm120Index:
                 b = ldsm_x4_trans(
                     vaddr[dp % 4], kk * 2048 + (dp // 4) * self.chunk_bytes
                 )
-                if const_expr(self.fp16_pv and self.ab_type == "bf16"):
-                    b = tuple(bf16x2_to_f16x2(value) for value in b)
                 for h in cutlass.range_constexpr(2):
                     df = 2 * dp + h
                     if const_expr(self.fp16_pv):
@@ -1160,6 +1158,7 @@ def ffa_fwd_sm120_index(
     Args:
         q: ``(total_q, num_heads_q, 128)`` fp16 / bf16.
         k, v: ``(total_k, num_heads_kv, 128)``, same dtype as ``q``.
+            With ``fp16_pv``, V can also be preconverted to FP16.
         index_sparse_indices: int32 ``(ceil(total_q / q_block_size), num_heads_kv, topk)``.
             Row ``[b, h_kv]`` lists the global K token ids attended by q tokens
             ``[b * q_block_size, (b + 1) * q_block_size)`` of every q head of kv head ``h_kv``;
@@ -1189,7 +1188,8 @@ def ffa_fwd_sm120_index(
     total_k, num_heads_kv, _ = k.shape
     assert head_dim == 128, "only head_dim == 128 is supported"
     assert k.shape == v.shape == (total_k, num_heads_kv, head_dim)
-    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype
+    assert v.dtype == q.dtype or (fp16_pv and v.dtype == torch.float16)
     assert (
         num_heads_q % num_heads_kv == 0
     ), "num_heads_q must be divisible by num_heads_kv"
@@ -1237,6 +1237,9 @@ def ffa_fwd_sm120_index(
     assert out.shape == q.shape and out.dtype == q.dtype and out.is_contiguous()
     assert lse.shape == (total_q, num_heads_q) and lse.dtype == torch.float32
     assert lse.is_contiguous()
+
+    if fp16_pv and v.dtype == torch.bfloat16:
+        v = v.to(torch.float16)
 
     dtype = to_cute_dtype(q.dtype)
     stream_k = topk_len is None

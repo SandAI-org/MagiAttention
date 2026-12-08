@@ -1251,24 +1251,6 @@ def mma_16816_fp16_acc(
 
 
 @dsl_user_op
-def bf16x2_to_f16x2(value: Int32, *, loc=None, ip=None) -> Int32:
-    """Convert a packed BF16 pair to FP16 in the same order."""
-    return Int32(
-        _asm(
-            T.i32(),
-            [Int32(value).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 lo, hi; .reg .f32 lo32, hi32; "
-            "mov.b32 {lo, hi}, $1; cvt.f32.bf16 lo32, lo; "
-            "cvt.f32.bf16 hi32, hi; cvt.rn.f16x2.f32 $0, hi32, lo32; }",
-            "=r,r",
-            False,
-            loc,
-            ip,
-        )
-    )
-
-
-@dsl_user_op
 def unpack_f16x2(value: Int32, *, loc=None, ip=None) -> Tuple[Float32, Float32]:
     """Return the low and high FP16 values as FP32 scalars."""
     res = _asm(

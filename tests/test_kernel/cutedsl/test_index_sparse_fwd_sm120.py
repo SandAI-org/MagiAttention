@@ -612,15 +612,18 @@ class TestIndexSparseFwdSm120StreamK(_Sm120IndexCheck):
         )
         run = partial(
             ffa_fwd_sm120_index,
-            q,
-            k,
-            v,
-            idx,
             q_block_size=q_block_size,
             assume_valid_ids=True,
         )
-        _, lse_fp32 = run()
-        out, lse = run(fp16_pv=True)
+        _, lse_fp32 = run(q, k, v, idx)
+        out, lse = run(q, k, v, idx, fp16_pv=True)
+        if dtype == torch.bfloat16:
+            v_fp16 = v.to(torch.float16)
+            precast_out, precast_lse = run(q, k, v_fp16, idx, fp16_pv=True)
+            torch.testing.assert_close(precast_out, out, atol=0, rtol=0)
+            torch.testing.assert_close(precast_lse, lse, atol=0, rtol=0)
+            with self.assertRaises(AssertionError):
+                run(q, k, v_fp16, idx)
 
         torch.testing.assert_close(lse, lse_fp32, atol=0, rtol=0)
         torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
