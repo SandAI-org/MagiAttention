@@ -15,6 +15,7 @@
 import logging
 import os
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
@@ -34,6 +35,8 @@ _DTYPE_TO_CUTLASS = {
     torch.bfloat16: "cutlass::bfloat16_t",
     torch.float32: "float",
 }
+
+_PYTHON_EXTENSION_NAME_LIMIT = 200
 
 no_build_cache = is_no_build_cache()
 
@@ -638,6 +641,15 @@ def get_ffa_jit_spec(
         _is_partial_tile = index_sparse and not bwd_inner_loop_k
         _can_tma = _outer_needs_reduction and not _is_partial_tile
         extra_template_args["outer_store_mode"] = "0" if _can_tma else "1"
+
+    # CPython's loader uses only the first 200 bytes of the module name
+    # when looking up PyInit_*. Hash the full URI to retain every specialization.
+    if len(uri) > _PYTHON_EXTENSION_NAME_LIMIT:
+        digest = sha256(uri.encode()).hexdigest()[:32]
+        prefix_length = _PYTHON_EXTENSION_NAME_LIMIT - len(digest) - 1
+        short_uri = f"{uri[:prefix_length]}_{digest}"
+        logger.info("Using shorter FFA module name %s for %s", short_uri, uri)
+        uri = short_uri
 
     gen_directory = jit_env.MAGI_ATTENTION_GEN_SRC_DIR / uri
     gen_directory.mkdir(parents=True, exist_ok=True)
