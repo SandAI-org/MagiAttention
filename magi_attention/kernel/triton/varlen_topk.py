@@ -40,14 +40,15 @@ def estimate_threshold_kernel(
     row = tl.program_id(0)
     meta = row_info + row * 6
     n = tl.load(meta + 1)
-    bitmap_start = tl.load(meta + 2)
     k = tl.load(meta + 3)
     pool = tl.load(meta + 4)
     pos = tl.arange(0, NS)
     col = tl.load(sample_columns + pool * NS + pos)
-    word = tl.load(bitmap + bitmap_start + (col // 32))
     v = tl.load(scores + row * NS + pos)
-    v = tl.where(((word >> (col % 32)) & 1) == 0, v, -float("inf"))
+    if bitmap is not None:
+        bitmap_start = tl.load(meta + 2)
+        word = tl.load(bitmap + bitmap_start + col // 32)
+        v = tl.where(((word >> (col % 32)) & 1) == 0, v, -float("inf"))
     mu_ceil = tl.cdiv(k * NS, n)
     base = tl.cdiv(3 * k * NS, 2 * n)
     if ONE_PERCENT:
@@ -131,15 +132,17 @@ def finish_zero_queries_kernel(
         if (tl.load(zero + i) != 0) & (tl.load(state + 2) == 0):
             meta = info + row * 6
             n = tl.load(meta + 1)
-            word0 = tl.load(meta + 2)
             k = tl.load(meta + 3)
             out = tl.load(offsets + row).to(tl.int64)
             found = 0
             first = 0
             while (found < k) & (first < n):
                 col = first + tl.arange(0, BLOCK)
-                word = tl.load(bitmap + word0 + col // 32, col < n, other=-1)
-                valid = ((word >> (col % 32)) & 1) == 0
+                valid = col < n
+                if bitmap is not None:
+                    word0 = tl.load(meta + 2)
+                    word = tl.load(bitmap + word0 + col // 32, valid, other=-1)
+                    valid &= ((word >> (col % 32)) & 1) == 0
                 pos = found + tl.cumsum(valid.to(tl.int32), 0) - 1
                 take = valid & (pos < k)
                 tl.store(ids + out + pos, col, take)
@@ -200,10 +203,12 @@ def rescore_rows_kernel(
                     )
                     acc = tl.dot(q, tl.trans(k), acc, input_precision="tf32")
             mask = selected[:, None] & (col[None, :] < n)
-            word = tl.load(bitmap + words[:, None] + col[None, :] // 32, mask, other=-1)
-            scores = tl.where(
-                ((word >> (col[None, :] % 32)) & 1) == 0, acc, -float("inf")
-            )
+            if bitmap is not None:
+                word = tl.load(
+                    bitmap + words[:, None] + col[None, :] // 32, mask, other=-1
+                )
+                mask &= ((word >> (col[None, :] % 32)) & 1) == 0
+            scores = tl.where(mask, acc, -float("inf"))
             tl.store(
                 scratch + slots[:, None].to(tl.int64) * N + col[None, :],
                 scores,
@@ -283,12 +288,10 @@ def store_score_stripe_kernel(
     key = tl.load(panels + panel * 6 + 2) + first_col + col
     valid = (col < width) & (key < tl.load(info + row * 6 + 1))
     value = tl.load(x + task * width + col, valid, other=0.0)
-    word = tl.load(bitmap + tl.load(info + row * 6 + 2) + key // 32, valid, other=0)
-    tl.store(
-        scratch + tl.load(offsets + row) + key,
-        tl.where(((word >> (key % 32)) & 1) == 0, value, -float("inf")),
-        valid,
-    )
+    if bitmap is not None:
+        word = tl.load(bitmap + tl.load(info + row * 6 + 2) + key // 32, valid, other=0)
+        value = tl.where(((word >> (key % 32)) & 1) == 0, value, -float("inf"))
+    tl.store(scratch + tl.load(offsets + row) + key, value, valid)
 
 
 @triton.jit
@@ -358,7 +361,7 @@ def score_varlen_rows_kernel(
                 if q.dtype != k.dtype:
                     q, k = q.to(tl.float32), k.to(tl.float32)
                 score = tl.dot(q, k, score, input_precision="tf32")
-            if not SAMPLE_KEYS:
+            if not SAMPLE_KEYS and bitmap is not None:
                 bitmap_offset = tl.load(row_info + row * 6 + 2, mask, other=0)
                 bit = tl.load(
                     bitmap + bitmap_offset[:, None] + col[None, :] // 32,
