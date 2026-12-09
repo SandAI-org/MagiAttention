@@ -38,6 +38,7 @@ from bench_sparse_analysis._common import (
     _find_free_gpu,
     _has_entry,
     _load_results,
+    _ncu_env,
     _out_dir,
     _results_path,
     _save_results,
@@ -212,7 +213,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                             disable_fwd_atomic_reduction=True,
                         )
@@ -243,7 +244,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=False,
                             disable_fwd_atomic_reduction=True,
                         )
@@ -267,7 +268,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=bs_q_ranges,
                             k_ranges=bs_k_ranges,
-                            attn_type_map=bs_atm,
+                            mask_types=bs_atm,
                             pack_gqa=True,
                             range_merge=True,
                             disable_fwd_atomic_reduction=True,
@@ -292,7 +293,7 @@ def _phase6_bench(force=False, max_kvseqlen=None, rerun_filter=None):
                         kw = dict(
                             q_ranges=bs_q_ranges,
                             k_ranges=bs_k_ranges,
-                            attn_type_map=bs_atm,
+                            mask_types=bs_atm,
                             pack_gqa=True,
                             block_sparse=True,
                             sparse_k_block_size=KBS,
@@ -545,11 +546,11 @@ def _phase6_ncu():
     scripts_dir = os.path.join(out, "ncu_scripts")
     os.makedirs(scripts_dir, exist_ok=True)
 
+    env = _ncu_env()
     script_template = """\
-import os, sys, torch
+import os
+import torch
 os.environ["CUDA_VISIBLE_DEVICES"] = "{GPU}"
-sys.path.insert(0, "/home/niubility2/cenzhiyao/MagiAttention")
-sys.path.insert(0, "/home/niubility2/cenzhiyao/MagiAttention/exps/attn/sparse")
 from magi_attention.functional import flex_flash_attn_func
 from magi_attention.utils.sparse_utils import generate_ranges_from_topk_indices
 torch.manual_seed(42)
@@ -570,7 +571,7 @@ q_ranges, k_ranges = generate_ranges_from_topk_indices(
     ia_3d, block_m=1, block_n=KBS, num_k_blocks=n_kv_blocks
 )
 atm = torch.zeros(q_ranges.size(0), dtype=torch.int32, device=device)
-kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm,
+kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm,
     pack_gqa=True, block_sparse=True, sparse_k_block_size=KBS, swap_bwd_qk_loop={SWAP_QK})
 out, _ = flex_flash_attn_func(q, k, v, **kw)
 do = torch.randn_like(out)
@@ -612,7 +613,9 @@ print("[DONE]")
         ]
         print(f"  [{_ts()}] NCU {name}...", end=" ", flush=True)
         with open(csv_path, "w") as out_f:
-            subprocess.run(cmd, stdout=out_f, stderr=subprocess.STDOUT, timeout=1800)
+            subprocess.run(
+                cmd, stdout=out_f, stderr=subprocess.STDOUT, timeout=1800, env=env
+            )
         print("done", flush=True)
 
     print(f"\n[{_ts()}] Phase 6 NCU results in {out}/ncu_*.csv")

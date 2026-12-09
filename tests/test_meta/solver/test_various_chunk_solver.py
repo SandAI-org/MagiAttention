@@ -17,51 +17,65 @@ import random
 import unittest
 from unittest import TestCase
 
+import torch
+
 from magi_attention.meta.solver.various_chunk_solver import (
     VariousChunkRange,
+    VariousChunkRanges,
     VariousChunkSolution,
-    make_slices,
-    pack_big_chunks,
+    _make_slices,
+    _pack_big_chunks,
     solve_various_chunk_dispatch,
 )
 from magi_attention.testing import parameterize
+from magi_attention.testing.various_chunk import (
+    reference_make_slices,
+    reference_pack_big_chunks,
+    reference_solve_various_chunks,
+    solution_fields,
+)
 
 R = VariousChunkRange
 
 
-def make_pnp_ranges(
+def make_mixed_workload_ranges(
     seed: int,
     num_samples: int,
     topk: int,
-    video_chunk_size: int,
-    tail_chunk_size: int,
+    sparse_chunk_size: int,
+    dense_chunk_size: int,
 ):
-    """Make packed samples, each with a DSA video range followed by a dense tail range,
-    and the workload fn to estimate them:
-        video q: attends topk video tokens + all tail tokens
-        tail q: attends all video tokens + all tail tokens
+    """Create two query ranges per sample with different costs and chunk sizes.
+
+    The first range attends to a limited number of keys in its own range.
+    The second attends to the full sample.
     """
     rng = random.Random(seed)
     ranges: list[VariousChunkRange] = []
-    video_starts: dict[int, int] = {}
+    sparse_starts: dict[int, int] = {}
     sample_lens: dict[int, tuple[int, int]] = {}
     offset = 0
     for sample_id in range(num_samples):
-        video = rng.randint(16, 128) * video_chunk_size
-        tail = rng.randint(256, 4096)
-        video_starts[sample_id] = offset
-        sample_lens[sample_id] = (video, tail)
-        ranges.append(R((offset, offset + video), 0.0, video_chunk_size, sample_id))
+        sparse = rng.randint(16, 128) * sparse_chunk_size
+        dense = rng.randint(256, 4096)
+        sparse_starts[sample_id] = offset
+        sample_lens[sample_id] = (sparse, dense)
+        ranges.append(R((offset, offset + sparse), 0.0, sparse_chunk_size, sample_id))
         ranges.append(
-            R((offset + video, offset + video + tail), 0.0, tail_chunk_size, sample_id)
+            R(
+                (offset + sparse, offset + sparse + dense),
+                0.0,
+                dense_chunk_size,
+                sample_id,
+            )
         )
-        offset += video + tail
+        offset += sparse + dense
 
     def workload_fn(r: VariousChunkRange) -> float:
-        video, tail = sample_lens[r.sample_id]
-        if r.start == video_starts[r.sample_id]:
-            return r.seqlen * (min(topk, video) + tail)
-        return r.seqlen * (video + tail)
+        sparse, dense = sample_lens[r.sample_id]
+        if r.start == sparse_starts[r.sample_id]:
+            return r.seqlen * (min(topk, sparse) + dense)
+        return r.seqlen * (sparse + dense)
 
     return ranges, workload_fn
 
@@ -71,7 +85,7 @@ def sequential_split_workloads(
     workloads: list[float],
     num_groups: int,
 ) -> list[float]:
-    """The baseline of the current nhk_ulysses: split the sequence into equal contiguous segments"""
+    """Estimate workload for an equal-size contiguous split."""
     total_seqlen = ranges[-1].end
     seg_len = math.ceil(total_seqlen / num_groups)
     group_workloads = [0.0] * num_groups
@@ -87,7 +101,39 @@ def imbalance_ratio(workloads: list[float]) -> float:
     return max(workloads) / (sum(workloads) / len(workloads))
 
 
+def make_random_ranges(seed: int) -> list[VariousChunkRange]:
+    """Sorted ranges with gaps, zero and tiny weights, and chunk sizes
+    below, around and above the range lengths."""
+    rng = random.Random(seed)
+    ranges: list[VariousChunkRange] = []
+    pos = 0
+    for sample_id in range(rng.randint(1, 5)):
+        for _ in range(rng.randint(1, 6)):
+            pos += rng.choice([0, 0, 3])
+            seqlen = rng.randint(1, 80)
+            weight = rng.choice(
+                [0.0, rng.random() * 100, float(seqlen), rng.random() * 1e-3]
+            )
+            chunk_size = rng.choice([1, 2, 3, 8, 16, 40, 70, 100])
+            ranges.append(R((pos, pos + seqlen), weight, chunk_size, sample_id))
+            pos += seqlen
+    return ranges
+
+
 class TestVariousChunkSolver(TestCase):
+    def solve(self, ranges: list[VariousChunkRange], **kwargs) -> VariousChunkSolution:
+        """Solve from both input forms, which must equal the reference bitwise"""
+        sol = solve_various_chunk_dispatch(ranges, **kwargs)
+        expected = solution_fields(reference_solve_various_chunks(ranges, **kwargs))
+        self.assertEqual(solution_fields(sol), expected)
+        workload_fn = kwargs.pop("workload_fn", None)
+        weights = None if workload_fn is None else [workload_fn(r) for r in ranges]
+        batch = VariousChunkRanges.from_ranges(ranges, weights=weights)
+        self.assertEqual(
+            solution_fields(solve_various_chunk_dispatch(batch, **kwargs)), expected
+        )
+        return sol
+
     def check_solution(
         self,
         ranges: list[VariousChunkRange],
@@ -112,7 +158,16 @@ class TestVariousChunkSolver(TestCase):
         all_slices = sorted(
             (s for g in sol.group_slices for s in g), key=lambda s: s.start
         )
-        self.assertEqual(all_slices, make_slices(ranges, workloads))
+        self.assertEqual(
+            [
+                (s.range_idx, s.start, s.end, s.sample_id, s.workload)
+                for s in all_slices
+            ],
+            [
+                (s.range_idx, s.start, s.end, s.sample_id, s.workload)
+                for s in reference_make_slices(ranges, workloads)
+            ],
+        )
         for s in all_slices:
             r = ranges[s.range_idx]
             self.assertEqual((s.start - r.start) % r.chunk_size, 0)
@@ -146,13 +201,13 @@ class TestVariousChunkSolver(TestCase):
 
     def test_make_slices(self):
         ranges = [R((0, 10), 10.0, 4, 0), R((10, 13), 6.0, 2, 0)]
-        slices = make_slices(ranges, [r.weight for r in ranges])
+        slices = _make_slices(VariousChunkRanges.from_ranges(ranges))
         self.assertEqual(
-            [(s.start, s.end) for s in slices],
+            list(zip(slices.starts.tolist(), slices.ends.tolist())),
             [(0, 4), (4, 8), (8, 10), (10, 12), (12, 13)],
         )
-        self.assertEqual([s.workload for s in slices], [4.0, 4.0, 2.0, 4.0, 2.0])
-        self.assertEqual([s.range_idx for s in slices], [0, 0, 0, 1, 1])
+        self.assertEqual(slices.workloads.tolist(), [4.0, 4.0, 2.0, 4.0, 2.0])
+        self.assertEqual(slices.range_ids.tolist(), [0, 0, 0, 1, 1])
 
     def test_pack_big_chunks(self):
         big_chunk_size = 8
@@ -163,11 +218,13 @@ class TestVariousChunkSolver(TestCase):
             R((14, 24), 1.0, 10, 1),  # oversized slice
             R((24, 28), 1.0, 4, 1),
         ]
-        slices = make_slices(ranges, [r.weight for r in ranges])
-        big_chunks = pack_big_chunks(slices, big_chunk_size)
+        slices = _make_slices(VariousChunkRanges.from_ranges(ranges))
+        big_chunks = _pack_big_chunks(slices, big_chunk_size)
+        bounds = list(zip(slices.starts.tolist(), slices.ends.tolist()))
+        sample_ids = slices.sample_ids.tolist()
 
         self.assertEqual(
-            [[(s.start, s.end) for s in c.slices] for c in big_chunks],
+            [bounds[lo:hi] for lo, hi, _ in big_chunks],
             [
                 [(0, 3), (3, 6)],
                 [(6, 9), (9, 10), (10, 12)],
@@ -176,15 +233,30 @@ class TestVariousChunkSolver(TestCase):
                 [(24, 28)],
             ],
         )
-        self.assertEqual([c.sample_id for c in big_chunks], [0, 0, 1, 1, 1])
+        self.assertEqual([sample_ids[lo] for lo, _, _ in big_chunks], [0, 0, 1, 1, 1])
         self.assertEqual(
-            [c.oversized for c in big_chunks], [False, False, False, True, False]
+            [oversized for _, _, oversized in big_chunks],
+            [False, False, False, True, False],
         )
-        self.assertEqual([c.chunk_id for c in big_chunks], list(range(5)))
-        for c in big_chunks:
-            self.assertEqual(len({s.sample_id for s in c.slices}), 1)
-            if not c.oversized:
-                self.assertLessEqual(c.seqlen, big_chunk_size)
+        for lo, hi, oversized in big_chunks:
+            self.assertEqual(len(set(sample_ids[lo:hi])), 1)
+            if not oversized:
+                self.assertLessEqual(bounds[hi - 1][1] - bounds[lo][0], big_chunk_size)
+        # the run-based packing equals the per-slice greedy
+        ref = reference_pack_big_chunks(
+            reference_make_slices(ranges, [r.weight for r in ranges]), big_chunk_size
+        )
+        self.assertEqual(
+            [(lo, hi, oversized) for lo, hi, oversized in big_chunks],
+            [
+                (
+                    bounds.index((c.slices[0].start, c.slices[0].end)),
+                    bounds.index((c.slices[-1].start, c.slices[-1].end)) + 1,
+                    c.oversized,
+                )
+                for c in ref
+            ],
+        )
 
     def test_wave2_switch_group_in_middle(self):
         # slices: [0,2) [2,4) [4,6) [6,8) with workload 2 each (sample 0),
@@ -192,7 +264,7 @@ class TestVariousChunkSolver(TestCase):
         # big chunks: B0=[0,4), B1=[4,8), B2=[8,12), capacity = 6
         # wave 2 order: B2 -> g0, B0 -> g1, B1: [4,6) -> g1 (full), [6,8) -> g0
         ranges = [R((0, 8), 8.0, 2, 0), R((8, 12), 40.0, 2, 1)]
-        sol = solve_various_chunk_dispatch(ranges, num_groups=2, big_chunk_size=4)
+        sol = self.solve(ranges, num_groups=2, big_chunk_size=4)
 
         self.check_solution(ranges, sol, num_groups=2)
         self.assertEqual(sol.capacity, 6)
@@ -212,7 +284,7 @@ class TestVariousChunkSolver(TestCase):
             R((6, 12), 60.0, 6, 1),
             R((12, 15), 3.0, 3, 2),
         ]
-        sol = solve_various_chunk_dispatch(ranges, num_groups=2, big_chunk_size=4)
+        sol = self.solve(ranges, num_groups=2, big_chunk_size=4)
 
         self.check_solution(ranges, sol, num_groups=2)
         self.assertEqual(sol.capacity, 8)
@@ -223,25 +295,34 @@ class TestVariousChunkSolver(TestCase):
         self.assertEqual(sol.group_workloads, [9.0, 60.0])
         self.assertEqual(sol.num_overflow_slices, 1)
 
+    def test_density_uses_builtin_sum(self):
+        # big chunk A holds slices whose builtin sum (compensated since
+        # Python 3.12) exceeds both math.fsum and the left-to-right sum, B the
+        # builtin sum in one slice: their densities tie only with builtin sum,
+        # so A goes first by chunk id
+        a = [1.0, 3.000000000000001, 1.0000000000000002e16, 0.5]
+        a += [6.999999999999999, 0.5, 0.5, 0.49999999999999994]
+        b = [sum(a)] + [0.0] * 7
+        ranges = [R((i, i + 1), w, 1, 0) for i, w in enumerate(a)]
+        ranges += [R((8 + i, 9 + i), w, 1, 1) for i, w in enumerate(b)]
+        sol = self.solve(ranges, num_groups=2, big_chunk_size=8, align=1)
+        self.assertEqual(sol.group_q_ranges, [[(0, 8)], [(8, 16)]])
+
     def test_pad_align(self):
         ranges = [R((0, 8), 8.0, 2, 0), R((8, 12), 40.0, 2, 1)]
-        sol = solve_various_chunk_dispatch(
-            ranges, num_groups=2, big_chunk_size=4, pad_align=4
-        )
+        sol = self.solve(ranges, num_groups=2, big_chunk_size=4, pad_align=4)
         self.assertEqual(sol.padded_seqlen, 8)
         self.assertEqual(sol.group_pad_sizes, [2, 2])
 
     def test_workload_fn(self):
         ranges = [R((0, 8), 8.0, 2, 0), R((8, 12), 40.0, 2, 1)]
-        default_sol = solve_various_chunk_dispatch(
-            ranges, num_groups=2, big_chunk_size=4
-        )
+        default_sol = self.solve(ranges, num_groups=2, big_chunk_size=4)
 
         # reverse the density: sample 0 becomes the expensive one
         def workload_fn(r: VariousChunkRange) -> float:
             return r.seqlen * (10.0 if r.sample_id == 0 else 1.0)
 
-        sol = solve_various_chunk_dispatch(
+        sol = self.solve(
             ranges, num_groups=2, big_chunk_size=4, workload_fn=workload_fn
         )
         self.check_solution(
@@ -255,18 +336,20 @@ class TestVariousChunkSolver(TestCase):
 
     @parameterize("seed", [0, 1, 2, 3])
     @parameterize("num_groups", [2, 4, 8])
-    @parameterize("video_chunk_size", [64, 128])
-    def test_pnp_load_balance(self, seed: int, num_groups: int, video_chunk_size: int):
-        ranges, workload_fn = make_pnp_ranges(
+    @parameterize("sparse_chunk_size", [64, 128])
+    def test_mixed_range_load_balance(
+        self, seed: int, num_groups: int, sparse_chunk_size: int
+    ):
+        ranges, workload_fn = make_mixed_workload_ranges(
             seed=seed,
             num_samples=6,
             topk=2048,
-            video_chunk_size=video_chunk_size,
-            tail_chunk_size=64,
+            sparse_chunk_size=sparse_chunk_size,
+            dense_chunk_size=64,
         )
         workloads = [workload_fn(r) for r in ranges]
 
-        sol = solve_various_chunk_dispatch(
+        sol = self.solve(
             ranges,
             num_groups=num_groups,
             workload_fn=workload_fn,
@@ -299,6 +382,102 @@ class TestVariousChunkSolver(TestCase):
         for kwargs in invalid_cases:
             with self.assertRaises(ValueError, msg=f"{kwargs=}"):
                 solve_various_chunk_dispatch(**kwargs)
+            if kwargs["ranges"] and "workload_fn" not in kwargs:
+                kwargs["ranges"] = VariousChunkRanges.from_ranges(kwargs["ranges"])
+                with self.assertRaises(ValueError, msg=f"{kwargs=}"):
+                    solve_various_chunk_dispatch(**kwargs)
+
+        batch = VariousChunkRanges.from_ranges(good)
+        array_cases = [
+            dict(ranges=VariousChunkRanges.from_ranges([]), num_groups=2),
+            dict(ranges=batch, num_groups=2, workload_fn=lambda r: r.weight),
+            dict(
+                ranges=VariousChunkRanges.from_ranges(good, weights=[float("nan")]),
+                num_groups=2,
+            ),
+        ]
+        for kwargs in array_cases:
+            with self.assertRaises(ValueError, msg=f"{kwargs=}"):
+                solve_various_chunk_dispatch(**kwargs)
+        with self.assertRaises(ValueError):
+            VariousChunkRanges(
+                starts=[0, 8], ends=[8], weights=[1.0], chunk_sizes=[2], sample_ids=[0]
+            )
+
+    def test_ranges_round_trip(self):
+        ranges = make_random_ranges(7)
+        batch = VariousChunkRanges.from_ranges(ranges)
+        self.assertEqual(batch.to_ranges(), ranges)
+        self.assertEqual(batch.weights.dtype, torch.float64)
+        self.assertEqual(batch.starts.dtype, torch.int64)
+        self.assertEqual(
+            VariousChunkRanges.cat([batch, batch]).to_ranges(), ranges + ranges
+        )
+        sol = solve_various_chunk_dispatch(batch, num_groups=3, big_chunk_size=16)
+        self.assertEqual(
+            [[s.start for s in g] for g in sol.group_slices],
+            [
+                sol.slice_starts[sol.slice_groups == g].tolist()
+                for g in range(len(sol.group_seqlens))
+            ],
+        )
+
+    def test_bubble_metrics(self):
+        # slices of 4 tokens with workloads [1, 1] (sample 0) and [15, 15] (sample 1):
+        # the solver pairs a light and a heavy slice per group, while the contiguous
+        # split puts both light slices into group 0
+        ranges = [R((0, 8), 2.0, 4, 0), R((8, 16), 30.0, 4, 1)]
+        sol = solve_various_chunk_dispatch(
+            ranges, num_groups=2, big_chunk_size=4, pad_align=3
+        )
+        self.assertEqual(sol.group_workloads, [16.0, 16.0])
+        self.assertEqual(sol.workload_bubble_ratio, 0.0)
+        self.assertEqual(sol.contiguous_workloads, [2.0, 30.0])
+        self.assertAlmostEqual(1.0 - sum(sol.contiguous_workloads) / 2 / 30.0, 7 / 15)
+        self.assertEqual(sol.padded_seqlen, 9)
+        self.assertAlmostEqual(sol.pad_ratio, 2 / 18)
+
+        summary = sol.summary(solve_ms=1.0)
+        self.assertIn("workload bubble=0.00%", summary)
+        self.assertIn("contiguous bubble=46.67%", summary)
+        self.assertIn("pad bubble=11.11%", summary)
+        self.assertIn("solve_ms=1.00", summary)
+
+        for seed in range(20):
+            ranges = make_random_ranges(seed)
+            sol = solve_various_chunk_dispatch(ranges, num_groups=3, big_chunk_size=7)
+            self.assertAlmostEqual(
+                sum(sol.contiguous_workloads), sum(sol.group_workloads)
+            )
+            self.assertGreaterEqual(sol.workload_bubble_ratio, 0.0)
+            self.assertLess(sol.workload_bubble_ratio, 1.0)
+
+    def test_info_log(self):
+        ranges = [R((0, 8), 2.0, 4, 0), R((8, 16), 30.0, 4, 1)]
+        with self.assertLogs(
+            "magi_attention.meta.solver.various_chunk_solver", "INFO"
+        ) as logs:
+            solve_various_chunk_dispatch(ranges, num_groups=2, big_chunk_size=4)
+        self.assertEqual(len(logs.records), 1)
+        message = logs.records[0].getMessage()
+        self.assertTrue(message.startswith("[various-chunk-solver] groups=2"))
+        self.assertIn("workload bubble=0.00%", message)
+        self.assertIn("solve_ms=", message)
+
+    @parameterize("num_groups", [1, 2, 3, 8])
+    @parameterize("big_chunk_size", [4, 7, 64])
+    def test_matches_reference(self, num_groups: int, big_chunk_size: int):
+        """Random inputs, every option: bitwise the solver before the array rewrite"""
+        for seed in range(60):
+            rng = random.Random(seed * 31 + num_groups)
+            ranges = make_random_ranges(seed)
+            self.solve(
+                ranges,
+                num_groups=num_groups,
+                big_chunk_size=big_chunk_size,
+                align=rng.choice([None, 1, 3]),
+                pad_align=rng.choice([1, 4]),
+            )
 
 
 if __name__ == "__main__":

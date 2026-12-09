@@ -38,8 +38,8 @@ def main() -> None:
     assert "NCCL_NVLS_ENABLE" not in b300
     assert "NCCL_NVLS_ENABLE" not in b300_fa4
     assert h100["MAGI_ATTENTION_TEST_BACKEND"] == "ffa,sdpa"
-    assert b300["MAGI_ATTENTION_TEST_BACKEND"] == "cutedsl,sdpa"
-    assert b300_fa4["MAGI_ATTENTION_TEST_BACKEND"] == "fa4,cutedsl"
+    assert b300["MAGI_ATTENTION_TEST_BACKEND"] == "ffa,sdpa"
+    assert b300_fa4["MAGI_ATTENTION_TEST_BACKEND"] == "fa4"
     assert h100["PIP_INDEX_URL"] == "https://pypi.tuna.tsinghua.edu.cn/simple/"
     assert b300["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
     assert b300_fa4["PIP_INDEX_URL"] == "https://mirrors.aliyun.com/pypi/simple/"
@@ -79,7 +79,7 @@ def main() -> None:
 
     assert "MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED" not in h100
     assert b300["MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED"] == "1"
-    assert b300_fa4["MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED"] == "1"
+    assert "MAGI_ATTENTION_FFA_CUTEDSL_CACHE_ENABLED" not in b300_fa4
 
     assert h100["CI_TEST_EXTENSIONS"] == "true"
     assert b300["CI_TEST_EXTENSIONS"] == "true"

@@ -69,6 +69,7 @@ PRECOMPILE_CLASSMETHOD_NAME = "precompile_kernel_specs"
 # Test modules scanned by the collector. A module is listed here iff at
 # least one of its test classes defines `precompile_kernel_specs`.
 TEST_MODULES_WITH_KERNEL_SPECS = [
+    "tests.test_distributed.test_dist_attn",
     "tests.test_functional.test_flex_flash_attn",
     "tests.test_functional.test_block_sparse",
     "tests.test_functional.test_index_sparse",
@@ -84,6 +85,7 @@ def add_ffa_spec(
     direction: str,
     head_dim: int = 128,
     compute_dtype: torch.dtype = torch.bfloat16,
+    softcap: bool = False,
     output_dtype: torch.dtype | None = None,
     ref_block_size: tuple[int, int] | None = None,
     disable_atomic: bool = False,
@@ -148,7 +150,7 @@ def add_ffa_spec(
             head_dim=head_dim,
             compute_dtype=compute_dtype,
             output_dtype=out_dtype,
-            softcap=False,
+            softcap=softcap,
             disable_atomic_reduction=disable_atomic,
             disable_dq_atomic_reduction=disable_dq_atomic,
             deterministic=deterministic,

@@ -84,7 +84,7 @@ struct Flash_fwd_params : public Qkv_params {
   // Ranges params (The triplet determines the specific computation)
   int2* __restrict__ q_ranges;
   int2* __restrict__ k_ranges;
-  int* __restrict__ attn_type_map;
+  int* __restrict__ mask_types;
 
   // RangeMerge params
   int merge_batch_size;
@@ -172,6 +172,7 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
   // The pointer to the softmax d sum.
   void* __restrict__ dsoftmax_sum;
+  float const* __restrict__ dlse_ptr;
   void* __restrict__ softmax_lse_log2_ptr;
 
   // Performance tuning params

@@ -29,7 +29,7 @@ v=torch.randn(256,8,128,dtype=torch.bfloat16,device='cuda')
 qr=torch.tensor([[0,256]],dtype=torch.int32,device='cuda')
 kr=torch.tensor([[0,256]],dtype=torch.int32,device='cuda')
 am=torch.tensor([1],dtype=torch.int32,device='cuda')
-o,_=flex_flash_attn_func(q=q,k=k,v=v,q_ranges=qr,k_ranges=kr,attn_type_map=am)
+o,_=flex_flash_attn_func(q=q,k=k,v=v,q_ranges=qr,k_ranges=kr,mask_types=am)
 o.backward(torch.randn_like(o))
 print('IntraWGOverlap=true compiled OK')
 "
@@ -87,7 +87,7 @@ def bench_one(
 
     q_ranges = torch.tensor([[0, seqlen]], dtype=torch.int32, device=device)
     k_ranges = torch.tensor([[0, seqlen]], dtype=torch.int32, device=device)
-    attn_type_map = torch.tensor([attn_type], dtype=torch.int32, device=device)
+    mask_types = torch.tensor([attn_type], dtype=torch.int32, device=device)
 
     # L2 flush buffer (256MB), same as magi_attention.benchmarking.do_bench
     l2_cache = torch.empty(int(256e6 // 4), dtype=torch.int, device=device)
@@ -103,7 +103,7 @@ def bench_one(
             v=v,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
         )
         if not fwd_only:
             o.backward(do)

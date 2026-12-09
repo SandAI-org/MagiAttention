@@ -144,7 +144,7 @@ void run_flash_fwd(Flash_fwd_params& params, cudaStream_t stream) {
         params.softcap,
         params.q_ranges,
         params.k_ranges,
-        params.attn_type_map,
+        params.mask_types,
         params.qk_map,
         params.index_sparse_indices,
         params.inner_indices_cnt};

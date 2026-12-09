@@ -23,7 +23,6 @@ import torch
 from cutlass import Float32, Int32
 
 import magi_attention.kernel.cutedsl as magiattn_cutedsl
-from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import AttnSinkLayout
 from magi_attention.utils.dtype import to_cute_dtype
 
@@ -59,7 +58,6 @@ from .ffa_utils import (
     is_ffa_2cta_disabled,
     materialize_mask_types,
     maybe_contiguous,
-    normalize_mask_types,
     normalize_softcap,
     ranges_to_cu_seqlens,
     resolve_output_dtype,
@@ -72,7 +70,7 @@ from .ffa_utils import (
     validate_tensor,
     validate_true_ranges,
 )
-from .range_merge import RangeMergePlan, bwd_range_merge_arg, merge_qk_ranges
+from .range_merge import RangeMergePlan, merge_qk_ranges
 from .sparse_utils import (
     block_sparse_call_tuple,
     get_sparse_q_block_size,
@@ -151,71 +149,88 @@ def _flex_flash_attn_fwd(
     sm_margin: int = 0,
     max_logits: torch.Tensor | None = None,
     fill_uncovered_rows: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_lse: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Forward pass for FlexFlashAttention.
 
     Args:
-        ...
-        q_ranges/k_ranges: ``[R, 2]`` int32 cuda tensors of [start, end) q/k
-            ranges (relation IR). Validated by :func:`validate_true_ranges`.
-        mask_types: ``MT_MAP.full`` / ``MT_MAP.causal`` shared by every range,
-            compiling the statically specialized kernel; or a CUDA ``int32[R]``
-            tensor with one ``MT_MAP`` entry per q/k range row, selecting the
-            runtime per-range kernel (SM100/SM110 only).
-        flex_attn_args: optional torch FlexAttention-style / block-sparse args
-            (``score_mod`` / ``mask_mod`` / ``aux_tensors`` /
-            ``block_sparse_tensors``). See :class:`TorchFlexAttnArgs`.
-        out: optional output buffer, allocated when None.
-            Direct store (``disable_fwd_atomic_reduction=True``, forced for
-            dense inputs and outside SM100/SM110) leaves uncovered Q rows
-            untouched, unless ``fill_uncovered_rows`` sets them to zero; empty
-            K zeroes all rows.
-            Atomic merge accumulates into ``out``/``lse``. Rows with
-            ``lse == -inf`` need no O initialization; rows still empty after
-            merging are zeroed. Pass ``sink`` in at most one call per
-            accumulation.
-        lse: optional fp32 log-sum-exp buffer, filled with ``-inf`` when None
-            except on the direct-store path without a sink and without
-            ``fill_uncovered_rows``. A caller-provided ``lse`` is not filled:
-            it must hold ``-inf`` or a previous result on the atomic-merge
-            path, and ``-inf`` outside every q range on the direct-store path
-            with ``sink`` or ``fill_uncovered_rows``.
-        sink: optional ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
-        pack_gqa: fold the q heads of one kv head into the M dimension, so one
-            CTA serves ``(token, q_head)`` rows of a kv head. ``None`` enables
-            it for GQA except on the range atomic-merge path, where it is
-            opt-in and requires ``tile_m % (num_head // num_head_kv) == 0``.
-            SM80 and ``range_merge`` always run unpacked, including with
-            ``pack_gqa=True``.
-        out_dtype: GMEM O dtype, one of fp32/fp16/bf16. ``None`` takes the dtype
-            of a caller-provided ``out``, else fp32 on the atomic-merge path
-            and the input dtype on the direct-store path. SM80/SM90/SM120
-            accept only the input dtype.
-        sm_margin: number of SMs to reserve for concurrent kernels such as communication.
-            Currently supported for q/k ranges on SM100/SM110; the forward
-            with head_dim 192 ignores it.
-        max_logits: optional fp32 ``[num_head]`` buffer that the per-q-head
-            maximum softmax logit (``softmax_scale * q.k``, after softcap,
-            sinks excluded) over every attended (q, k) pair is merged into with
-            an atomic max; the caller initializes it to ``-inf`` or a previous
-            result. SM100/SM110 only.
-        fill_uncovered_rows: on the SM100/SM110 direct store over q/k ranges,
-            write O = 0 and the sink-only LSE (``-inf`` without a sink) to
-            every Q row outside every q range, which the store otherwise
-            leaves untouched. Elsewhere the flag does nothing; the atomic merge
-            already writes this state to the rows whose LSE is still ``-inf``
-            after merging. The fill costs one postprocess launch, plus an LSE
-            ``-inf`` fill when ``lse`` is allocated here without a sink.
-            ``out`` needs no initialization.
+        q: Queries of shape ``[B, Sq, Hq, D]``, or ``[Tq, Hq, D]`` with
+            ranges. Q, K and V share an FP16 or BF16 dtype.
+        k: Keys of shape ``[B, Sk, Hkv, D]``, or ``[Tk, Hkv, D]`` with ranges.
+        v: Values of shape ``[B, Sk, Hkv, Dv]``, or ``[Tk, Hkv, Dv]`` with
+            ranges.
+        out: Optional attention output buffer. Direct stores leave
+            uncovered query rows untouched unless ``fill_uncovered_rows``
+            is enabled and zero all rows when K is empty. The atomic path
+            merges into ``out`` and ``lse``. Rows whose initial LSE is
+            ``-inf`` need no output initialization.
+        lse: Optional FP32 log-sum-exp buffer with unit stride in its last
+            dimension. For the atomic path, initialize each row to
+            ``-inf`` or the LSE of the existing partial output. For direct
+            stores with sinks or uncovered-row filling, initialize
+            uncovered rows to ``-inf``. The kernel allocates the buffer
+            when needed and none is supplied.
+        q_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with
+            half-open query ranges. Omit both ranges for dense inputs.
+        k_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with the
+            half-open key range paired with each query range.
+        mask_types: Shared ``MT_MAP.full`` or ``MT_MAP.causal`` mask key,
+            or one CUDA int32 mask key per range pair on SM100/SM110.
+        max_seqlen_q: Upper bound on query range length, used for launch
+            bounds and tile configuration. Defaults to ``Tq`` with ranges
+            or ``Sq`` for dense inputs.
+        max_seqlen_k: Reserved key length hint. Current forward kernels derive
+            key bounds from K and the supplied ranges.
+        softmax_scale: Score scale. Defaults to ``1 / sqrt(D)``.
+        softcap: Optional logit soft cap. ``None`` or zero disables it.
+            A positive cap requires SM100/SM110 and excludes ``score_mod``.
+        sink: Optional sink logits of shape ``[n_sink, Hq]``. Supply them
+            in at most one call when accumulating into shared output buffers.
+        sink_layout: Layout of the sink logits. Forward supports ``"sh"``.
+        pack_gqa: Pack query heads that share a KV head into each Q tile.
+            ``None`` enables packing for GQA with direct stores. The atomic
+            range path requires an explicit opt-in and a tile height
+            divisible by the number of query heads per KV head. SM80 and
+            range merging use unpacked tiles.
+        flex_attn_args: Optional score and mask modifiers, auxiliary
+            tensors, and forward block-sparse metadata. See
+            :class:`TorchFlexAttnArgs`.
+        disable_fwd_atomic_reduction: Use direct stores for disjoint query
+            ranges or range-merged output groups. Dense inputs and
+            architectures outside SM100/SM110 always use direct stores.
+        range_merge: Merge ranges along the query axis on SM100/SM110.
+            Pass ``True`` to build the merge or supply a prebuilt
+            ``RangeMergePlan``. Requires direct stores.
+        clc_scheduler: Request the Cluster Launch Control scheduler for
+            compatible SM100/SM110 kernels. Per-range masks, range MHA,
+            dense noncausal attention and persistent range launches use
+            other schedulers.
+        out_dtype: Output dtype, one of FP32, FP16 or BF16. Defaults to the
+            supplied buffer dtype, otherwise FP32 for atomic merging and
+            the input dtype for direct stores. SM80/SM90/SM120 require
+            the input dtype.
+        sm_margin: Number of SMs to reserve for concurrent work. A
+            positive margin requires SM100/SM110 range kernels. The
+            head dimension 192 forward kernel ignores it.
+        max_logits: Optional FP32 buffer of shape ``[Hq]`` for the maximum
+            attended logit per query head, excluding sinks. Initialize it
+            to ``-inf`` or a previous maximum before the atomic update.
+            Requires SM100/SM110.
+        fill_uncovered_rows: With SM100/SM110 range direct stores, fill
+            uncovered output rows with zeros and their LSE with the
+            sink-only normalizer or ``-inf`` without sinks. This adds a
+            postprocess launch. The atomic path already fills empty rows.
+        return_lse: Return the LSE buffer. With ``False``, the second
+            result is ``None``. Direct stores can skip materializing LSE
+            when no buffer or uncovered-row fill needs it. Atomic merging
+            still uses LSE internally.
 
     Returns:
-        A tuple of (output, lse) where:
-        - output is the result of the attention operation, with shape (batch_size, seqlen_q, num_head, head_dim_v) or
-          (total_q, num_head, head_dim_v) if q_ranges is provided, in the
-          resolved ``out_dtype``.
-        - lse is the log-sum-exp of the attention scores, with shape (batch_size, num_head, seqlen_q) or
-          (total_q, num_head) if q_ranges is provided: token-major with the heads
-          of one token contiguous, the same row order as ``output``.
+        ``(out, lse)``. The output has shape ``[B, Sq, Hq, Dv]`` or
+        ``[Tq, Hq, Dv]`` with ranges, in the resolved ``out_dtype``.
+        The FP32 natural-log softmax normalizer has shape ``[B, Hq, Sq]``
+        or ``[Tq, Hq]`` with ranges. It is ``None`` when
+        ``return_lse=False``.
     """
     arch, major_arch = get_device_arch()
     validate_arch(arch, major_arch)
@@ -381,7 +396,12 @@ def _flex_flash_attn_fwd(
             device,
         )
 
-    if lse is None:
+    if lse is not None:
+        validate_tensor(lse, "lse", lse_shape, torch.float32, device)
+        # The compiled kernel assumes a static unit stride on the last mode
+        # (head on ranges, seqlen on dense); the leading strides stay dynamic.
+        assert lse.stride(-1) == 1, "lse must be contiguous along its last dim"
+    elif return_lse or fill_uncovered or not disable_fwd_atomic_reduction:
         # NOTE: LSE == -inf marks a row no relation wrote: the atomic merge
         # starts from it, bwd_dsink skips it, and the fwd postprocess finds the
         # uncovered rows by it.
@@ -391,11 +411,6 @@ def _flex_flash_attn_fwd(
             lse = torch.full(
                 lse_shape, float("-inf"), dtype=torch.float32, device=device
             )
-    else:
-        validate_tensor(lse, "lse", lse_shape, torch.float32, device)
-        # The compiled kernel assumes a static unit stride on the last mode
-        # (head on ranges, seqlen on dense); the leading strides stay dynamic.
-        assert lse.stride(-1) == 1, "lse must be contiguous along its last dim"
 
     if max_logits is not None:
         validate_tensor(max_logits, "max_logits", (num_head,), torch.float32, device)
@@ -406,17 +421,19 @@ def _flex_flash_attn_fwd(
             # pair: the postprocess alone keeps finite rows, folds the sink
             # once and zeroes the rows still at LSE == -inf.
             if total_q > 0:
+                assert lse is not None
                 fwd_postprocess(out, lse, lse_sink)
-            return out, lse
+            return out, lse if return_lse else None
         # Every row attends to no key: O is zero and the LSE holds only the sinks.
         out.zero_()
-        if lse_sink is None:
-            lse.fill_(float("-inf"))
-        elif has_ranges:
-            lse.copy_(lse_sink.expand_as(lse))
-        else:
-            lse.copy_(lse_sink[None, :, None].expand_as(lse))
-        return out, lse
+        if lse is not None:
+            if lse_sink is None:
+                lse.fill_(float("-inf"))
+            elif has_ranges:
+                lse.copy_(lse_sink.expand_as(lse))
+            else:
+                lse.copy_(lse_sink[None, :, None].expand_as(lse))
+        return out, lse if return_lse else None
 
     dtype = to_cute_dtype(q.dtype)
     use_block_sparsity = block_sparse_tensors is not None
@@ -606,6 +623,7 @@ def _flex_flash_attn_fwd(
         mask_type,
         disable_fwd_atomic_reduction,
         out_torch_dtype,
+        lse is not None,
         softcap is not None,
         score_mod_hash,
         mask_mod_hash,
@@ -868,11 +886,13 @@ def _flex_flash_attn_fwd(
     if fill_uncovered:
         # The main kernel already folded the sink into the rows it wrote, so
         # only the uncovered rows change: O = 0 and the sink-only LSE.
+        assert lse is not None
         fwd_postprocess(out, lse, lse_sink, sink_in_written_rows=True)
     elif not disable_fwd_atomic_reduction:
+        assert lse is not None
         fwd_postprocess(out, lse, lse_sink)
 
-    return out, lse
+    return out, lse if return_lse else None
 
 
 _flex_flash_attn_fwd.compile_cache = get_jit_cache("fwd")
@@ -885,9 +905,14 @@ def _flex_flash_attn_bwd(
     out: torch.Tensor,
     lse: torch.Tensor,
     dout: torch.Tensor,
+    *,
+    dlse: torch.Tensor | None = None,
+    sink: torch.Tensor | None = None,
+    sink_layout: AttnSinkLayout = "sh",
     dq: torch.Tensor | None = None,
     dk: torch.Tensor | None = None,
     dv: torch.Tensor | None = None,
+    dsink: torch.Tensor | None = None,
     dq_type: torch.dtype | None = None,
     dk_type: torch.dtype | None = None,
     dv_type: torch.dtype | None = None,
@@ -898,9 +923,8 @@ def _flex_flash_attn_bwd(
     max_seqlen_k: int | None = None,
     softmax_scale: float | None = None,
     softcap: float = 0.0,
-    sink: torch.Tensor | None = None,
-    sink_layout: AttnSinkLayout = "sh",
     bwd_pack_factor: int = 1,
+    cat_gqa: bool = False,
     deterministic: bool = False,
     disable_fwd_atomic_reduction: bool = False,
     disable_bwd_dkv_atomic_reduction: bool = False,
@@ -908,42 +932,78 @@ def _flex_flash_attn_bwd(
     range_merge: bool | RangeMergePlan = False,
     declared_q_full_coverage: bool = False,
     declared_k_full_coverage: bool = False,
-    dsink: torch.Tensor | None = None,
     sm_margin: int = 0,
-    cat_gqa: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Backward pass for FlexFlashAttention.
 
     Args:
-        sink: the forward's ``[n_sink, num_head]`` sink logits (``"sh"`` layout only).
-        dsink: optional fp32 ``[n_sink, num_head]`` buffer, overwritten.
-        bwd_pack_factor: number of q heads of one kv head that share the rows
-            of one Q tile; with fewer than ``qhead_per_kvhead`` the tile also
-            walks the remaining packed groups of its kv head.
-            ``select_bwd_gqa_fold`` holds the rules and raises on a value it
-            cannot serve.
-        cat_gqa: with ``bwd_pack_factor=1``, one CTA per (K tile, kv head)
-            walks the q heads of its group back to back, so dK/dV of the group
-            accumulate in one CTA and are stored once: dense GQA skips the fp32
-            dK/dV reduction. Ignored for MHA. SM100/SM110 only; no block
-            sparsity.
-        dq_type, dk_type, dv_type: dtype of each gradient, one of fp32/fp16/bf16.
-            ``None`` takes the dtype of the caller-provided buffer, else on
-            SM100/SM110 fp32 for dQ and for reduced dK/dV and the input dtype
-            for single-writer dK/dV. SM80/SM90/SM120 default to and accept only
-            the input dtype. ``dk_type`` must equal ``dv_type``.
-        dq, dk, dv: optional caller buffers. On reducing paths (dQ always;
-            dK/dV on dense GQA without ``cat_gqa`` and on ranges with atomic
-            dK/dV) the postprocess adds the gradient onto the buffer;
-            single-writer dK/dV paths (dense MHA, dense ``cat_gqa``, ranges
-            with ``disable_bwd_dkv_atomic_reduction``) overwrite it.
-        declared_q_full_coverage: q_ranges cover every Q token, so the dQ
-            hole-zeroing sweep is skipped. Overlap is allowed. False is always
-            safe.
-        declared_k_full_coverage: k_ranges are a sorted partition of K. Skips
-            the dK/dV hole-zeroing sweep and bounds the scheduler by
-            ``total_k`` (``sum(len) <= total_k``). Overlapping k ranges must
-            not set this.
+        q: Forward queries of shape ``[B, Sq, Hq, D]``, or ``[Tq, Hq, D]``
+            with ranges.
+        k: Forward keys of shape ``[B, Sk, Hkv, D]``, or ``[Tk, Hkv, D]``
+            with ranges.
+        v: Forward values of shape ``[B, Sk, Hkv, Dv]``, or
+            ``[Tk, Hkv, Dv]`` with ranges.
+        out: Forward output with the query token and head layout and value
+            head dimension ``Dv``. Uses the input dtype.
+        lse: Forward FP32 natural-log softmax normalizer of shape
+            ``[B, Hq, Sq]``, or ``[Tq, Hq]`` with ranges.
+        dout: Gradient of ``out`` with the same shape and dtype.
+        dlse: Optional FP32 gradient of ``lse`` with the same shape.
+        sink: Optional forward sink logits of shape ``[n_sink, Hq]``.
+        sink_layout: Layout of the sink logits. Backward supports ``"sh"``.
+        dq: Optional dQ buffer. The postprocess adds the gradient to it.
+        dk: Optional dK buffer. Reducing paths accumulate into it and
+            single-writer paths overwrite it.
+        dv: Optional dV buffer with the same write semantics as ``dk``.
+        dsink: Optional FP32 sink gradient buffer of shape
+            ``[n_sink, Hq]``, overwritten when ``sink`` is supplied.
+        dq_type: dQ dtype. Defaults to the supplied buffer dtype, otherwise
+            FP32 on SM100/SM110 and the input dtype on other architectures.
+        dk_type: dK dtype. Defaults to the supplied buffer dtype, otherwise
+            FP32 on SM100/SM110 reducing paths and the input dtype elsewhere.
+        dv_type: dV dtype, with the same resolution rules as ``dk_type``.
+            The resolved dK and dV dtypes must match.
+        q_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with
+            half-open query ranges. Omit both ranges for dense inputs.
+        k_ranges: Optional CUDA int32 tensor of shape ``[R, 2]`` with the
+            half-open key range paired with each query range.
+        mask_types: Shared ``MT_MAP.full`` or ``MT_MAP.causal`` mask key,
+            or one CUDA int32 mask key per range pair on SM100/SM110.
+        max_seqlen_q: Upper bound on query range length. Defaults to ``Tq``
+            for ranges. Dense inputs use their tensor shape.
+        max_seqlen_k: Upper bound on key range length. Defaults to ``Tk``
+            for ranges. Dense inputs use their tensor shape.
+        softmax_scale: Forward score scale. Defaults to ``1 / sqrt(D)``.
+        softcap: Forward logit soft cap. Zero disables it. A positive cap
+            requires SM100/SM110 and excludes custom score modifiers.
+        bwd_pack_factor: Number of query heads sharing the rows of one Q
+            tile. Must divide the number of query heads per KV head. Values
+            above one require SM100/SM110 range kernels. With partial packing,
+            the tile also loops over the remaining groups of its KV head.
+        cat_gqa: With ``bwd_pack_factor=1``, use one CTA per K tile and KV
+            head to accumulate dK/dV across all query heads in the group.
+            Ignored for MHA. Requires SM100/SM110 without block sparsity.
+        deterministic: Request deterministic gradient accumulation for
+            dense backward on SM90/SM100/SM110.
+        disable_fwd_atomic_reduction: Match a direct-store forward. On
+            SM100/SM110 ranges this enables direct initialization of
+            the dQ accumulator. Without range merging, the query ranges
+            must be sorted and disjoint.
+        disable_bwd_dkv_atomic_reduction: Store dK/dV directly on
+            SM100/SM110 ranges with a unique writer per KV tile and head.
+        flex_attn_args: Optional score and mask modifiers, auxiliary
+            tensors, and backward block-sparse metadata. See
+            :class:`TorchFlexAttnArgs`.
+        range_merge: Merge backward ranges along the key axis on
+            SM100/SM110. Pass ``True`` to build the merge or supply a
+            prebuilt ``RangeMergePlan``. Requires direct dK/dV stores.
+        declared_q_full_coverage: Query ranges cover every Q token, so the
+            dQ hole-zeroing sweep can be skipped. Overlap is allowed.
+        declared_k_full_coverage: Key ranges form a sorted partition of K,
+            so the dK/dV hole-zeroing sweep can be skipped and the
+            scheduler can use ``total_k`` as its bound.
+        sm_margin: Number of SMs to reserve for concurrent work.
+            A positive margin requires SM100/SM110 range kernels.
 
     Returns:
         A tuple of (dQ, dK, dV, dsink): the gradients with the shapes of q, k, v
@@ -1313,16 +1373,24 @@ def _flex_flash_attn_bwd(
     else:
         validate_tensor(dv, "dv", v.shape, dv_dtype, device)
 
+    if dlse is not None:
+        validate_tensor(dlse, "dlse", lse.shape, torch.float32, device)
+        dlse = dlse.contiguous()
+
     if sink is None:
         dsink = None
     else:
         lse_rows = lse if has_ranges else lse.transpose(1, 2).reshape(-1, num_head)
+        dlse_rows = dlse
+        if dlse is not None and not has_ranges:
+            dlse_rows = dlse.transpose(1, 2).reshape(-1, num_head)
         dsink = bwd_dsink(
             out.reshape(-1, num_head, head_dim_v),
             dout.reshape(-1, num_head, head_dim_v),
             lse_rows,
             sink.float(),
             dsink=dsink,
+            dlse=dlse_rows,
         )
 
     if total_q == 0 or total_k == 0:
@@ -1521,7 +1589,7 @@ def _flex_flash_attn_bwd(
         dq_accum if direct_dq_init or pre_post_q_ranges is None else None,
         cu_seqlens_q,
         None,  # seqused_q
-        None,  # dlse
+        dlse,
         dtype,
         head_dim,
         head_dim_v,
@@ -1955,350 +2023,3 @@ def _flex_flash_attn_bwd(
 
 
 _flex_flash_attn_bwd.compile_cache = get_jit_cache("bwd")
-
-
-# ---------------------------------------------------------------------------
-# FFA autograd function and interface
-# ---------------------------------------------------------------------------
-
-
-class FlexFlashAttnFunc(torch.autograd.Function):
-    """Autograd function for FFA (dense / varlen).
-
-    The optional torch FlexAttention-style / block-sparse capabilities
-    (``score_mod`` / ``score_mod_bwd`` / ``mask_mod`` / ``aux_tensors`` /
-    ``block_sparse_tensors[_bwd]``) are bundled into a single
-    :class:`TorchFlexAttnArgs` (``flex_attn_args``) to keep the common
-    signature clean.
-
-    ``softcap`` is a native kernel feature on SM100/SM110 only.
-    """
-
-    @staticmethod
-    def forward(
-        ctx,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        q_ranges: torch.Tensor | None = None,
-        k_ranges: torch.Tensor | None = None,
-        mask_types: torch.Tensor | int | None = None,
-        max_seqlen_q: int | None = None,
-        max_seqlen_k: int | None = None,
-        softmax_scale: float | None = None,
-        softcap: float = 0.0,
-        sink: torch.Tensor | None = None,
-        sink_layout: AttnSinkLayout = "sh",
-        pack_gqa: bool | None = None,
-        deterministic: bool = False,
-        flex_attn_args: TorchFlexAttnArgs | None = None,
-        disable_fwd_atomic_reduction: bool = False,
-        disable_bwd_dkv_atomic_reduction: bool = False,
-        range_merge: bool | RangeMergePlan = False,
-        out_dtype: torch.dtype | None = None,
-        sm_margin: int = 0,
-        return_max_logits: bool = False,
-        cat_gqa: bool = False,
-        bwd_pack_factor: int = 1,
-    ):
-        mask_types = normalize_mask_types(mask_types)
-        flex_attn_args = flex_attn_args or TorchFlexAttnArgs()
-        max_logits = (
-            torch.full(
-                (q.shape[-2],), float("-inf"), dtype=torch.float32, device=q.device
-            )
-            if return_max_logits
-            else None
-        )
-
-        out, lse = _flex_flash_attn_fwd(
-            q=q,
-            k=k,
-            v=v,
-            q_ranges=q_ranges,
-            k_ranges=k_ranges,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            softmax_scale=softmax_scale,
-            mask_types=mask_types,
-            sink=sink,
-            sink_layout=sink_layout,
-            softcap=softcap,
-            pack_gqa=pack_gqa,
-            flex_attn_args=flex_attn_args,
-            disable_fwd_atomic_reduction=disable_fwd_atomic_reduction,
-            range_merge=range_merge,
-            out_dtype=out_dtype,
-            sm_margin=sm_margin,
-            max_logits=max_logits,
-        )
-        # The atomic path defaults O to fp32; hand the caller the input dtype
-        # unless they asked for a specific one.
-        if out_dtype is None and out.dtype != q.dtype:
-            out = out.to(q.dtype)
-
-        aux_tensors = flex_attn_args.aux_tensors if flex_attn_args else None
-        # mask_types needs no grad tracking; keep it on ctx directly.
-        ctx.mask_types = mask_types
-        ctx.save_for_backward(
-            q,
-            k,
-            v,
-            out,
-            lse,
-            q_ranges,
-            k_ranges,
-            sink,
-            *(aux_tensors or ()),
-        )
-        ctx.softmax_scale = softmax_scale
-        ctx.sink_layout = sink_layout
-        ctx.softcap = softcap
-        ctx.deterministic = deterministic
-        ctx.disable_fwd_atomic_reduction = disable_fwd_atomic_reduction
-        ctx.disable_bwd_dkv_atomic_reduction = disable_bwd_dkv_atomic_reduction
-        # Forward merges Q ranges; backward merges the dual K ranges.
-        # Derived from the fwd flag, not a second user flag.
-        ctx.bwd_range_merge = bwd_range_merge_arg(range_merge)
-        ctx.sm_margin = sm_margin
-        ctx.cat_gqa = cat_gqa
-        ctx.bwd_pack_factor = bwd_pack_factor
-        ctx.max_seqlen_q = max_seqlen_q
-        ctx.max_seqlen_k = max_seqlen_k
-        # Drop the direct aux_tensors reference on ctx; the real tensors are
-        # tracked via save_for_backward and restored in backward. Keeping them
-        # here too would bypass autograd's save_for_backward bookkeeping.
-        ctx.flex_attn_args = (
-            flex_attn_args.drop_aux_tensors() if flex_attn_args is not None else None
-        )
-        ctx.set_materialize_grads(False)
-
-        return out, lse, max_logits
-
-    @staticmethod
-    def backward(ctx, dout, *args):  # pragma: no cover
-        (
-            q,
-            k,
-            v,
-            out,
-            lse,
-            q_ranges,
-            k_ranges,
-            sink,
-            *aux,
-        ) = ctx.saved_tensors
-        if dout is None:
-            dout = torch.zeros_like(out)
-        if out.dtype != q.dtype:
-            # An explicit out_dtype other than the input dtype saves O in that
-            # dtype; the bwd kernels read the input dtype.
-            out = out.to(q.dtype)
-            dout = dout.to(q.dtype)
-
-        # Restore aux_tensors from the saved tail (kept tracked by autograd).
-        flex_attn_args: TorchFlexAttnArgs | None = ctx.flex_attn_args
-        if flex_attn_args is not None:
-            flex_attn_args = flex_attn_args.with_aux_tensors(aux)
-
-        dq, dk, dv, dsink = _flex_flash_attn_bwd(
-            q=q,
-            k=k,
-            v=v,
-            out=out,
-            lse=lse,
-            dout=dout,
-            softmax_scale=ctx.softmax_scale,
-            mask_types=ctx.mask_types,
-            sink=sink,
-            sink_layout=ctx.sink_layout,
-            softcap=ctx.softcap,
-            q_ranges=q_ranges,
-            k_ranges=k_ranges,
-            max_seqlen_q=ctx.max_seqlen_q,
-            max_seqlen_k=ctx.max_seqlen_k,
-            deterministic=ctx.deterministic,
-            disable_fwd_atomic_reduction=ctx.disable_fwd_atomic_reduction,
-            disable_bwd_dkv_atomic_reduction=ctx.disable_bwd_dkv_atomic_reduction,
-            flex_attn_args=flex_attn_args,
-            range_merge=ctx.bwd_range_merge,
-            sm_margin=ctx.sm_margin,
-            cat_gqa=ctx.cat_gqa,
-            bwd_pack_factor=ctx.bwd_pack_factor,
-            # Autograd returns gradients in the input dtype.
-            dq_type=q.dtype,
-            dk_type=k.dtype,
-            dv_type=v.dtype,
-        )
-
-        if dsink is not None:
-            dsink = dsink.to(sink.dtype)
-        # NOTE: `sink` is the 11th positional input of `forward`
-        return dq, dk, dv, *((None,) * 7), dsink, *((None,) * 12)
-
-
-def flex_flash_attn_func(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    *,
-    q_ranges: torch.Tensor | None = None,
-    k_ranges: torch.Tensor | None = None,
-    mask_types: torch.Tensor | int | None = None,
-    max_seqlen_q: int | None = None,
-    max_seqlen_k: int | None = None,
-    softmax_scale: float | None = None,
-    softcap: float = 0.0,
-    sink: torch.Tensor | None = None,
-    sink_layout: AttnSinkLayout = "sh",
-    pack_gqa: bool | None = None,
-    deterministic: bool = False,
-    flex_attn_args: TorchFlexAttnArgs | None = None,
-    disable_fwd_atomic_reduction: bool = False,
-    disable_bwd_dkv_atomic_reduction: bool = False,
-    range_merge: bool | RangeMergePlan = False,
-    out_dtype: torch.dtype | None = None,
-    sm_margin: int = 0,
-    return_max_logits: bool = False,
-    cat_gqa: bool = False,
-    bwd_pack_factor: int = 1,
-) -> tuple[torch.Tensor, AttnForwardMeta]:
-    """Flex-flash-attention interface (dense / ranges).
-
-    Explanation of some optional arguments, in signature order:
-
-    q_ranges/k_ranges: ``[R, 2]`` int32 cuda tensors of [start, end) intervals
-        over the packed (total_seqlen, nheads, headdim) q/k layout; row i of
-        the two tensors forms one attention relation. Both must be set
-        together, and q/k/v must be packed. Leave as ``None`` for the dense
-        (batch, seqlen, nheads, headdim) path. SM100/SM110 kernels consume the
-        ranges natively, including overlapping rows; other arches collapse
-        them via ``ranges_to_cu_seqlens`` and therefore only accept a sorted
-        partition.
-
-    mask_types: mask type per relation, as ``MT_MAP`` ints
-        (0=full, 1=causal, 2=inv_causal, 3=bi_causal):
-        - ``None``: full attention everywhere (the default);
-        - ``int``: one type shared by all relations. Only 0/1 — the statically
-          specialized kernels;
-        - cuda ``int32[R]`` tensor: a distinct type per relation, read by the
-          runtime per-range kernel.
-
-    max_seqlen_q/max_seqlen_k: upper bound on the longest q/k range. Hard
-        contract: per-range launch bounds are sized from these, so an
-        underestimate silently drops work. Omitting falls back to
-        total_q/total_k — always safe, the loosest bound. Debug mode validates
-        against the ranges (a sync).
-
-    softcap: A finite positive cap applies ``softcap * tanh(s / softcap)``
-        to each scaled score before masking. Zero or ``None`` disables it.
-        SM100/SM110 apply the cap natively for dense attention, per-range
-        ``mask_types``, and RangeMerge, with the same 2-CTA and head_dim
-        coverage as uncapped kernels. Other architectures raise
-        ``NotImplementedError``.
-        An enabled cap cannot be combined with a user ``score_mod``.
-
-    pack_gqa: fold the q heads of one kv head into the M dimension of the
-        forward. ``None`` packs GQA except on the SM100/SM110 range
-        atomic-merge path, where packing is opt-in and needs the q-tile size
-        (128) to be a multiple of ``nheads_q // nheads_kv``. SM80 and
-        ``range_merge`` always run unpacked, including with ``pack_gqa=True``.
-        The backward does not read it; ``bwd_pack_factor`` sets the backward
-        packing.
-
-    disable_fwd_atomic_reduction: caller contract that q_ranges are sorted
-        and pairwise disjoint, giving every O and dQ row a unique writer.
-        Forward then direct-stores O and leaves rows outside every q range
-        unwritten: O is undefined there, and LSE is ``-inf`` with ``sink``
-        (undefined without), whereas the atomic path zeroes O and stores the
-        sink-only LSE. The SM100/SM110 backward accumulates dQ in per-range
-        slots (head_dim divisible by 32, no ``range_merge``,
-        ``bwd_pack_factor=1``) instead of the row-major fp32 accumulator.
-        Debug mode validates the ordering.
-
-    disable_bwd_dkv_atomic_reduction: caller contract that k_ranges are sorted
-        and pairwise disjoint, giving every dK/dV row a unique CTA writer.
-        The SM100/SM110 backward then stores dK/dV directly from the main
-        kernel (native dtype, no fp32 accumulator, no postprocess) and only
-        zeroes coverage holes. GQA requires ``cat_gqa=True`` or
-        ``bwd_pack_factor > 1``, so that one CTA accumulates dK/dV over every
-        q head of a kv head.
-
-    range_merge: ``True`` or a precomputed :class:`RangeMergePlan`. Folds
-        relations sharing an outer interval into (group, pair) CSR form so
-        forward skips the atomic O merge; backward derives the dual K-merge.
-        SM100/SM110 only; requires both ``disable_*_atomic_reduction``
-        contracts.
-
-    out_dtype: dtype of the returned O, fp32/fp16/bf16. None returns the input
-        dtype. A dtype other than the input dtype requires SM100/SM110. With
-        overlapping q_ranges, an explicit bf16/fp16 merges in that dtype and
-        rounds once per extra range.
-
-    sm_margin: number of SMs to reserve for concurrent kernels such as communication.
-        Currently supported for q/k ranges on SM100/SM110; the forward with
-        head_dim 192 ignores it.
-
-    return_max_logits: fill ``meta.max_logits`` with the fp32 ``[nheads]``
-        per-q-head maximum softmax logit (after scale and softcap, sinks
-        excluded); ``-inf`` for a head without any attended pair. SM100/SM110
-        only.
-
-    cat_gqa: run the backward with one CTA per (K tile, kv head) that walks
-        the q heads of its group back to back, so dK/dV accumulate in one CTA
-        and are stored once. Dense GQA skips the fp32 dK/dV reduction. There
-        are ``qhead_per_kvhead`` times fewer, longer tiles (a persistent launch
-        still caps its grid at ``num_sm - sm_margin``), so it only pays off
-        when the tile count is well above the SM count. This is the
-        ``bwd_pack_factor=1`` head loop; a ``bwd_pack_factor`` above 1 with
-        ``cat_gqa=True`` raises ``ValueError``. Ignored for MHA. SM100/SM110
-        only; no block sparsity. The forward is unaffected.
-
-    bwd_pack_factor: number of q heads of one kv head that the backward packs
-        into the rows of one Q tile, so one tile reads their shared K/V once.
-        ``1`` packs nothing. A value below ``nheads_q // nheads_kv`` makes each
-        tile also walk the remaining packed groups of its kv head one after
-        another. A value above 1 launches one tile per (K tile, kv head), with
-        the tile-count trade-off described under ``cat_gqa``. The value must
-        divide ``nheads_q // nheads_kv`` (MHA takes only ``1``) and the Q rows
-        that one CTA holds: 128 at head_dim below 128, 64 at head_dim 128 and
-        192 on the 2-CTA backward. A value above 1 requires q/k ranges
-        on SM100/SM110 and does not support block sparsity, mask_mod,
-        score_mod, softcap or ``deterministic``. The backward raises
-        ``ValueError`` for an invalid value and ``NotImplementedError`` for an
-        unsupported combination. Gradients differ from the unpacked backward
-        only in the fp32 summation order. The forward is unaffected.
-
-    flex_attn_args: optional :class:`TorchFlexAttnArgs` bundling the
-        FlexAttention-style programmable (``score_mod`` / ``score_mod_bwd`` /
-        ``mask_mod`` / ``aux_tensors``) and block-sparse
-        (``block_sparse_tensors`` / ``block_sparse_tensors_bwd``)
-        capabilities. Leave as ``None`` for the plain dense / ranges path.
-    """
-    out, lse, max_logits = FlexFlashAttnFunc.apply(
-        q,
-        k,
-        v,
-        q_ranges,
-        k_ranges,
-        mask_types,
-        max_seqlen_q,
-        max_seqlen_k,
-        softmax_scale,
-        softcap,
-        sink,
-        sink_layout,
-        pack_gqa,
-        deterministic,
-        flex_attn_args,
-        disable_fwd_atomic_reduction,
-        disable_bwd_dkv_atomic_reduction,
-        range_merge,
-        out_dtype,
-        sm_margin,
-        return_max_logits,
-        cat_gqa,
-        bwd_pack_factor,
-    )
-
-    return out, AttnForwardMeta(lse=lse, max_logits=max_logits)

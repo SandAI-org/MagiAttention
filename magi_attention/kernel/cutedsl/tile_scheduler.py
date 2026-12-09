@@ -1118,13 +1118,13 @@ class SingleTileVarlenScheduler:
 
     @staticmethod
     def is_grid3d(params: Params) -> bool:
-        """True if grid coordinates (bx, by, bz) directly map to (block, head, range)."""
-        return (
-            params.max_outer_range_width is not None
-            and not params.is_split_kv
-            and not params.lpt
-            and not params.head_swizzle
-        )
+        """Use the affine flat-grid decoder for arbitrary range counts.
+
+        Packed windows can exceed CUDA's 65,535 grid.z limit. Keeping the
+        range/head axes in grid.x uses the existing quota decoder and gives
+        launch sizing and device coordinate decoding the same mapping.
+        """
+        return False
 
     @staticmethod
     @cute.jit

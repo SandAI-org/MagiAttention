@@ -320,7 +320,7 @@ PY
 }
 
 run_test() {
-    local test_cwd package_root clean_pythonpath
+    local test_cwd package_root clean_pythonpath test_target
     package_root=$(cd "$repo_root/$source_root" && pwd)
     test_cwd=$(mktemp -d "${RUNNER_TEMP:-/tmp}/magi-attention-wheel-tests.XXXXXX")
     trap 'rm -rf "$test_cwd"' RETURN
@@ -344,6 +344,11 @@ PY
     ensure_platform_test_dependencies
     case "${1:?node is required}" in
         magi_attention)
+            test_target="$package_root/tests"
+            if [[ "$TASK_CI_PLATFORM" == b300_fa4 ]]; then
+                # The legacy dependency pair is needed by the FA4 pipeline only.
+                test_target="$package_root/tests/test_pipeline.py"
+            fi
             precompile_platform_test_kernels \
                 "$test_cwd" "$package_root" "$clean_pythonpath"
             if [[ "${PORTABLE_VALIDATION_COVERAGE:-false}" == true ]]; then
@@ -351,13 +356,13 @@ PY
                     PYTHONPATH="$clean_pythonpath" \
                     COVERAGE_FILE="$repo_root/.coverage" \
                     coverage run --source magi_attention -m pytest \
-                        -q -s --skip-slow --durations=0 --import-mode=append "$package_root/tests")
+                        -q -s --skip-slow --durations=0 --import-mode=append "$test_target")
                 (cd "$repo_root" && coverage xml -i)
             else
                 (cd "$test_cwd" && \
                     PYTHONPATH="$clean_pythonpath" \
                     python -m pytest -q -s --skip-slow --durations=0 --import-mode=append \
-                        "$package_root/tests")
+                        "$test_target")
             fi
             ;;
         magi_attn_extensions)

@@ -46,8 +46,8 @@ class TestMergeRange(TestCase):
         (
             sorted_outer_ranges,
             sorted_inner_ranges,
-            sorted_attn_type_map,
-        ) = magi_attn_ext.reorder_ranges_and_attn_type_maps(
+            sorted_mask_types,
+        ) = magi_attn_ext.reorder_ranges_and_mask_types(
             outer_ranges, inner_ranges, None, sorted_idx, is_sorted
         )
 

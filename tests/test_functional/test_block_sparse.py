@@ -155,7 +155,7 @@ class TestBlockSparseSweep(DistTestBase):
         )
         block_mask[0, 0].scatter_(1, sel, True)
         q_ranges, k_ranges = generate_ranges_from_block_mask_triton(block_mask, 1, kbs)
-        attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
+        mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
 
         q0 = torch.randn(q_seqlen, nhq, head_dim, device=device, dtype=dtype)
         k0 = torch.randn(kv_seqlen, nhk, head_dim, device=device, dtype=dtype)
@@ -172,11 +172,12 @@ class TestBlockSparseSweep(DistTestBase):
                 v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 block_sparse=block_sparse,
                 range_merge=True,
                 pack_gqa=True,
                 swap_bwd_qk_loop=swap,
+                sparse_k_block_size=kbs if block_sparse else 1,
             )
             out.backward(do)
             return out.detach(), q.grad, k.grad, v.grad
@@ -364,7 +365,7 @@ class TestBlockSparseComprehensiveSweep(DistTestBase):
         q_ranges, k_ranges = generate_ranges_from_block_mask_triton(
             block_mask, q_size, k_size
         )
-        attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device="cuda")
+        mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device="cuda")
 
         q_ffa = pack_q_for_ffa(q, nhk, SparsePackLayout.HEAD_MAJOR, requires_grad=True)
         k_ffa, v_ffa = pack_kv_for_ffa(
@@ -389,12 +390,13 @@ class TestBlockSparseComprehensiveSweep(DistTestBase):
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
                 max_seqlen_q=q_size,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 range_merge=True,
                 pack_gqa=True,
                 block_sparse=True,
                 swap_bwd_qk_loop=swap_bwd_qk_loop,
                 ref_block_size=(64, 128),
+                sparse_k_block_size=k_size,
             )
             o_ffa.backward(do_packed)
         torch.cuda.synchronize()

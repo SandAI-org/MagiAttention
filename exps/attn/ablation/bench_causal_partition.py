@@ -26,7 +26,7 @@ v=torch.randn(256,8,128,dtype=torch.bfloat16,device='cuda')
 qr=torch.tensor([[0,256]],dtype=torch.int32,device='cuda')
 kr=torch.tensor([[0,256]],dtype=torch.int32,device='cuda')
 am=torch.tensor([1],dtype=torch.int32,device='cuda')
-o,_=flex_flash_attn_func(q=q,k=k,v=v,q_ranges=qr,k_ranges=kr,attn_type_map=am)
+o,_=flex_flash_attn_func(q=q,k=k,v=v,q_ranges=qr,k_ranges=kr,mask_types=am)
 o.backward(torch.randn_like(o))
 print('UseMaskDispatch=true compiled OK')
 "
@@ -55,7 +55,7 @@ def bench_one(
     iters: int = 100,
     q_ranges_t: "torch.Tensor | None" = None,
     k_ranges_t: "torch.Tensor | None" = None,
-    attn_type_map_t: "torch.Tensor | None" = None,
+    mask_types_t: "torch.Tensor | None" = None,
 ) -> dict:
     """Run FWD+BWD and return timing stats (median, following do_bench convention)."""
     device = "cuda"
@@ -83,14 +83,14 @@ def bench_one(
     if q_ranges_t is None:
         q_ranges = torch.tensor([[0, seqlen]], dtype=torch.int32, device=device)
         k_ranges = torch.tensor([[0, seqlen]], dtype=torch.int32, device=device)
-        attn_type_map = torch.tensor([attn_type], dtype=torch.int32, device=device)
+        mask_types = torch.tensor([attn_type], dtype=torch.int32, device=device)
     else:
         assert q_ranges_t is not None
         assert k_ranges_t is not None
-        assert attn_type_map_t is not None
+        assert mask_types_t is not None
         q_ranges = q_ranges_t.to(device)
         k_ranges = k_ranges_t.to(device)
-        attn_type_map = attn_type_map_t.to(device)
+        mask_types = mask_types_t.to(device)
 
     # L2 flush buffer (256MB), same as magi_attention.benchmarking.do_bench
     l2_cache = torch.empty(int(256e6 // 4), dtype=torch.int, device=device)
@@ -105,7 +105,7 @@ def bench_one(
             v=v,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
         )
         o.backward(do)
 
@@ -285,7 +285,7 @@ def main():
 
         q_ranges_t = torch.tensor(ranges_list, dtype=torch.int32)
         k_ranges_t = torch.tensor(ranges_list, dtype=torch.int32)
-        attn_type_map_t = torch.tensor(attn_types, dtype=torch.int32)
+        mask_types_t = torch.tensor(attn_types, dtype=torch.int32)
 
         try:
             speedups = []
@@ -299,7 +299,7 @@ def main():
                     use_mask_dispatch=True,
                     q_ranges_t=q_ranges_t,
                     k_ranges_t=k_ranges_t,
-                    attn_type_map_t=attn_type_map_t,
+                    mask_types_t=mask_types_t,
                 )
                 r_off = bench_one(
                     seqlen=total_seqlen,
@@ -310,7 +310,7 @@ def main():
                     use_mask_dispatch=False,
                     q_ranges_t=q_ranges_t,
                     k_ranges_t=k_ranges_t,
-                    attn_type_map_t=attn_type_map_t,
+                    mask_types_t=mask_types_t,
                 )
                 speedups.append(r_off["median_ms"] / r_on["median_ms"])
             avg_speedup = sum(speedups) / len(speedups)
@@ -364,7 +364,7 @@ def main():
 
         q_ranges_t = torch.tensor([[0, q_len]], dtype=torch.int32)
         k_ranges_t = torch.tensor([[0, k_len]], dtype=torch.int32)
-        attn_type_map_t = torch.tensor([xcfg["attn_type"]], dtype=torch.int32)
+        mask_types_t = torch.tensor([xcfg["attn_type"]], dtype=torch.int32)
 
         try:
             speedups = []
@@ -378,7 +378,7 @@ def main():
                     use_mask_dispatch=True,
                     q_ranges_t=q_ranges_t,
                     k_ranges_t=k_ranges_t,
-                    attn_type_map_t=attn_type_map_t,
+                    mask_types_t=mask_types_t,
                 )
                 r_off = bench_one(
                     seqlen=total_seqlen,
@@ -389,7 +389,7 @@ def main():
                     use_mask_dispatch=False,
                     q_ranges_t=q_ranges_t,
                     k_ranges_t=k_ranges_t,
-                    attn_type_map_t=attn_type_map_t,
+                    mask_types_t=mask_types_t,
                 )
                 speedups.append(r_off["median_ms"] / r_on["median_ms"])
             avg_speedup = sum(speedups) / len(speedups)

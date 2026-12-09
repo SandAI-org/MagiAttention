@@ -128,8 +128,8 @@ pip install -e . -v --no-build-isolation
 # --- Step 8. Enable FA4 backend for Blackwell FFA_FA4 kernels
 log_step "Step 8/9: Enabling FA4 backend..."
 
-export MAGI_ATTENTION_FA4_BACKEND=1
-echo "${LOG_PREFIX} MAGI_ATTENTION_FA4_BACKEND=$MAGI_ATTENTION_FA4_BACKEND"
+export MAGI_ATTENTION_KERNEL_BACKEND=fa4
+echo "${LOG_PREFIX} MAGI_ATTENTION_KERNEL_BACKEND=$MAGI_ATTENTION_KERNEL_BACKEND"
 
 # --- Step 9. Package the wheel for SCM distribution
 log_step "Step 9/9: Building wheel and copying to output/..."

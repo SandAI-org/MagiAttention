@@ -44,7 +44,7 @@ pip install -e . -v --no-build-isolation
 # --- Step7. Enable FA4 backend to use FFA_FA4 kernels
 # which only supports Blackwell
 
-export MAGI_ATTENTION_FA4_BACKEND=1
+export MAGI_ATTENTION_KERNEL_BACKEND=fa4
 
 # --- Step8. (Optional) Run pre-compilation of FFA_FA4 kernels 
 # to avoid runtime re-compilation overheads

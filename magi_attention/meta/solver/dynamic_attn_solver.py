@@ -611,19 +611,19 @@ class DynamicAttnSolver(BaseDistAttnSolver):
         """Calculate flex-flash-attention calculation meta for this rank"""
         local_attn_arg_q_ranges = AttnRanges()
         local_attn_arg_k_ranges = AttnRanges()
-        local_attn_arg_attn_type_map = []
+        local_mask_types = []
         local_attn_arg_total_area = 0
         for rect in self.host_bucket_this_rank:
             qk_range_mask_type_list = rect.to_qk_range_mask_type()
             for q_range, k_range, mask_type in qk_range_mask_type_list:
                 local_attn_arg_q_ranges.append(q_range)
                 local_attn_arg_k_ranges.append(k_range)
-                local_attn_arg_attn_type_map.append(mask_type)
+                local_mask_types.append(mask_type)
             local_attn_arg_total_area += rect.area()
 
         remote_attn_arg_q_ranges = AttnRanges()
         remote_attn_arg_k_ranges = AttnRanges()
-        remote_attn_arg_attn_type_map = []
+        remote_mask_types = []
         remote_attn_arg_total_area = 0
 
         for rect in self.remote_bucket_this_rank:
@@ -631,7 +631,7 @@ class DynamicAttnSolver(BaseDistAttnSolver):
             for q_range, k_range, mask_type in qk_range_mask_type_list:
                 remote_attn_arg_q_ranges.append(q_range)
                 remote_attn_arg_k_ranges.append(k_range)
-                remote_attn_arg_attn_type_map.append(mask_type)
+                remote_mask_types.append(mask_type)
             remote_attn_arg_total_area += rect.area()
 
         if self.calc_local_range:
@@ -659,7 +659,7 @@ class DynamicAttnSolver(BaseDistAttnSolver):
         local_attn_arg = AttnArg(
             q_ranges=local_attn_arg_q_ranges,
             k_ranges=local_attn_arg_k_ranges,
-            attn_type_map=local_attn_arg_attn_type_map,
+            mask_types=local_mask_types,
             total_area=local_attn_arg_total_area,
         )
 
@@ -668,7 +668,7 @@ class DynamicAttnSolver(BaseDistAttnSolver):
             remote_attn_arg = AttnArg(
                 q_ranges=remote_attn_arg_q_ranges,
                 k_ranges=remote_attn_arg_k_ranges,
-                attn_type_map=remote_attn_arg_attn_type_map,
+                mask_types=remote_mask_types,
                 total_area=remote_attn_arg_total_area,
             )
             remote_attn_args_list.append(remote_attn_arg)

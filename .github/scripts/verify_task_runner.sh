@@ -16,31 +16,29 @@
 
 set -euo pipefail
 
-expected_mount=/home/niubility2
-shared_root=$expected_mount/ci_workspace
 if [[ "${VALIDATION_CACHE_TRUSTED:-false}" == true ]]; then
-    expected_root=$shared_root
-    mounted_target=$(findmnt -T "$shared_root" -n -o TARGET 2>/dev/null || true)
-    if [[ "${CI_WORKSPACE_ROOT:-}" != "$expected_root" ]]; then
-        echo "::error::Unexpected trusted CI_WORKSPACE_ROOT: ${CI_WORKSPACE_ROOT:-<unset>}" >&2
+    if [[ "${CI_WORKSPACE_ROOT:-}" != /* || ! -d "$CI_WORKSPACE_ROOT" ]]; then
+        echo "::error::Set CI_WORKSPACE_ROOT to the existing absolute shared storage directory" >&2
         exit 1
     fi
-    case "$mounted_target" in
-        "$expected_mount"|"$shared_root") ;;
-        *)
-            echo "::error::Shared CI storage mount for $shared_root is invalid: ${mounted_target:-<none>}" >&2
-            exit 1
-            ;;
-    esac
+    shared_root=$(realpath -e -- "$CI_WORKSPACE_ROOT")
+    shared_parent=$(dirname -- "$shared_root")
+    mounted_target=$(findmnt -T "$shared_root" -n -o TARGET 2>/dev/null || true)
+    if [[ "$mounted_target" == / || ( "$mounted_target" != "$shared_root" && "$mounted_target" != "$shared_parent" ) ]]; then
+        echo "::error::Shared CI storage must be mounted at CI_WORKSPACE_ROOT or its parent" >&2
+        exit 1
+    fi
+    cache_storage=shared
 else
     # TODO: Route fork PRs to a dedicated task-runner label whose task spec
     # does not mount shared storage. Until then, ci-internal reviewer approval
     # is the security boundary and normal CI artifacts remain runner-local.
     expected_root=${RUNNER_TEMP:?RUNNER_TEMP is required}/magi-attention-ci
     if [[ "${CI_WORKSPACE_ROOT:-}" != "$expected_root" ]]; then
-        echo "::error::Untrusted CI must use runner-local storage: ${CI_WORKSPACE_ROOT:-<unset>}" >&2
+        echo "::error::Untrusted CI must use runner-local storage" >&2
         exit 1
     fi
+    cache_storage=runner-local
 fi
 mkdir -p "$CI_WORKSPACE_ROOT"
 probe=$(mktemp "$CI_WORKSPACE_ROOT/.magi-attention-write-probe.XXXXXX")
@@ -49,7 +47,7 @@ trap 'rm -f "$probe"' EXIT
 printf 'runner=%s platform=%s job=%s sha=%s utc=%s\n' \
     "${RUNNER_NAME:-unknown}" "${TASK_CI_PLATFORM:-unknown}" \
     "${GITHUB_JOB:-unknown}" "${GITHUB_SHA:-unknown}" "$(date -u +%FT%TZ)"
-printf 'shared_cache=%s\n' "$CI_WORKSPACE_ROOT"
+printf 'cache_storage=%s\n' "$cache_storage"
 declared_base_tag=$(tr -d '[:space:]' < .github/configs/base_image_tag.txt)
 python .github/scripts/ci_platforms.py profile "${TASK_CI_PLATFORM:?TASK_CI_PLATFORM is required}" >/dev/null
 printf 'declared_base_tag=%s\n' "$declared_base_tag"
@@ -58,9 +56,6 @@ printf 'runtime_reported_base_tag=%s\n' "${MAGI_BASE_IMAGE_TAG:-<unset>}"
 if [[ -n "${MAGI_BASE_IMAGE_TAG:-}" && "$MAGI_BASE_IMAGE_TAG" != "$declared_base_tag" ]]; then
     echo "::error::Runtime-reported base tag $MAGI_BASE_IMAGE_TAG does not match declared $declared_base_tag" >&2
     exit 1
-fi
-if [[ "${VALIDATION_CACHE_TRUSTED:-false}" == true ]]; then
-    findmnt -T "$shared_root" -n -o TARGET,SOURCE,FSTYPE
 fi
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
 python - <<'PY'

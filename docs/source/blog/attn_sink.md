@@ -49,7 +49,7 @@ Below, we show the minor update of the user interfaces to support learnable atte
         v: torch.Tensor,
         q_ranges: torch.Tensor,
         k_ranges: torch.Tensor,
-        attn_type_map: torch.Tensor | None = None,
+        mask_types: torch.Tensor | None = None,
     +   sink: torch.Tensor | None = None,
         softmax_scale: float | None = None,
         softcap: float = 0.0,

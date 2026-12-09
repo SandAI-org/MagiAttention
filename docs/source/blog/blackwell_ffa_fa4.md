@@ -26,7 +26,7 @@ Installing `MagiAttention` with `FFA_FA4` currently requires additional steps. S
 
 ### Enabling
 
-To enable `FFA_FA4` backend on `Blackwell` GPUs, users can simply set the environment variable `export MAGI_ATTENTION_FA4_BACKEND=1`.
+To enable `FFA_FA4` backend on `Blackwell` GPUs, users can simply set the environment variable `export MAGI_ATTENTION_KERNEL_BACKEND=fa4`.
 
 ### Pre-Compilation
 

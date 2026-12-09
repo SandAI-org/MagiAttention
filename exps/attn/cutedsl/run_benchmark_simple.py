@@ -36,6 +36,7 @@ Run:
 import inspect
 import os
 import random
+from functools import partial
 
 import torch
 
@@ -47,10 +48,10 @@ from magi_attention.benchmarking import (
     gen_save_path,
     perf_report,
 )
-from magi_attention.common.enum import AttnMaskType
+from magi_attention.common.enum import AttnMaskType, FFABackend
 from magi_attention.common.ranges import AttnRanges
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
 from magi_attention.kernel.cutedsl import MT_MAP
-from magi_attention.kernel.cutedsl import flex_flash_attn_func as ffa_func
 from magi_attention.utils import set_random_seed
 from magi_attention.utils.arch import (
     get_dev_cap_str,
@@ -66,6 +67,8 @@ from exps.attn.baselines.utils import (
     seqlens2curanges,
 )
 from exps.dist_attn.benchmark.utils import generate_seqlens
+
+ffa_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config
@@ -244,7 +247,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
         k_ranges_t = torch.tensor(cu_ranges, dtype=torch.int32, device=device)
         cu_seqlens_q = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
         cu_seqlens_k = torch.tensor(cu_seqlens, dtype=torch.int32, device=device)
-        attn_type_map = torch.full(
+        mask_types = torch.full(
             (len(cu_ranges),), 1 if causal else 0, dtype=torch.int32, device=device
         )
     else:
@@ -263,7 +266,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
         cu_seqlens_k = torch.tensor([0, sk], dtype=torch.int32, device=device)
         max_seqlen_q = sq
         max_seqlen_k = sk
-        attn_type_map = torch.tensor(
+        mask_types = torch.tensor(
             [1 if causal else 0], dtype=torch.int32, device=device
         )
 
@@ -328,7 +331,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
             v,
             q_ranges=q_ranges_t,
             k_ranges=k_ranges_t,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             reuse_attn_arg=False,
         )
         torch.cuda.synchronize()
@@ -340,7 +343,7 @@ def attn_benchmark(seqlen, hd, wd, mask_type, nhk, attn_impl):
                 v,
                 q_ranges=q_ranges_t,
                 k_ranges=k_ranges_t,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 reuse_attn_arg=True,
             )
 

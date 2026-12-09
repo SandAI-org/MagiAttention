@@ -409,6 +409,19 @@ class AttnRanges:
 
         return self.total_seqlen == self.merge().total_seqlen
 
+    @staticmethod
+    def is_sorted_non_overlap_tensor(ranges: torch.Tensor) -> bool:
+        """Check that consecutive rows in a CPU `[N, 2]` range tensor are ordered and disjoint.
+
+        Each half-open row must have `start <= end`. Adjacent rows may touch.
+        Empty rows must also follow the ordering: a zero-length row inside
+        the preceding range fails this check. A tensor with no rows passes.
+        """
+        if ranges.device.type != "cpu" or ranges.ndim != 2 or ranges.shape[1] != 2:
+            raise ValueError("Expected a CPU range tensor of shape [N, 2]")
+        starts, ends = ranges.unbind(dim=1)
+        return bool((ends[:-1] <= starts[1:]).all())
+
     def is_cu_seqlens(self, seqlen: int) -> bool:
         """Return True if ranges form a valid cu_seqlens partition of [0, seqlen).
 

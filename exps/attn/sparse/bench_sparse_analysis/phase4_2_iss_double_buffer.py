@@ -200,7 +200,7 @@ def _phase4_2_bench(force=False):
                     v,
                     q_ranges=q_ranges,
                     k_ranges=k_ranges,
-                    attn_type_map=atm,
+                    mask_types=atm,
                     pack_gqa=True,
                     block_sparse=True,
                     sparse_k_block_size=KBS,

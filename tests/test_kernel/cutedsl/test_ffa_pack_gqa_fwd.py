@@ -13,20 +13,24 @@
 # limitations under the License.
 
 import math
-from unittest import TestCase
+from functools import partial
+from unittest import TestCase, skipUnless
 
 import torch
 from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.common import AttnRanges
-from magi_attention.functional.cutedsl_ffa import cutedsl_fwd
-from magi_attention.kernel.cutedsl import flex_flash_attn_func
-from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.functional.flex_flash_attn import _flex_flash_attn_forward
+from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import _flex_flash_attn_fwd
-from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.testing import parameterize, ref_attn_func
 from magi_attention.testing.cutedsl_utils import record_fwd_kernels
 from magi_attention.utils import make_attn_mask_from_ffa_args
+from magi_attention.utils.arch import is_blackwell
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 _TILE_M = 128
 _HEAD_DIM = 128
@@ -140,10 +144,9 @@ def _range_args(relations: Relations, device="cuda") -> dict:
     )
 
 
+@skipUnless(is_blackwell(), "requires Blackwell")
 class TestFFAPackGqaFwd(TestCase):
     def setUp(self) -> None:
-        if get_device_arch()[1] not in (10, 11):
-            self.skipTest("the range atomic fwd requires SM100/SM110")
         torch.manual_seed(42)
 
     def _log_ran(self, test_case: str) -> None:
@@ -184,8 +187,6 @@ class TestFFAPackGqaFwd(TestCase):
         """The unpacked GQA range kernel's q_stage and the configs derived
         from it; without sm_margin a range launch is persistent iff fp32 O
         borrows K/V smem."""
-        if get_device_arch()[1] != 10:
-            self.skipTest("the q_stage rule is SM100-specific")
         atomic, len_q, out_dtype, q_stage, two_cta, borrow_kv = case
         device, dtype, head_dim = "cuda", torch.bfloat16, 128
         num_head, num_head_kv, num_rel, len_k = 16, 4, 8, 256
@@ -225,7 +226,7 @@ class TestFFAPackGqaFwd(TestCase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=AttnRanges.from_ranges(q_ranges),
             k_ranges=AttnRanges.from_ranges(k_ranges),
-            attn_type_map=[MT_MAP.full] * num_rel,
+            mask_types=[MT_MAP.full] * num_rel,
             total_seqlen_q=q.shape[0],
             total_seqlen_k=k.shape[0],
             device=device,
@@ -246,14 +247,11 @@ class TestFFAPackGqaFwd(TestCase):
         mask types: packed matches the reference and the unpacked kernel."""
         t = _TILE_M // group
         mask_types = [MT_MAP.full, MT_MAP.causal, MT_MAP.inv_causal, MT_MAP.bi_causal]
-        # Only SM10x runs two Q stages; elsewhere the long case still spans
-        # several work tiles of one stage.
-        two_stages = get_device_arch()[1] == 10
         for len_qs, q_stage in (
             # Up to one stage tile of packed rows: a single stage.
             ([1, t - 1, t] if t > 1 else [1], 1),
             # Second stage, second work tile and a long unaligned range.
-            ([t + 1, 2 * t + 1, 1000], 2 if two_stages else 1),
+            ([t + 1, 2 * t + 1, 1000], 2),
         ):
             relations, total_q, total_k = _overlapping_relations(
                 len_qs, coverage=3, mask_types=mask_types
@@ -476,9 +474,11 @@ class TestFFAPackGqaFwd(TestCase):
         grads = {}
         for pack in (False, True):
             qkv = [t.detach().clone().requires_grad_() for t in (q, k, v)]
+            ranges = _range_args(relations)
+            ranges["mask_types"] = ranges.pop("mask_types")
             out, _ = flex_flash_attn_func(
                 *qkv,
-                **_range_args(relations),
+                **ranges,
                 pack_gqa=pack,
                 disable_fwd_atomic_reduction=False,
             )
@@ -516,27 +516,33 @@ class TestFFAPackGqaFwd(TestCase):
                 disable_fwd_atomic_reduction=False,
             )
 
-    def test_cutedsl_fwd_forwards_pack_gqa(self):
-        """The dist wrapper's explicit ``pack_gqa=True`` reaches the kernel
-        and matches its default unpacked atomic forward."""
+    def test_ffa_forward_forwards_pack_gqa(self):
+        """Explicit packing through FFA matches the default unpacked atomic forward."""
         group = 4
         relations, total_q, total_k = _overlapping_relations(
             [12, 140], coverage=2, mask_types=[MT_MAP.full, MT_MAP.causal]
         )
         q, k, v = _qkv(total_q, total_k, group)
-        attn_arg = AttnArg(
-            q_ranges=AttnRanges.from_ranges([r[0] for r in relations]),
-            k_ranges=AttnRanges.from_ranges([r[1] for r in relations]),
-            attn_type_map=[r[2] for r in relations],
-        )
+        ranges = _range_args(relations)
         results = {}
         for pack in (None, True):
             with record_fwd_kernels() as built:
-                results[pack] = cutedsl_fwd(
-                    q, k, v, attn_arg, softmax_scale=None, softcap=0.0, pack_gqa=pack
+                out, meta = _flex_flash_attn_forward(
+                    q=q,
+                    k=k,
+                    v=v,
+                    q_ranges=ranges["q_ranges"],
+                    k_ranges=ranges["k_ranges"],
+                    mask_types=ranges["mask_types"],
+                    max_outer_range_width=ranges["max_seqlen_q"],
+                    max_seqlen_k=ranges["max_seqlen_k"],
+                    out_type=torch.float32,
+                    ffa_backend=FFABackend.CUTEDSL,
+                    pack_gqa=pack,
                 )
+                results[pack] = (out, meta.lse)
             self.assertEqual([b.pack_gqa for b in built], [pack is True])
-        for packed, unpacked in zip(results[True][:2], results[None][:2]):
+        for packed, unpacked in zip(results[True], results[None]):
             torch.testing.assert_close(packed, unpacked, atol=1e-4, rtol=1e-4)
 
 

@@ -40,22 +40,20 @@ from magi_attention.testing.dist_common import (
 )
 from magi_attention.testing.flag_generator import FlagCombGenerator
 from magi_attention.testing.precision import EPSILON, assert_close
+from magi_attention.testing.precompile import add_ffa_spec
 from magi_attention.testing.utils import (
+    switch_env,
     switch_envvar_context,
     switch_envvars,
-    switch_kernel_backend_context,
 )
+from magi_attention.utils.arch import is_blackwell, is_hopper
 
 FULL_ATTN_CASES = [
     (*args, 0.0, None)
     for args in product(
         [(8, 8), (8, 4)],
         [128, 64],
-        [
-            MagiAttentionKernelBackend.FFA,
-            MagiAttentionKernelBackend.SDPA,
-            MagiAttentionKernelBackend.CUTEDSL,
-        ],
+        [MagiAttentionKernelBackend.FFA, MagiAttentionKernelBackend.SDPA],
         [False, True],
         [False, True],
         [torch.float16, torch.bfloat16],
@@ -64,7 +62,17 @@ FULL_ATTN_CASES = [
     (
         (8, 4),
         128,
-        MagiAttentionKernelBackend.CUTEDSL,
+        MagiAttentionKernelBackend.FFA,
+        False,
+        False,
+        torch.bfloat16,
+        0.0,
+        4,
+    ),
+    (
+        (8, 4),
+        128,
+        MagiAttentionKernelBackend.FFA,
         False,
         False,
         torch.bfloat16,
@@ -74,7 +82,7 @@ FULL_ATTN_CASES = [
     (
         (8, 4),
         128,
-        MagiAttentionKernelBackend.CUTEDSL,
+        MagiAttentionKernelBackend.FFA,
         False,
         False,
         torch.bfloat16,
@@ -85,6 +93,33 @@ FULL_ATTN_CASES = [
 
 
 class TestDistAttn(DistTestBase):
+    @classmethod
+    def precompile_kernel_specs(cls):
+        specs: dict = {}
+        for _, head_dim, backend, _, _, dtype, softcap, _ in FULL_ATTN_CASES:
+            if backend != MagiAttentionKernelBackend.FFA or softcap <= 0.0:
+                continue
+
+            # The local stage stores directly and the remote stage accumulates.
+            for disable_atomic in (True, False):
+                add_ffa_spec(
+                    specs,
+                    direction="fwd",
+                    head_dim=head_dim,
+                    compute_dtype=dtype,
+                    output_dtype=torch.float32,
+                    softcap=True,
+                    disable_atomic=disable_atomic,
+                )
+            add_ffa_spec(
+                specs,
+                direction="bwd",
+                head_dim=head_dim,
+                compute_dtype=dtype,
+                softcap=True,
+            )
+        return specs
+
     def init_pg(self) -> None:
         super().init_pg()
 
@@ -185,14 +220,14 @@ class TestDistAttn(DistTestBase):
             local_attn_arg=AttnArg(
                 q_ranges=AttnRanges.from_ranges([[0, 128]]),
                 k_ranges=AttnRanges.from_ranges([[0, 128]]),
-                attn_type_map=[0],
+                mask_types=[0],
                 total_area=128 * 128,
             ),
             remote_attn_args_list=[
                 AttnArg(
                     q_ranges=AttnRanges.from_ranges([[0, 128]]),
                     k_ranges=AttnRanges.from_ranges([[0, 128 * 3]]),
-                    attn_type_map=[0],
+                    mask_types=[0],
                     total_area=128 * 128 * 3,
                 ),
             ],
@@ -230,6 +265,7 @@ class TestDistAttn(DistTestBase):
             calc_meta=calc_meta,
             cp_group_gc=self.nccl_groups[0],
             cp_group_gr=self.nccl_groups[1],
+            dsink_all_reduce_op="sum",
         )
         return dist_attn_runtime
 
@@ -247,13 +283,13 @@ class TestDistAttn(DistTestBase):
             softcap,
             seqlen_sink,
         ) = case
-        # FFA is SM90 only; the CUTEDSL range kernels with per-range mask types
-        # are SM100/SM110 only. Return rather than skipTest: a SkipTest inside
-        # one combination aborts every remaining combination of this method.
-        major, minor = torch.cuda.get_device_capability()
-        if backend == MagiAttentionKernelBackend.FFA and (major, minor) != (9, 0):
+        if backend == MagiAttentionKernelBackend.FFA and not (
+            is_hopper(self.device) or is_blackwell(self.device)
+        ):
             return
-        if backend == MagiAttentionKernelBackend.CUTEDSL and major not in (10, 11):
+        if not should_run_test_case(
+            backend=backend, dtype=dtype, head_dim=head_dim, num_heads=(nhq, nhk)
+        ):
             return
 
         if seqlen_sink is None:
@@ -445,7 +481,7 @@ class TestDistAttn(DistTestBase):
     @with_comms
     @parameterize(
         "backend",
-        [MagiAttentionKernelBackend.SDPA, MagiAttentionKernelBackend.CUTEDSL],
+        [MagiAttentionKernelBackend.SDPA, MagiAttentionKernelBackend.FFA],
     )
     @parameterize("no_overlap", [True, False])
     @parameterize("seqlen_sink", [0, 4])
@@ -468,13 +504,11 @@ class TestDistAttn(DistTestBase):
             and env.general.kernel_backend() != backend
         ):
             return
-        if (
-            backend == MagiAttentionKernelBackend.CUTEDSL
-            and torch.cuda.get_device_capability()[0] not in (10, 11)
-        ):
+        # Asymmetric Q/K and V head dimensions require the Blackwell-class FFA kernel.
+        if backend == MagiAttentionKernelBackend.FFA and not is_blackwell(self.device):
             return
 
-        with switch_kernel_backend_context(enable_value=backend.value):
+        with switch_env({"MAGI_ATTENTION_KERNEL_BACKEND": backend.value}):
             nhq, nhk, head_dim, head_dim_v, dtype = 8, 4, 192, 128, torch.bfloat16
             use_sdpa = env.general.kernel_backend() == MagiAttentionKernelBackend.SDPA
             mismatch_threshold = 0.1 if use_sdpa else 0.08
@@ -487,7 +521,7 @@ class TestDistAttn(DistTestBase):
             empty_arg = AttnArg(
                 q_ranges=AttnRanges.from_ranges([]),
                 k_ranges=AttnRanges.from_ranges([]),
-                attn_type_map=[],
+                mask_types=[],
                 total_area=0,
             )
             remote_arg = (
@@ -496,7 +530,7 @@ class TestDistAttn(DistTestBase):
                 else AttnArg(
                     q_ranges=AttnRanges.from_ranges([[0, seqlen]]),
                     k_ranges=AttnRanges.from_ranges([[0, num_remote_kv_tokens]]),
-                    attn_type_map=[0],
+                    mask_types=[0],
                     total_area=seqlen * num_remote_kv_tokens,
                 )
             )
@@ -680,16 +714,16 @@ class TestDistAttnSkippedHostStage(DistTestBase):
         backend: MagiAttentionKernelBackend,
         dtype: torch.dtype,
     ):
+        device = torch.cuda.current_device()
         if backend == MagiAttentionKernelBackend.FFA and (
-            torch.cuda.get_device_capability() != (9, 0)
-            or dtype not in (torch.float16, torch.bfloat16)
+            dtype not in (torch.float16, torch.bfloat16)
+            or not (is_hopper(device) or is_blackwell(device))
         ):
             return
         if not should_run_test_case(backend=backend, dtype=dtype):
             return
 
         seqlen, nhq, nhk, head_dim = 128, 8, 2, 64
-        device = torch.cuda.current_device()
         q = torch.randn(seqlen, nhq, head_dim, device=device, dtype=dtype)
         k = torch.randn(seqlen, nhk, head_dim, device=device, dtype=dtype)
         v = torch.randn(seqlen, nhk, head_dim, device=device, dtype=dtype)
@@ -698,18 +732,18 @@ class TestDistAttnSkippedHostStage(DistTestBase):
             "computed": AttnArg(
                 q_ranges=AttnRanges.from_ranges([[0, seqlen]]),
                 k_ranges=AttnRanges.from_ranges([[0, seqlen]]),
-                attn_type_map=[0],
+                mask_types=[0],
                 total_area=seqlen * seqlen,
             ),
             "skipped": AttnArg(
                 q_ranges=AttnRanges(),
                 k_ranges=AttnRanges(),
-                attn_type_map=[],
+                mask_types=[],
                 total_area=0,
             ),
         }
         max_logits_dtypes: dict[str, torch.dtype] = {}
-        with switch_kernel_backend_context(enable_value=backend.value):
+        with switch_env({"MAGI_ATTENTION_KERNEL_BACKEND": backend.value}):
             for name, host_attn_arg in host_attn_args.items():
                 dist_attn_runtime = DistAttnRuntime(
                     comm_meta=CommMeta(

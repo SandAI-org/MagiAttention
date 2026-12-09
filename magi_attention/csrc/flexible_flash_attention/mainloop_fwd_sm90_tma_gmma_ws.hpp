@@ -380,7 +380,7 @@ struct CollectiveMainloopFwdSm90 {
     float const softcap_val;
     int2 const* const q_ranges;
     int2 const* const k_ranges;
-    int const* const attn_type_map;
+    int const* const mask_types;
     int const* const cu_batches;
     int const* const index_sparse_indices;
     int const inner_indices_cnt;
@@ -405,7 +405,7 @@ struct CollectiveMainloopFwdSm90 {
     float const softcap_val;
     int2 const* const q_ranges;
     int2 const* const k_ranges;
-    int const* const attn_type_map;
+    int const* const mask_types;
     int const* const cu_batches;
     int const* const index_sparse_indices;
     int const inner_indices_cnt;
@@ -496,7 +496,7 @@ struct CollectiveMainloopFwdSm90 {
         /*softcap_val=*/!Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
         args.q_ranges,
         args.k_ranges,
-        args.attn_type_map,
+        args.mask_types,
         args.cu_batches,
         args.index_sparse_indices,
         args.inner_indices_cnt};

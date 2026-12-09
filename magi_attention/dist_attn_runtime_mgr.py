@@ -28,6 +28,7 @@ from magi_attention.common import AttnForwardMeta, AttnRanges
 from magi_attention.common.enum import (
     AttnMaskType,
     AttnRole,
+    FFABackend,
     MagiAttentionKernelBackend,
     MagiAttentionPrecision,
 )
@@ -42,6 +43,7 @@ from magi_attention.functional.dist_attn import dist_attn_func
 from magi_attention.functional.dist_attn_runtime import DistAttnRuntime
 from magi_attention.functional.roll import roll_p2p as roll_func
 from magi_attention.functional.roll import roll_simple_p2p as roll_simple_func
+from magi_attention.functional.utils import resolve_ffa_backend
 from magi_attention.meta import (
     make_attn_meta_from_dispatch_meta,
     make_dispatch_meta_from_qk_ranges,
@@ -88,6 +90,7 @@ class DistAttnRuntimeKey:
     is_range_merge_enable: bool
     is_cat_gqa_enable: bool
     bwd_pack_factor: int
+    ffa_backend: FFABackend | None = None
 
     def __hash__(self) -> int:
         try:
@@ -120,6 +123,7 @@ class DistAttnRuntimeKey:
                     self.is_range_merge_enable,
                     self.is_cat_gqa_enable,
                     self.bwd_pack_factor,
+                    self.ffa_backend,
                 )
             )
             object.__setattr__(self, "_cached_hash", h)
@@ -326,7 +330,7 @@ class DistAttnRuntimeMgr:
                     host_global_perm_sorted_q_ranges
                 ),
                 k_ranges=host_global_unperm_xattn_k_ranges,
-                attn_type_map=[0] * len(host_global_perm_sorted_q_ranges),
+                mask_types=[0] * len(host_global_perm_sorted_q_ranges),
             )
             return attn_arg
 
@@ -357,7 +361,7 @@ class DistAttnRuntimeMgr:
         attn_arg = AttnArg(
             q_ranges=total_global_perm_sorted_q_ranges,
             k_ranges=total_global_unperm_xattn_k_ranges,
-            attn_type_map=[0] * len(total_global_perm_sorted_q_ranges),
+            mask_types=[0] * len(total_global_perm_sorted_q_ranges),
         )
         return attn_arg
 
@@ -456,7 +460,7 @@ class DistAttnRuntimeDict(OrderedDict):
         return next(reversed(self.keys()))
 
 
-def check_flag_comb() -> None:
+def check_flag_comb(ffa_backend: FFABackend | None = None) -> None:
     """Check some invalid flag combinations"""
 
     if env.comm.is_hierarchical_comm_enable():
@@ -487,7 +491,12 @@ def check_flag_comb() -> None:
             not env.comm.is_qo_comm_enable()
         ), "FA4 backend is not compatible with qo comm for now"
 
-    if env.general.kernel_backend() == MagiAttentionKernelBackend.CUTEDSL:
+    if (
+        ffa_backend is None
+        and env.general.kernel_backend() == MagiAttentionKernelBackend.FFA
+    ):
+        ffa_backend = resolve_ffa_backend(None, layout="distributed")
+    if ffa_backend == FFABackend.CUTEDSL:
         assert (  # kernel raises NotImplementedError for ranges + deterministic
             not env.general.is_deterministic_mode_enable()
         ), "CUTEDSL backend is not compatible with deterministic mode for now"
@@ -496,10 +505,9 @@ def check_flag_comb() -> None:
     if bwd_pack_factor > 1:
         # Only the CUTEDSL backward reads MAGI_ATTENTION_BWD_PACK_FACTOR; any
         # other backend would ignore it.
-        assert env.general.kernel_backend() == MagiAttentionKernelBackend.CUTEDSL, (
-            "MAGI_ATTENTION_BWD_PACK_FACTOR > 1 requires "
-            "MAGI_ATTENTION_KERNEL_BACKEND=cutedsl"
-        )
+        assert (
+            ffa_backend is not None and ffa_backend.supports_bwd_pack_factor
+        ), "MAGI_ATTENTION_BWD_PACK_FACTOR > 1 requires CuTeDSL FFA"
         assert not env.general.is_cat_gqa_enable(), (
             f"MAGI_ATTENTION_BWD_PACK_FACTOR ({bwd_pack_factor}) > 1 cannot be "
             "combined with MAGI_ATTENTION_CATGQA=1"
@@ -524,8 +532,13 @@ def init_dist_attn_runtime_key(
 ) -> DistAttnRuntimeKey:
     """Initialize DistAttnRuntimeKey"""
 
-    # Check if flag combinations are valid
-    check_flag_comb()
+    backend = env.general.kernel_backend()
+    ffa_backend = (
+        resolve_ffa_backend(None, layout="distributed")
+        if backend == MagiAttentionKernelBackend.FFA
+        else None
+    )
+    check_flag_comb(ffa_backend)
 
     # Canonicalise head_dim_v: symmetric K/V is represented by `None` (the
     # default), so that cache hits work regardless of whether the caller
@@ -558,7 +571,8 @@ def init_dist_attn_runtime_key(
         is_qo_comm_enable=env.comm.is_qo_comm_enable(),
         is_native_grpcoll_enable=env.comm.is_native_grpcoll_enable(),
         is_flatten_head_groups_enable=env.general.is_flatten_head_groups_enable(),
-        kernel_backend=env.general.kernel_backend(),
+        kernel_backend=backend,
+        ffa_backend=ffa_backend,
         precision=env.general.precision(),
         is_range_merge_enable=env.general.is_range_merge_enable(),
         is_cat_gqa_enable=env.general.is_cat_gqa_enable(),
@@ -728,8 +742,8 @@ def init_dist_attn_runtime_mgr(
         "  qo_comm               : %s\n"
         "  native_grpcoll        : %s\n"
         "  flatten_head_groups   : %s\n"
-        "  sdpa_backend          : %s\n"
-        "  fa4_backend           : %s\n"
+        "  kernel_backend        : %s\n"
+        "  precision             : %s\n"
         "  range_merge      : %s\n"
         "  cat_gqa          : %s\n"
         "  bwd_pack_factor  : %d",
@@ -989,6 +1003,7 @@ def init_dist_attn_runtime_mgr(
         calc_meta=calc_meta,
         cp_group_gc=cp_group,
         cp_group_gr=cp_group,  # TODO: support interface to set distinct cp group for group-reduce
+        dsink_all_reduce_op=dist_attn_config.dsink_all_reduce_op,
     )
     logger.info(
         "[DistAttnRuntime]\n"

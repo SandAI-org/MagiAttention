@@ -26,12 +26,12 @@ from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.common import AttnRanges
 from magi_attention.common.enum import AttnSinkLayout
+from magi_attention.common.range_merge import merge_ranges
 from magi_attention.functional import flex_flash_attn_func
 from magi_attention.functional._flex_flash_attn_jit import get_ffa_jit_mod
 from magi_attention.functional.flex_flash_attn import (
     _flex_flash_attn_backward,
     _flex_flash_attn_forward,
-    merge_ranges,
 )
 from magi_attention.functional.utils import correct_attn_out_lse
 from magi_attention.testing import parameterize, ref_attn_func
@@ -151,7 +151,7 @@ class TestFlexFlashAttn(DistTestBase):
                 "test_accumulation_inplace",
                 "deterministic",
                 "auto_range_merge",
-                "random_attn_type_map",
+                "random_mask_types",
                 "swap_bwd_qk_loop",
                 "ref_block_config_idx",
                 "max_seqlen_q",
@@ -708,7 +708,7 @@ class TestFlexFlashAttn(DistTestBase):
         do: torch.Tensor,
         q_ranges_tensor: torch.Tensor,
         k_ranges_tensor: torch.Tensor,
-        attn_type_map_tensor: torch.Tensor,
+        mask_types_tensor: torch.Tensor,
         range_merge: bool,
         block_sparse: bool,
         o_ref: torch.Tensor,
@@ -742,7 +742,7 @@ class TestFlexFlashAttn(DistTestBase):
             max_seqlen_q=None,
             q_ranges=q_ranges_tensor,
             k_ranges=k_ranges_tensor,
-            attn_type_map=attn_type_map_tensor,
+            mask_types=mask_types_tensor,
             sink=sink,
             sink_layout=sink_layout,
             range_merge=range_merge,
@@ -794,7 +794,7 @@ class TestFlexFlashAttn(DistTestBase):
         do: torch.Tensor,
         q_ranges_tensor: torch.Tensor,
         k_ranges_tensor: torch.Tensor,
-        attn_type_map_tensor: torch.Tensor,
+        mask_types_tensor: torch.Tensor,
         range_merge: bool,
         deterministic: bool,
         pack_gqa: bool,
@@ -815,39 +815,39 @@ class TestFlexFlashAttn(DistTestBase):
                 merge_q_ranges,
                 fwd_q_ranges,
                 fwd_k_ranges,
-                fwd_attn_type_map,
+                fwd_mask_types,
                 fwd_qk_map,
                 fwd_unique_count,
-            ) = merge_ranges(q_ranges_tensor, k_ranges_tensor, attn_type_map_tensor)
+            ) = merge_ranges(q_ranges_tensor, k_ranges_tensor, mask_types_tensor)
             if swap_bwd_qk_loop:
                 (
                     merge_k_ranges,
                     bwd_q_ranges,
                     bwd_k_ranges,
-                    bwd_attn_type_map,
+                    bwd_mask_types,
                     bwd_kq_map,
                     bwd_unique_count,
                 ) = merge_ranges(
-                    q_ranges_tensor, k_ranges_tensor, attn_type_map=attn_type_map_tensor
+                    q_ranges_tensor, k_ranges_tensor, mask_types=mask_types_tensor
                 )
             else:
                 (
                     merge_k_ranges,
                     bwd_k_ranges,
                     bwd_q_ranges,
-                    bwd_attn_type_map,
+                    bwd_mask_types,
                     bwd_kq_map,
                     bwd_unique_count,
                 ) = merge_ranges(
-                    k_ranges_tensor, q_ranges_tensor, attn_type_map=attn_type_map_tensor
+                    k_ranges_tensor, q_ranges_tensor, mask_types=mask_types_tensor
                 )
         else:
             fwd_q_ranges = q_ranges_tensor
             fwd_k_ranges = k_ranges_tensor
             bwd_q_ranges = q_ranges_tensor
             bwd_k_ranges = k_ranges_tensor
-            fwd_attn_type_map = attn_type_map_tensor
-            bwd_attn_type_map = attn_type_map_tensor
+            fwd_mask_types = mask_types_tensor
+            bwd_mask_types = mask_types_tensor
             merge_q_ranges = None
             merge_k_ranges = None
             fwd_qk_map = None
@@ -865,7 +865,7 @@ class TestFlexFlashAttn(DistTestBase):
             lse=None,
             q_ranges=fwd_q_ranges,
             k_ranges=fwd_k_ranges,
-            attn_type_map=fwd_attn_type_map,
+            mask_types=fwd_mask_types,
             softmax_scale=softmax_scale,
             softcap=0.0,
             out_type=torch.float32,
@@ -910,7 +910,7 @@ class TestFlexFlashAttn(DistTestBase):
             lse=lse_acc,
             q_ranges=fwd_q_ranges,
             k_ranges=fwd_k_ranges,
-            attn_type_map=fwd_attn_type_map,
+            mask_types=fwd_mask_types,
             softmax_scale=softmax_scale,
             softcap=0.0,
             out_type=None,
@@ -980,7 +980,7 @@ class TestFlexFlashAttn(DistTestBase):
             None,  # dsink
             bwd_q_ranges,
             bwd_k_ranges,
-            bwd_attn_type_map,
+            bwd_mask_types,
             softmax_scale=softmax_scale,
             softcap=0.0,
             disable_bwd_dkv_atomic_reduction=False,  # TODO: test when it's `True`
@@ -1018,7 +1018,7 @@ class TestFlexFlashAttn(DistTestBase):
             None,  # dsink
             bwd_q_ranges,
             bwd_k_ranges,
-            bwd_attn_type_map,
+            bwd_mask_types,
             softmax_scale=softmax_scale,
             softcap=0.0,
             disable_bwd_dkv_atomic_reduction=False,  # TODO: test when it's `True`
@@ -1069,7 +1069,7 @@ class TestFlexFlashAttn(DistTestBase):
         self,
         q_ranges: AttnRanges,
         k_ranges: AttnRanges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         total_seqlen_q: int,
         total_seqlen_k: int,
         total_q: torch.Tensor,
@@ -1182,7 +1182,7 @@ class TestFlexFlashAttn(DistTestBase):
         mask = make_attn_mask_from_ffa_args(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=total_seqlen_q,
             total_seqlen_k=total_seqlen_k,
             device=self.device,
@@ -1547,7 +1547,7 @@ class TestFlexFlashAttn(DistTestBase):
         dtype: torch.dtype,
         q_ranges: AttnRanges,
         k_ranges: AttnRanges,
-        attn_type_map: list[int],
+        mask_types: list[int],
         range_merge: bool,
         deterministic: bool,
         test_accumulation_inplace: bool,
@@ -1566,7 +1566,7 @@ class TestFlexFlashAttn(DistTestBase):
         if block_sparse:  # sparse load supports only range_merge and full attn_type
             if not range_merge or test_accumulation_inplace:
                 return
-            for attn_type in attn_type_map:
+            for attn_type in mask_types:
                 if attn_type != 0:
                     return
             # sparse load only applies to swapped backward QK loop
@@ -1576,7 +1576,7 @@ class TestFlexFlashAttn(DistTestBase):
         # FIXME: for square bi-causal mask, i.e. when only the main diagonal is valid
         # ffa bwd kernel encounters with some precision issue with dq/dk,
         # thus we skip here and will fix it asap
-        if is_list_value_any(attn_type_map, 3):
+        if is_list_value_any(mask_types, 3):
             return
 
         # construct data
@@ -1628,8 +1628,8 @@ class TestFlexFlashAttn(DistTestBase):
         # construct meta args
         q_ranges_tensor = q_ranges.to_tensor(device=self.device)
         k_ranges_tensor = k_ranges.to_tensor(device=self.device)
-        attn_type_map_tensor = torch.tensor(
-            attn_type_map, dtype=torch.int32, device=self.device
+        mask_types_tensor = torch.tensor(
+            mask_types, dtype=torch.int32, device=self.device
         )
 
         if test_accumulation_inplace:
@@ -1641,7 +1641,7 @@ class TestFlexFlashAttn(DistTestBase):
                 do=do,
                 q_ranges_tensor=q_ranges_tensor,
                 k_ranges_tensor=k_ranges_tensor,
-                attn_type_map_tensor=attn_type_map_tensor,
+                mask_types_tensor=mask_types_tensor,
                 range_merge=range_merge,
                 deterministic=deterministic,
                 pack_gqa=pack_gqa,
@@ -1666,7 +1666,7 @@ class TestFlexFlashAttn(DistTestBase):
             max_seqlen_q=max_seqlen_q,
             q_ranges=q_ranges_tensor,
             k_ranges=k_ranges_tensor,
-            attn_type_map=attn_type_map_tensor,
+            mask_types=mask_types_tensor,
             sink=sink,
             sink_layout=sink_layout,
             range_merge=range_merge,
@@ -1698,7 +1698,7 @@ class TestFlexFlashAttn(DistTestBase):
                 do=do,
                 q_ranges_tensor=q_ranges_tensor,
                 k_ranges_tensor=k_ranges_tensor,
-                attn_type_map_tensor=attn_type_map_tensor,
+                mask_types_tensor=mask_types_tensor,
                 range_merge=range_merge,
                 block_sparse=block_sparse,
                 o_ref=o,
@@ -1718,7 +1718,7 @@ class TestFlexFlashAttn(DistTestBase):
         self.assert_close_to_torch_ref(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=seqlen_q,
             total_seqlen_k=seqlen_kv,
             total_q=q,
@@ -1788,7 +1788,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [0, 4096],
                     ]
                 ),
-                "attn_type_map": [0],
+                "mask_types": [0],
             },
             {
                 "name": "varlen_full_1k",
@@ -1823,7 +1823,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [1023, 1024],
                     ]
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "varlen_full_4k",
@@ -1854,7 +1854,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [2048, 4096],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "block_causal_2k",
@@ -1883,7 +1883,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [0, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "varlen_block_causal_2k",
@@ -1912,7 +1912,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "sparse_attn_2k",
@@ -1953,7 +1953,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "varlen_block_causal_2k_with_disjoint_ranges",
@@ -1978,7 +1978,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "sparse_attn_2k_with_disjoint_ranges",
@@ -2017,7 +2017,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
             {
                 "name": "deterministic_sample",
@@ -2028,7 +2028,7 @@ class TestFlexFlashAttn(DistTestBase):
                 "k_ranges": AttnRanges.from_ranges(
                     [[i * 50, (i + 1) * 50] for i in range(50)] * 50
                 ),
-                "attn_type_map": [0, 1] * 1250,
+                "mask_types": [0, 1] * 1250,
             },
             {
                 "name": "sparse_attn_2k_with_same_k_ranges",
@@ -2067,7 +2067,7 @@ class TestFlexFlashAttn(DistTestBase):
                         [1024, 2048],
                     ],
                 ),
-                "attn_type_map": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "mask_types": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             },
         ],
     )
@@ -2091,13 +2091,13 @@ class TestFlexFlashAttn(DistTestBase):
         num_heads_q: int = model_config["num_heads_q"]
         q_ranges: AttnRanges = attn_mask_config["q_ranges"]
         k_ranges: AttnRanges = attn_mask_config["k_ranges"]
-        attn_type_map: list[int] = attn_mask_config["attn_type_map"]
+        mask_types: list[int] = attn_mask_config["mask_types"]
         num_heads_q = model_config["num_heads_q"]
         num_heads_kv = model_config["num_heads_kv"]
         head_dim = model_config["head_dim"]
-        assert len(q_ranges) == len(k_ranges) == len(attn_type_map), (
-            "q_ranges, k_ranges and attn_type_map should have the same length"
-            f", but got {len(q_ranges)=}, {len(k_ranges)=}, {len(attn_type_map)=}"
+        assert len(q_ranges) == len(k_ranges) == len(mask_types), (
+            "q_ranges, k_ranges and mask_types should have the same length"
+            f", but got {len(q_ranges)=}, {len(k_ranges)=}, {len(mask_types)=}"
         )
 
         # extract flags
@@ -2106,7 +2106,7 @@ class TestFlexFlashAttn(DistTestBase):
         )
         deterministic = bool(flag_comb.get("deterministic", False))
         range_merge = bool(flag_comb.get("range_merge", False))
-        random_attn_type_map = bool(flag_comb.get("random_attn_type_map", False))
+        random_mask_types = bool(flag_comb.get("random_mask_types", False))
         swap_bwd_qk_loop = bool(flag_comb.get("swap_bwd_qk_loop", False))
         enable_max_seqlen_q = bool(flag_comb.get("max_seqlen_q", False))
         # NOTE: we use ref_block_config_idx to extract ref_block_config since it is a non-hashable dict
@@ -2137,9 +2137,9 @@ class TestFlexFlashAttn(DistTestBase):
             if swap_bwd_qk_loop:
                 return
 
-        if random_attn_type_map:
+        if random_mask_types:
             # we now support attn type idx in {0, 1, 2, 3}
-            attn_type_map = torch.randint(0, 4, (len(attn_type_map),)).tolist()
+            mask_types = torch.randint(0, 4, (len(mask_types),)).tolist()
 
         # Calculate max_seqlen_q from q_ranges (maximum length of any q range)
         max_seqlen_q = (
@@ -2173,7 +2173,7 @@ class TestFlexFlashAttn(DistTestBase):
             dtype=dtype,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             range_merge=range_merge,
             deterministic=deterministic,
             test_accumulation_inplace=test_accumulation_inplace,
@@ -2304,13 +2304,13 @@ class TestFlexFlashAttn(DistTestBase):
         )
         q_ranges: AttnRanges = AttnRanges.from_ranges(q_list)
         k_ranges: AttnRanges = AttnRanges.from_ranges(k_list)
-        attn_type_map = [attn_type] * q_ranges.size
+        mask_types = [attn_type] * q_ranges.size
         num_heads_q = model_config["num_heads_q"]
         num_heads_kv = model_config["num_heads_kv"]
         head_dim = model_config["head_dim"]
-        assert len(q_ranges) == len(k_ranges) == len(attn_type_map), (
-            "q_ranges, k_ranges and attn_type_map should have the same length"
-            f", but got {len(q_ranges)=}, {len(k_ranges)=}, {len(attn_type_map)=}"
+        assert len(q_ranges) == len(k_ranges) == len(mask_types), (
+            "q_ranges, k_ranges and mask_types should have the same length"
+            f", but got {len(q_ranges)=}, {len(k_ranges)=}, {len(mask_types)=}"
         )
 
         # extract flags
@@ -2334,7 +2334,7 @@ class TestFlexFlashAttn(DistTestBase):
         # random attn type
         if attn_type == 4:
             # we now support attn type idx in {0, 1, 2, 3}
-            attn_type_map = torch.randint(0, 4, (len(attn_type_map),)).tolist()
+            mask_types = torch.randint(0, 4, (len(mask_types),)).tolist()
 
         # -----    skip invalid flag combinations   ---- #
 
@@ -2372,7 +2372,7 @@ class TestFlexFlashAttn(DistTestBase):
             f"[{generate_config['name']}]"
             f"[num_pairs={num_pairs}]"
             f"[dtype={dtype}]"
-            f"[attn_type_map=[{attn_type}] x {q_ranges.size}]"
+            f"[mask_types=[{attn_type}] x {q_ranges.size}]"
             f"[swap_ab={swap_ab}]"
             f"[ref_block_size={ref_block_size}]"
             f"[pack_gqa={pack_gqa}] x "
@@ -2391,7 +2391,7 @@ class TestFlexFlashAttn(DistTestBase):
             dtype=dtype,
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             range_merge=range_merge,
             deterministic=deterministic,
             test_accumulation_inplace=test_accumulation_inplace,
@@ -2442,7 +2442,7 @@ class TestFlexFlashAttn(DistTestBase):
 
         q_ranges = AttnRanges.from_ranges([[0, s // 2], [s // 2, s]])
         k_ranges = AttnRanges.from_ranges([[0, s // 2], [s // 2, s]])
-        attn_type_map = [0, 1]
+        mask_types = [0, 1]
 
         compiled_ffa_func = torch.compile(fullgraph=True)(flex_flash_attn_func)
 
@@ -2452,9 +2452,7 @@ class TestFlexFlashAttn(DistTestBase):
             v=v,
             q_ranges=q_ranges.to_tensor(self.device),
             k_ranges=k_ranges.to_tensor(self.device),
-            attn_type_map=torch.tensor(
-                attn_type_map, dtype=torch.int32, device=self.device
-            ),
+            mask_types=torch.tensor(mask_types, dtype=torch.int32, device=self.device),
             sink=sink,
             sink_layout=sink_layout,
             # FIXME: compiling does not support range_merge
@@ -2469,7 +2467,7 @@ class TestFlexFlashAttn(DistTestBase):
         self.assert_close_to_torch_ref(
             q_ranges=q_ranges,
             k_ranges=k_ranges,
-            attn_type_map=attn_type_map,
+            mask_types=mask_types,
             total_seqlen_q=s,
             total_seqlen_k=s,
             total_q=q,
@@ -2532,7 +2530,7 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
         q_ranges, k_ranges = generate_ranges_from_block_mask_triton(
             block_mask, 1, k_block
         )
-        attn_type_map = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
+        mask_types = torch.zeros(len(q_ranges), dtype=torch.int32, device=device)
 
         q0 = torch.randn(S, nhq, head_dim, device=device, dtype=dtype)
         k0 = torch.randn(S, nhk, head_dim, device=device, dtype=dtype)
@@ -2549,7 +2547,7 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
                 v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 block_sparse=block_sparse,
                 range_merge=True,
                 pack_gqa=True,
@@ -2705,7 +2703,7 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
 
             q_ranges = torch.tensor([[0, S_q]], dtype=torch.int32, device=device)
             k_ranges = torch.tensor([[0, S_k]], dtype=torch.int32, device=device)
-            attn_type_map = torch.tensor([0], dtype=torch.int32, device=device)
+            mask_types = torch.tensor([0], dtype=torch.int32, device=device)
 
             o, meta = flex_flash_attn_func(
                 q=q,
@@ -2713,14 +2711,14 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
                 v=v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
             )
             o.backward(do)
 
             self.assert_close_to_torch_ref(
                 q_ranges=AttnRanges.from_ranges([[0, S_q]]),
                 k_ranges=AttnRanges.from_ranges([[0, S_k]]),
-                attn_type_map=[0],
+                mask_types=[0],
                 total_seqlen_q=S_q,
                 total_seqlen_k=S_k,
                 total_q=q,
@@ -2778,7 +2776,7 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
 
             q_ranges = torch.tensor([[0, S_q]], dtype=torch.int32, device=device)
             k_ranges = torch.tensor([[0, S_k]], dtype=torch.int32, device=device)
-            attn_type_map = torch.tensor([1], dtype=torch.int32, device=device)
+            mask_types = torch.tensor([1], dtype=torch.int32, device=device)
 
             o, meta = flex_flash_attn_func(
                 q=q,
@@ -2786,14 +2784,14 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
                 v=v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
             )
             o.backward(do)
 
             self.assert_close_to_torch_ref(
                 q_ranges=AttnRanges.from_ranges([[0, S_q]]),
                 k_ranges=AttnRanges.from_ranges([[0, S_k]]),
-                attn_type_map=[1],
+                mask_types=[1],
                 total_seqlen_q=S_q,
                 total_seqlen_k=S_k,
                 total_q=q,
@@ -2922,7 +2920,7 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
 
             q_ranges = torch.tensor([[0, S_q]], dtype=torch.int32, device=device)
             k_ranges = torch.tensor([[0, S_k]], dtype=torch.int32, device=device)
-            attn_type_map = torch.tensor([1], dtype=torch.int32, device=device)
+            mask_types = torch.tensor([1], dtype=torch.int32, device=device)
 
             o, meta = flex_flash_attn_func(
                 q=q,
@@ -2930,14 +2928,14 @@ class TestFlexFlashAttnSimple(unittest.TestCase):
                 v=v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
             )
             o.backward(do)
 
             self.assert_close_to_torch_ref(
                 q_ranges=AttnRanges.from_ranges([[0, S_q]]),
                 k_ranges=AttnRanges.from_ranges([[0, S_k]]),
-                attn_type_map=[1],
+                mask_types=[1],
                 total_seqlen_q=S_q,
                 total_seqlen_k=S_k,
                 total_q=q,

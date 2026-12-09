@@ -15,6 +15,7 @@
 import logging
 import os
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from typing import Any, Literal
 
@@ -24,9 +25,10 @@ import torch
 from magi_attention.common.jit import env as jit_env
 from magi_attention.common.jit.core import JitSpec, gen_jit_spec
 from magi_attention.common.jit.utils import write_if_different
+from magi_attention.env.build import is_no_build_cache
+from magi_attention.utils.arch import get_dev_cap_num
 
 logger = logging.getLogger(__name__)
-
 
 _DTYPE_TO_CUTLASS = {
     torch.float16: "cutlass::half_t",
@@ -34,7 +36,7 @@ _DTYPE_TO_CUTLASS = {
     torch.float32: "float",
 }
 
-from magi_attention.env.build import is_no_build_cache  # noqa: E402
+_PYTHON_EXTENSION_NAME_LIMIT = 200
 
 no_build_cache = is_no_build_cache()
 
@@ -165,7 +167,7 @@ def get_ffa_uri(
     direction: str,
     head_dim: int,
     compute_dtype: torch.dtype,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype | None,
     softcap: bool,
     disable_atomic_reduction: bool,
     disable_dq_atomic_reduction: bool,
@@ -188,9 +190,11 @@ def get_ffa_uri(
     def _dtype_name(dt: torch.dtype) -> str:
         return str(dt).split(".")[-1]
 
+    # Every native backward binary accepts an optional dLSE tensor.
     return (
         f"flex_flash_attn_sm_{arch_sm_num}_"
         f"{direction}_"
+        f"{'dlse_' if direction == 'bwd' else ''}"
         f"{head_dim}hd_"
         f"compute_{_dtype_name(compute_dtype)}"
         f"{f'_out_{_dtype_name(output_dtype)}' if output_dtype is not None else ''}"
@@ -638,6 +642,15 @@ def get_ffa_jit_spec(
         _can_tma = _outer_needs_reduction and not _is_partial_tile
         extra_template_args["outer_store_mode"] = "0" if _can_tma else "1"
 
+    # CPython's loader uses only the first 200 bytes of the module name
+    # when looking up PyInit_*. Hash the full URI to retain every specialization.
+    if len(uri) > _PYTHON_EXTENSION_NAME_LIMIT:
+        digest = sha256(uri.encode()).hexdigest()[:32]
+        prefix_length = _PYTHON_EXTENSION_NAME_LIMIT - len(digest) - 1
+        short_uri = f"{uri[:prefix_length]}_{digest}"
+        logger.info("Using shorter FFA module name %s for %s", short_uri, uri)
+        uri = short_uri
+
     gen_directory = jit_env.MAGI_ATTENTION_GEN_SRC_DIR / uri
     gen_directory.mkdir(parents=True, exist_ok=True)
     logger.info("Generated source directory: %s", gen_directory)
@@ -740,7 +753,8 @@ def get_ffa_jit_spec(
     )
 
     def extra_objects_cb():
-        common_uri = f"{head_dim}hd_common"
+        # Shared objects include the dLSE-aware backward preprocessor.
+        common_uri = f"{head_dim}hd_common_dlse"
         common_spec = gen_jit_spec(
             name=common_uri,
             sources=[str(x) for x in common_sources],
@@ -797,7 +811,7 @@ def get_ffa_jit_mod(
     direction: Literal["fwd", "bwd"],
     head_dim: int,
     compute_dtype: torch.dtype,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype | None,
     softcap: bool,
     disable_atomic_reduction: bool,
     disable_dq_atomic_reduction: bool,
@@ -819,7 +833,7 @@ def get_ffa_jit_mod(
     _env_snapshot: tuple[tuple[str, str | None], ...] = (),
 ) -> Any:
     assert torch.cuda.is_available(), "CUDA is not available"
-    arch = torch.cuda.get_device_capability()
+    arch = divmod(get_dev_cap_num(None), 10)
     check_cuda_compute_capability(arch)
 
     logger.info(

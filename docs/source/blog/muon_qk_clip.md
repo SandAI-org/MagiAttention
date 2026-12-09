@@ -41,7 +41,7 @@ See more details about JIT compilation in `FFA` in the separate [blog post](./ji
       v,
       q_ranges,
       k_ranges,
-      attn_type_map,
+      mask_types,
       return_max_logits=True
   )
 

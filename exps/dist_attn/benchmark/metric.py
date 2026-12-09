@@ -381,7 +381,7 @@ class MetricDataCalculator:
 
             for attn_arg in iter_attn_arg:
                 attn_mask_type = list(
-                    map(AttnMaskType.from_int_type, attn_arg.attn_type_map)
+                    map(AttnMaskType.from_int_type, attn_arg.mask_types)
                 )
 
                 if len(attn_arg.q_ranges) > 0:

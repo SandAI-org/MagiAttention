@@ -44,6 +44,7 @@ Known limitations:
   - Q/K/V are packed in (b, s, h) order to match index_sparse_indices view layout
 """
 
+import math
 import unittest
 from typing import Any
 
@@ -52,9 +53,15 @@ import torch.nn.functional as F
 from einops import rearrange
 from torch.testing._internal.common_utils import run_tests
 
+from magi_attention.common.enum import FFABackend
 from magi_attention.functional import flex_flash_attn_func
-from magi_attention.testing import parameterize
+from magi_attention.functional.flex_flash_attn import _flex_flash_attn_backward
+from magi_attention.testing import assert_close, assert_equal, parameterize
 from magi_attention.testing.dist_common import DistTestBase, with_run_in_mp
+from magi_attention.testing.index_sparse import (
+    index_sparse_ref_bwd,
+    index_sparse_ref_fwd,
+)
 from magi_attention.testing.precompile import add_ffa_spec
 from magi_attention.testing.sparse import (
     DEFAULT_BWD_DQ_ATOL,
@@ -78,9 +85,9 @@ from magi_attention.utils.sparse_utils import (
     get_sdpa_mask_from_index_sparse_indices,
 )
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # Helpers
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 _build_index_sparse_indices = build_index_sparse_indices
@@ -284,9 +291,9 @@ def _run_index_sparse_config(device, cfg: dict[str, Any]):
             raise AssertionError("\n".join(det_errs))
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # View-trick helpers
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 def _build_block_shared_indices(B, S, NHK, topk, qbs, device):
@@ -396,9 +403,9 @@ def _run_view_trick(
     return o_out
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # TestIndexSparseViewTrick — view-trick correctness tests
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 @unittest.skipUnless(is_hopper(), "requires Hopper")
@@ -501,9 +508,9 @@ class TestIndexSparseViewTrick(unittest.TestCase):
         assert diff < 0.02, f"MHA 32h permute: max_diff={diff:.6f} >= 0.02"
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # TestIndexSparseSweep — unified CI sweep
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 @unittest.skipUnless(is_hopper(), "requires Hopper")
@@ -588,9 +595,9 @@ class TestIndexSparseSweep(DistTestBase):
         _run_index_sparse_config(self.device, config)
 
 
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 # TestIndexSparseComprehensiveSweep — comprehensive coverage (CI)
-# ═══════════════════════════════════════════════════════════
+# ---------------------------------------------------------------------------
 
 
 @unittest.skipUnless(is_hopper(), "requires Hopper")
@@ -852,6 +859,110 @@ class TestIndexSparseComprehensiveSweep(DistTestBase):
             inner_store_mode,
             swap_bwd_qk_loop=True,
         )
+
+
+class TestIndexSparseReference(unittest.TestCase):
+    @unittest.skipUnless(is_hopper(), "requires Hopper native IndexSparse")
+    def test_loopk_overwrites_empty_dq_with_final_stats(self) -> None:
+        rng = torch.Generator(device="cuda").manual_seed(71)
+        q = torch.randn(2, 128, 128, device="cuda", dtype=torch.bfloat16, generator=rng)
+        k = torch.randn(128, 1, 128, device=q.device, dtype=q.dtype, generator=rng)
+        v = torch.randn(128, 1, 128, device=q.device, dtype=q.dtype, generator=rng)
+        dout = torch.randn(q.shape, device=q.device, dtype=q.dtype, generator=rng)
+        scale = 128**-0.5
+        scores = torch.einsum("qhd,kd->qhk", q.float(), k[:, 0].float()) * scale
+        lse = scores.logsumexp(-1)
+        out = torch.einsum("qhk,kd->qhd", scores.softmax(-1), v[:, 0].float()).to(
+            q.dtype
+        )
+        indices = (
+            torch.arange(128, device=q.device, dtype=torch.int32)
+            .expand(2, 1, 128)
+            .clone()
+        )
+        indices[0].fill_(-1)
+        expected = index_sparse_ref_bwd(q, k, v, out, lse, dout, indices)
+
+        grads = _flex_flash_attn_backward(
+            dout,
+            q,
+            k,
+            v,
+            sink=None,
+            sink_layout="sh",
+            out=out,
+            lse=lse,
+            dq=torch.full_like(q, 7),
+            dq_type=q.dtype,
+            dk_type=torch.float32,
+            dv_type=torch.float32,
+            pack_gqa=True,
+            index_sparse=True,
+            index_sparse_indices=indices,
+            inner_indices_cnt=128,
+            bwd_inner_loop_k=True,
+            disable_bwd_dq_atomic_reduction=True,
+            ffa_backend=FFABackend.CUTLASS,
+        )[:3]
+        assert_equal(grads[0][0], torch.zeros_like(q[0]), test_case="empty LoopK dQ")
+        for grad_name, actual, ref in zip(
+            ("dQ", "dK", "dV"), grads, expected, strict=True
+        ):
+            assert_close(
+                actual.float(), ref, atol=0.02, rtol=0.025, test_case=grad_name
+            )
+
+    def test_partial_blocks_and_invalid_indices(self) -> None:
+        q = torch.zeros(5, 4, 4)
+        k = torch.zeros(7, 2, 4)
+        v = torch.arange(42, dtype=torch.float32).reshape(7, 2, 3)
+        indices = torch.tensor(
+            [[[0, 0], [-1, 8]], [[3, 8], [1, -1]], [[-1, 7], [-1, 7]]]
+        )
+        out, lse = index_sparse_ref_fwd(
+            q, k, v, indices, q_block_size=2, sparse_k_block_size=2, chunk_tokens=3
+        )
+
+        expected = torch.zeros(5, 4, 3)
+        expected[:2, :2] = v[:2, 0].mean(0)
+        expected[2:4, :2] = v[6, 0]
+        expected[2:4, 2:] = v[2:4, 1].mean(0)
+        expected_lse = torch.full((5, 4), float("-inf"))
+        expected_lse[:2, :2] = math.log(4)
+        expected_lse[2:4, :2] = 0
+        expected_lse[2:4, 2:] = math.log(2)
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(lse, expected_lse)
+
+    def test_backward_uses_final_attention_statistics(self) -> None:
+        generator = torch.Generator().manual_seed(3)
+        q = torch.randn(5, 4, 4, generator=generator, requires_grad=True)
+        k = torch.randn(7, 2, 4, generator=generator, requires_grad=True)
+        v = torch.randn(7, 2, 3, generator=generator, requires_grad=True)
+        first = torch.tensor([[[0, 0], [1, -1]], [[1, 3], [0, -1]], [[2, -1], [0, 0]]])
+        second = torch.tensor([[[2], [0]], [[0], [2]], [[1], [-1]]])
+        layout = dict(q_block_size=2, sparse_k_block_size=2, chunk_tokens=3)
+        out, lse = index_sparse_ref_fwd(
+            q, k, v, torch.cat((first, second), dim=-1), **layout
+        )
+        dout = torch.randn(out.shape, generator=generator)
+        expected = torch.autograd.grad(out, (q, k, v), dout)
+
+        partials = [
+            index_sparse_ref_bwd(
+                q=q,
+                k=k,
+                v=v,
+                out=out,
+                lse=lse,
+                dout=dout,
+                index_sparse_indices=indices,
+                **layout,
+            )
+            for indices in (first, second)
+        ]
+        for left, right, grad in zip(*partials, expected, strict=True):
+            torch.testing.assert_close(left + right, grad)
 
 
 if __name__ == "__main__":

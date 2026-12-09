@@ -15,12 +15,15 @@
 import math
 import unittest
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from einops import rearrange
 from torch.testing._internal.common_utils import TestCase, run_tests
 
-from magi_attention.kernel.cutedsl import MT_MAP, flex_flash_attn_func
+from magi_attention.common.enum import FFABackend
+from magi_attention.functional import flex_flash_attn_func as _ffa_func
+from magi_attention.kernel.cutedsl import MT_MAP
 from magi_attention.kernel.cutedsl.ffa_bwd_dsink import DSINK_TILE_M, bwd_dsink
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
@@ -32,14 +35,12 @@ from magi_attention.testing.cutedsl_utils import (
     DSINK_RTOL,
     GQA_HD128,
     MHA_HD128,
-    SM100_FAMILY_REQUIRED,
     AttnTensors,
     CuteDSLDistTestBase,
     HeadConfig,
     Ranges,
     assert_close_to_torch_ref,
     dsink_reference,
-    is_sm100_family,
     make_qkv,
     ranges_from_lengths,
     seed_test_case,
@@ -48,6 +49,9 @@ from magi_attention.testing.cutedsl_utils import (
 )
 from magi_attention.testing.dist_common import with_run_in_mp
 from magi_attention.testing.precision import assert_close, assert_equal
+from magi_attention.utils.arch import is_blackwell
+
+flex_flash_attn_func = partial(_ffa_func, ffa_backend=FFABackend.CUTEDSL)
 
 DTYPE = torch.bfloat16
 NUM_SINKS = 9
@@ -111,7 +115,7 @@ def make_sink(num_sinks: int, num_heads: int, device: int | str) -> torch.Tensor
     return torch.randn(num_sinks, num_heads, device=device, requires_grad=True)
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestSinkFwdBwd(CuteDSLDistTestBase):
     @with_run_in_mp
     @parameterize("case", DENSE_SINK_CASES)
@@ -157,7 +161,7 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
             ),
             q_ranges=ranges_from_lengths([DENSE_SEQLEN] * DENSE_BATCH_SIZE),
             k_ranges=ranges_from_lengths([DENSE_SEQLEN] * DENSE_BATCH_SIZE),
-            attn_type_map=[mask_type] * DENSE_BATCH_SIZE,
+            mask_types=[mask_type] * DENSE_BATCH_SIZE,
             test_case=test_case,
         )
 
@@ -209,12 +213,12 @@ class TestSinkFwdBwd(CuteDSLDistTestBase):
             actual=AttnTensors(out=out, dq=dq, dk=dk, dv=dv),
             q_ranges=geometry.q_ranges,
             k_ranges=geometry.k_ranges,
-            attn_type_map=[MT_MAP.full] * len(geometry.q_ranges),
+            mask_types=[MT_MAP.full] * len(geometry.q_ranges),
             test_case=test_case,
         )
 
 
-@unittest.skipUnless(is_sm100_family(), SM100_FAMILY_REQUIRED)
+@unittest.skipUnless(is_blackwell(), "requires Blackwell")
 class TestSinkFolding(TestCase):
     """The atomic-merge forward folds the sink into caller-owned O/LSE."""
 

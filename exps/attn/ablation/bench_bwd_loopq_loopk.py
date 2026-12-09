@@ -116,7 +116,7 @@ def bwd_loop_benchmark(seqlen, method):
 
             q_ranges = torch.tensor([[0, sq]], dtype=torch.int32, device=device)
             k_ranges = torch.tensor([[0, sk]], dtype=torch.int32, device=device)
-            attn_type_map = torch.tensor(
+            mask_types = torch.tensor(
                 [1 if causal else 0], dtype=torch.int32, device=device
             )
 
@@ -126,7 +126,7 @@ def bwd_loop_benchmark(seqlen, method):
                 v,
                 q_ranges=q_ranges,
                 k_ranges=k_ranges,
-                attn_type_map=attn_type_map,
+                mask_types=mask_types,
                 swap_bwd_qk_loop=swap,
             )
             do = torch.randn_like(o)

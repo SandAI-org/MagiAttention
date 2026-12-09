@@ -57,7 +57,7 @@ struct DenseBlockMeta {
 
   int2 const* const q_ranges;
   int2 const* const k_ranges;
-  int const* const attn_type_map;
+  int const* const mask_types;
 
   template <typename ParamsT, typename BlockCoordT, typename SharedStorage>
   CUTLASS_DEVICE DenseBlockMeta(ParamsT const& params, BlockCoordT const& block_coord, SharedStorage& shared_storage, int thread_idx = 0)
@@ -69,7 +69,7 @@ struct DenseBlockMeta {
         bidh_kv(!FlattenGQA ? params.qhead_per_khead_divmod.divide(bidh) : bidh),
         q_ranges(params.q_ranges),
         k_ranges(params.k_ranges),
-        attn_type_map(params.attn_type_map) {
+        mask_types(params.mask_types) {
     bidb = [&]() {
       if constexpr (RangeMerge) {
         return load_and_broadcast<1>(&params.cu_batches[get<2>(block_coord)]);
@@ -94,7 +94,7 @@ struct DenseBlockMeta {
 
   CUTLASS_DEVICE
   void update_attn_and_bounds() {
-    attn_type = static_cast<flash::AttnType>(attn_type_map ? load_and_broadcast<1>(&attn_type_map[bidb]) : 0);
+    attn_type = static_cast<flash::AttnType>(mask_types ? load_and_broadcast<1>(&mask_types[bidb]) : 0);
     auto [min_, max_] = InnerLoopQ ? BlockMN_t::get_m_block_min_max(seqlen_info, outer_tile_idx, bidb, attn_type)
                                    : BlockMN_t::get_n_block_min_max(seqlen_info, outer_tile_idx, bidb, attn_type);
     inner_block_min = min_;
@@ -189,7 +189,7 @@ struct BlockSparseBlockMeta {
 
   int2 const* const q_ranges;
   int2 const* const k_ranges;
-  int const* const attn_type_map;
+  int const* const mask_types;
 
   // Producer-only traversal state: ONLY the anchor cursor (one (range, inner) pair
   // per thread) lives in registers. Per-row token indices are written straight into
@@ -228,7 +228,7 @@ struct BlockSparseBlockMeta {
         bidh_kv(!PackGQA ? params.qhead_per_khead_divmod.divide(bidh) : bidh),
         q_ranges(params.q_ranges),
         k_ranges(params.k_ranges),
-        attn_type_map(params.attn_type_map) {
+        mask_types(params.mask_types) {
     bidb = [&]() {
       if constexpr (RangeMerge) {
         return params.cu_batches[get<2>(block_coord)];
@@ -262,7 +262,7 @@ struct BlockSparseBlockMeta {
 
       if (!is_finish()) {
         seqlen_info = flash::SeqlenInfo{bidb, q_ranges, k_ranges};
-        attn_type = static_cast<flash::AttnType>(attn_type_map ? attn_type_map[bidb] : 0);
+        attn_type = static_cast<flash::AttnType>(mask_types ? mask_types[bidb] : 0);
 
         // Position the anchor at this group's first row of the first tile.
         // MaxToMin: anchor = HIGH end of the group's rows; MinToMax: LOW end.
@@ -280,7 +280,7 @@ struct BlockSparseBlockMeta {
     } else {
       if (!is_finish()) {
         seqlen_info = flash::SeqlenInfo{bidb, q_ranges, k_ranges};
-        attn_type = static_cast<flash::AttnType>(attn_type_map ? attn_type_map[bidb] : 0);
+        attn_type = static_cast<flash::AttnType>(mask_types ? mask_types[bidb] : 0);
       }
     }
   }

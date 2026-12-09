@@ -24,7 +24,7 @@ from magi_attention.common import AttnRanges
 from magi_attention.kernel.cutedsl.cache_utils import JITCache
 from magi_attention.kernel.cutedsl.ffa_bwd_sm100 import FFABwdSm100
 from magi_attention.kernel.cutedsl.ffa_fwd_sm100 import FFAFwdSm100
-from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP, get_device_arch
+from magi_attention.kernel.cutedsl.ffa_utils import MT_MAP
 from magi_attention.kernel.cutedsl.flex_flash_attn import (
     _flex_flash_attn_bwd,
     _flex_flash_attn_fwd,
@@ -46,18 +46,6 @@ from magi_attention.utils import make_attn_mask_from_ffa_args
 from magi_attention.utils.general import set_random_seed, str2seed
 
 Ranges = list[list[int]]
-
-# Major arches whose kernels consume q/k ranges natively: overlapping q ranges
-# (atomic O merge), per-range mask types, RangeMerge, sink, non-input out dtype.
-SM100_FAMILY_MAJOR_ARCHS = (10, 11)
-SM100_FAMILY_REQUIRED = "requires the SM100/SM110 CuTeDSL kernels"
-
-
-def is_sm100_family() -> bool:
-    return (
-        torch.cuda.is_available() and get_device_arch()[1] in SM100_FAMILY_MAJOR_ARCHS
-    )
-
 
 # A cold run JIT-compiles every kernel variant of the sweep.
 DIST_TEST_TIMEOUT_SECONDS = 3600
@@ -177,15 +165,15 @@ def to_ranges_tensor(ranges: Ranges, device: int | str) -> torch.Tensor:
     return torch.tensor(ranges, dtype=torch.int32, device=device)
 
 
-def mask_types_arg(attn_type_map: list[int], device: int | str) -> int | torch.Tensor:
+def mask_types_arg(mask_types: list[int], device: int | str) -> int | torch.Tensor:
     """Pass full/causal shared by every range as the scalar of the statically
     specialized kernels, anything else as the per-range ``int32[R]`` tensor."""
-    first = attn_type_map[0]
+    first = mask_types[0]
     if first in (MT_MAP.full, MT_MAP.causal) and all(
-        mask_type == first for mask_type in attn_type_map
+        mask_type == first for mask_type in mask_types
     ):
         return first
-    return torch.tensor(attn_type_map, dtype=torch.int32, device=device)
+    return torch.tensor(mask_types, dtype=torch.int32, device=device)
 
 
 def cycle_mask_types(pattern: Sequence[int], num_ranges: int) -> list[int]:
@@ -297,7 +285,7 @@ def assert_close_to_torch_ref(
     actual: AttnTensors,
     q_ranges: Ranges,
     k_ranges: Ranges,
-    attn_type_map: list[int],
+    mask_types: list[int],
     test_case: str,
     sink: torch.Tensor | None = None,
     softcap: float = 0.0,
@@ -306,13 +294,13 @@ def assert_close_to_torch_ref(
     """Compare a call against fp64 and input-dtype torch references.
 
     All tensors use the packed thd layout; ``q_ranges``/``k_ranges`` and
-    ``attn_type_map`` describe the mask in FFA form. ``softcap`` and
+    ``mask_types`` describe the mask in FFA form. ``softcap`` and
     ``softmax_scale`` take the meaning of the kernel arguments.
     """
     mask = make_attn_mask_from_ffa_args(
         q_ranges=AttnRanges.from_ranges(q_ranges),
         k_ranges=AttnRanges.from_ranges(k_ranges),
-        attn_type_map=attn_type_map,
+        mask_types=mask_types,
         total_seqlen_q=q.shape[0],
         total_seqlen_k=k.shape[0],
         device=q.device,
@@ -344,20 +332,20 @@ def torch_reference_out_lse(
     q_ranges: Ranges,
     k_ranges: Ranges,
     sink: torch.Tensor | None = None,
-    attn_type_map: list[int] | None = None,
+    mask_types: list[int] | None = None,
     softcap: float = 0.0,
     softmax_scale: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """fp64-computed fp32 ``(out, lse)``, thd layout.
 
-    ``attn_type_map`` defaults to a full mask for every relation. Rows without
+    ``mask_types`` defaults to a full mask for every relation. Rows without
     any key get ``out = 0`` and the sink-only (or ``-inf``) LSE.
     """
     mask = make_attn_mask_from_ffa_args(
         q_ranges=AttnRanges.from_ranges(q_ranges),
         k_ranges=AttnRanges.from_ranges(k_ranges),
-        attn_type_map=(
-            [MT_MAP.full] * len(q_ranges) if attn_type_map is None else attn_type_map
+        mask_types=(
+            [MT_MAP.full] * len(q_ranges) if mask_types is None else mask_types
         ),
         total_seqlen_q=q.shape[0],
         total_seqlen_k=k.shape[0],

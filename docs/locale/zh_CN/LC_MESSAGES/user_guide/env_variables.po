@@ -239,8 +239,8 @@ msgid "Set this env variable to choose the attn kernel backend. Valid values are
 msgstr "设置此环境变量以选择注意力内核后端。有效值为："
 
 #: ../../source/user_guide/env_variables.md:89
-msgid "`ffa`: flex-flash-attention (default, high-performance persistent kernel)."
-msgstr "`ffa`：flex-flash-attention（默认，高性能持久化内核）。"
+msgid "`ffa`: native Flex Flash Attention, with the implementation selected for the device."
+msgstr "`ffa`：原生 Flex Flash Attention，按设备选择具体实现。"
 
 #: ../../source/user_guide/env_variables.md:90
 msgid ""
@@ -258,14 +258,17 @@ msgstr "`sdpa_ol`：在线（分块）SDPA 实现（用于测试，显存占用�
 msgid "`fa4`: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs)."
 msgstr "`fa4`：Flash-Attention 4 monkey patch（Blackwell GPU 的临时方案）。"
 
-#: ../../source/user_guide/env_variables.md:95
-msgid ""
-"This supersedes the legacy `MAGI_ATTENTION_SDPA_BACKEND=1` and "
-"`MAGI_ATTENTION_FA4_BACKEND=1` toggles, which are still supported but "
-"must NOT be set together with `MAGI_ATTENTION_KERNEL_BACKEND`."
-msgstr ""
-"此变量取代了旧的 `MAGI_ATTENTION_SDPA_BACKEND=1` 和 `MAGI_ATTENTION_FA4_BACKEND=1`"
-" 开关，后者仍受支持，但不得与 `MAGI_ATTENTION_KERNEL_BACKEND` 同时设置。"
+msgid "**MAGI_ATTENTION_FFA_BACKEND**"
+msgstr "**MAGI_ATTENTION_FFA_BACKEND**"
+
+msgid "**Defaults to:** `auto`"
+msgstr "**默认值：** `auto`"
+
+msgid "**Used by:** native FFA, including its local and distributed entry points."
+msgstr "**使用方：** 原生 FFA 的单卡和分布式入口。"
+
+msgid "`auto` selects CUTLASS on SM90 and CuTeDSL on SM100, SM103 and SM110. Use `cutlass` or `cutedsl` to select a specific implementation. `triton` supports packed indexed attention only. An explicit implementation must support the device and the requested layout."
+msgstr "`auto` 在 SM90 上选择 CUTLASS，在 SM100、SM103 和 SM110 上选择 CuTeDSL。可用 `cutlass` 或 `cutedsl` 显式指定实现。`triton` 仅支持 packed indexed attention。显式指定的实现须支持当前设备及所请求的布局。"
 
 #: ../../source/user_guide/env_variables.md:99
 msgid "**MAGI_ATTENTION_PRECISION**"
@@ -559,28 +562,6 @@ msgstr ""
 msgid "Skip dV MMA"
 msgstr ""
 
-#: ../../source/user_guide/env_variables.md:197
-msgid "**MAGI_ATTENTION_FA4_BACKEND**"
-msgstr "**MAGI_ATTENTION_FA4_BACKEND**"
-
-#: ../../source/user_guide/env_variables.md:202
-msgid ""
-"Toggle this env variable to `1` to switch the attn kernel backend from "
-"`FFA` to `FFA_FA4`, a monkey patch version of Flash-Attention 4, to "
-"temporarily support arbitrary mask on Blackwell GPUs."
-msgstr ""
-"将此环境变量设为 ``1`` 以将注意力内核后端从 `FFA` 切换到 `FFA_FA4`——Flash-Attention 4 的 monkey"
-" patch 版本，以临时支持 Blackwell GPU 上的任意掩码。"
-
-#: ../../source/user_guide/env_variables.md:205
-msgid ""
-"This is a legacy toggle kept for backward compatibility; prefer "
-"`MAGI_ATTENTION_KERNEL_BACKEND=fa4`. This is for now a workaround "
-"solution might be removed or updated in the future."
-msgstr ""
-"这是为向后兼容保留的旧开关；推荐使用 "
-"`MAGI_ATTENTION_KERNEL_BACKEND=fa4`。这目前是一个临时解决方案，未来可能会被移除或更新。"
-
 #: ../../source/user_guide/env_variables.md:209
 msgid "**MAGI_ATTENTION_NATIVE_GRPCOLL**"
 msgstr "**MAGI_ATTENTION_NATIVE_GRPCOLL**"
@@ -857,25 +838,6 @@ msgid ""
 "This is only supposed to be used for testing or debugging, since the "
 "extra sanity-check overhead might be non-negligible."
 msgstr "此功能仅用于测试或调试，因为额外的健全性检查开销可能不容忽视。"
-
-#: ../../source/user_guide/env_variables.md:354
-msgid "**MAGI_ATTENTION_SDPA_BACKEND**"
-msgstr "**MAGI_ATTENTION_SDPA_BACKEND**"
-
-#: ../../source/user_guide/env_variables.md:359
-msgid ""
-"Toggle this env variable to `1` can switch the attn kernel backend from "
-"ffa to sdpa-math, to support higher precision like `fp32` or `fp64`."
-msgstr "将此环境变量设为 `1` 可将注意力内核后端从 ffa 切换到 sdpa-math，以支持更高精度（如 `fp32` 或 `fp64`）。"
-
-#: ../../source/user_guide/env_variables.md:362
-msgid ""
-"This is a legacy toggle kept for backward compatibility; prefer "
-"`MAGI_ATTENTION_KERNEL_BACKEND=sdpa`. This is only supposed to be used "
-"for testing or debugging, since the performance is not acceptable."
-msgstr ""
-"这是为向后兼容保留的旧开关；推荐使用 "
-"`MAGI_ATTENTION_KERNEL_BACKEND=sdpa`。此功能仅用于测试或调试，因为其性能不可接受。"
 
 #: ../../source/user_guide/env_variables.md:366
 msgid "**MAGI_ATTENTION_DETERMINISTIC_MODE**"

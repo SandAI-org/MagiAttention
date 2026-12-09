@@ -12,45 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CuTe DSL Radix Select Top-K kernel.
-
-Unified implementation controlled by compile-time constants:
-  IS_BF16:      True  -> BF16 input, Int16 ordered, 2-round radix
-                False -> FP32 input, Int32 ordered, 4-round radix
-  IS_MULTI_CTA: True  -> Multi-CTA with two-level histogram reduction
-                False -> Single-CTA, data loaded once to SMEM
-
-Multi-CTA histogram reduction uses two levels:
-  Level 1 (intra-pair):  Cluster DSMEM (store_shared_remote + mbarrier)
-                          between 2 CTAs in one cluster pair
-  Level 2 (inter-pair):  GMEM atomicAdd across cluster pairs
-                          + GMEM barrier + read-back
-
-Cluster size is fixed at 2 (compile-time). ctas_per_group is runtime.
-Grid layout: [num_groups, ctas_per_group, 1], cluster=[1, 2, 1].
-
-Write-out is ordered: each thread owns a contiguous segment, a block-wide
-prefix scan (plus a cross-CTA prefix in the multi-CTA path) gives every
-selected element its slot.  Each row's indices come out ascending, and ties at
-the k-th value keep the lowest indices, so the result is deterministic.
-
-Supports: float32, float16, bfloat16 inputs on CUDA.
-
-Public API
-----------
-- ``cutedsl_topk(x, k, sorted=False, out_dtype=torch.int64)`` -> ``indices``
-"""
+"""Select the largest values of each row by radix and return their indices."""
 
 from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
 import torch
+from cuda.bindings import driver as cuda
 from cutlass import BFloat16, Boolean, Float32, Int16, Int32, Int64, const_expr
+from cutlass.cutlass_dsl import JitCompiledFunction
 from quack.compile_utils import make_fake_tensor
 from quack.utils import elem_pointer, store_shared_remote
 
 from magi_attention.utils import nvtx
+from magi_attention.utils.arch import get_num_sms
 
 from .cutedsl_utils import (
     VEC_BF16,
@@ -73,9 +49,9 @@ from .cutedsl_utils import (
 )
 from .dsl_compat import SmemAllocator
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Constants
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 RADIX = 256
 BLOCK_THREADS = 1024
@@ -110,13 +86,13 @@ SCAN_TOTAL = 2 * SCAN_WARPS
 SCAN_BASE = SCAN_TOTAL + 2
 
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Common radix routines
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 
 @cute.jit
-def _suffix_sum_from_reg(s_sfx: cute.Tensor, val: Int32, tidx: Int32):
+def _suffix_sum_from_reg(s_sfx: cute.Tensor, val: Int32, tidx: Int32) -> None:
     """Warp-shuffle suffix sum. Caller must supply val=s_hist[tidx] (already barrier-protected)."""
     NUM_WARPS = Int32(const_expr(RADIX // 32))  # 8
     lane = tidx & Int32(31)
@@ -167,7 +143,8 @@ def _find_bucket(
     pv: Int32,
     rk: Int32,
     sh: Int32,
-):
+) -> None:
+    """Choose the radix bucket containing the rank and advance the prefix."""
     if tidx == 0:
         s_fb[0] = Int32(0)
         s_fr[0] = rk
@@ -192,7 +169,9 @@ def _find_bucket(
 
 
 @cute.jit
-def _block_exclusive_scan2(s_scan: cute.Tensor, a: Int32, b: Int32, tidx: Int32):
+def _block_exclusive_scan2(
+    s_scan: cute.Tensor, a: Int32, b: Int32, tidx: Int32
+) -> tuple[Int32, Int32, Int32, Int32]:
     """Block-wide exclusive prefix sums of two per-thread Int32 values.
 
     Must be called by all BLOCK_THREADS threads.  Returns
@@ -246,7 +225,7 @@ def _inter_cta_barrier(
     barrier_phase: Int32,
     ctas_per_group_val: Int32,
     tidx: Int32,
-):
+) -> None:
     """Lightweight GMEM inter-CTA barrier across all CTAs in a group."""
     if tidx == 0:
         red_release(mState, arrival_off, Int32(1))
@@ -269,19 +248,20 @@ def _compute_smem_cap(is_bf16: bool) -> int:
     return avail // elem_bytes
 
 
-# ====================================================================
-# Unified RadixTopK kernel
-# ====================================================================
+# ---------------------------------------------------------------------------
+# Radix selection kernel
+# ---------------------------------------------------------------------------
 
 
 class RadixTopK:
-    """Unified Radix Top-K kernel with two-level histogram reduction.
+    """Select a pivot by radix and write qualifying indices in row order.
 
-    IS_BF16:      BF16 path (Int16 ordered, 2 rounds) vs FP32 (Int32, 4 rounds)
-    IS_MULTI_CTA: Multi-CTA (cluster=2 DSMEM + GMEM) vs single-CTA
+    Rows that fit in shared memory use one CTA. Longer rows reduce their
+    histograms within two-CTA clusters, then across clusters in global memory.
     """
 
-    def __init__(self, is_bf16: bool, is_multi_cta: bool):
+    def __init__(self, is_bf16: bool, is_multi_cta: bool) -> None:
+        """Set the radix width and shared-memory capacity for the launch."""
         self.IS_BF16 = is_bf16
         self.IS_MULTI_CTA = is_multi_cta
         self.NUM_ROUNDS = 2 if is_bf16 else 4
@@ -296,6 +276,7 @@ class RadixTopK:
 
     @cute.jit
     def _load_ordered(self, s_ordered: cute.Tensor, i: Int32) -> Int32:
+        """Load the unsigned radix bits as an Int32 register."""
         if const_expr(self.IS_BF16):
             return int16_zext_to_int32(s_ordered[i])
         else:
@@ -308,7 +289,7 @@ class RadixTopK:
         seg_start: Int32,
         seg_end: Int32,
         pivot: Int32,
-    ):
+    ) -> tuple[Int32, Int32]:
         """Count elements > pivot and == pivot in [seg_start, seg_end)."""
         cnt_gt = Int32(0)
         cnt_eq = Int32(0)
@@ -336,7 +317,7 @@ class RadixTopK:
         gt_before: Int32,
         eq_before: Int32,
         k_val: Int32,
-    ):
+    ) -> None:
         """Write selected indices of [seg_start, seg_end) in ascending order.
 
         gt_before / eq_before count the elements > / == pivot that precede the
@@ -373,10 +354,10 @@ class RadixTopK:
         ctas_per_group_val: Int32,
         num_groups_val: Int32,
         num_rows_val: Int32,
-        stream,
-    ):
+        stream: cuda.CUstream,
+    ) -> None:
+        """Launch the single-CTA or clustered kernel on the supplied stream."""
         if const_expr(self.IS_MULTI_CTA):
-            _total_ctas = num_groups_val * ctas_per_group_val  # noqa: F841
             self.kernel(
                 mInput,
                 mIndices,
@@ -421,7 +402,8 @@ class RadixTopK:
         ctas_per_group_val: Int32,
         num_groups_val: Int32,
         num_rows_val: Int32,
-    ):
+    ) -> None:
+        """Find each row's pivot and scatter the selected indices."""
         tidx = cute.arch.thread_idx()[0]
         n = mInput.shape[1]
 
@@ -844,14 +826,15 @@ class RadixTopK:
             )
 
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Compilation
-# ====================================================================
+# ---------------------------------------------------------------------------
 
-_compiled_cache: dict[tuple[bool, bool], object] = {}
+_compiled_cache: dict[tuple[bool, bool], JitCompiledFunction] = {}
 
 
-def _compile(is_bf16: bool, is_multi_cta: bool):
+def _compile(is_bf16: bool, is_multi_cta: bool) -> JitCompiledFunction:
+    """Compile or reuse the kernel for one dtype and launch layout."""
     key = (is_bf16, is_multi_cta)
     if key in _compiled_cache:
         return _compiled_cache[key]
@@ -895,23 +878,18 @@ def _compile(is_bf16: bool, is_multi_cta: bool):
     return compiled
 
 
-# ====================================================================
-# Python entry: cute_topk (internal)
-# ====================================================================
-
-
-def _get_num_sms() -> int:
-    return torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+# ---------------------------------------------------------------------------
+# Workspace and launch
+# ---------------------------------------------------------------------------
 
 
 # The kernel relies on gstate being all-zero at launch and resets it on exit,
 # so a buffer may only be reused by launches serialized on the same stream.
-_gstate_cache: dict[tuple, torch.Tensor] = {}
+_gstate_cache: dict[tuple[torch.device, int], torch.Tensor] = {}
 
 
 def _get_gstate(num_groups: int, device: torch.device) -> torch.Tensor:
+    """Get a stream-local reduction buffer sized for the CTA groups."""
     key = (device, torch.cuda.current_stream(device).cuda_stream)
     cached = _gstate_cache.get(key)
     if cached is not None and cached.shape[0] >= num_groups * GSTATE_SIZE:
@@ -925,6 +903,7 @@ _dummy_state_cache: dict[torch.device, torch.Tensor] = {}
 
 
 def _get_dummy_state(device: torch.device) -> torch.Tensor:
+    """Get the unused state argument for single-CTA launches."""
     cached = _dummy_state_cache.get(device)
     if cached is not None:
         return cached
@@ -933,37 +912,27 @@ def _get_dummy_state(device: torch.device) -> torch.Tensor:
     return t
 
 
-def _cute_topk_indices(
+def _radix_topk_indices(
     x: torch.Tensor,
     k: int,
-    sorted: bool = False,
-    out_dtype: torch.dtype = torch.int64,
+    *,
+    out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Low-level entry returning only indices (``out_dtype``, int64 by default).
-
-    Indices are ascending per row unless ``sorted`` reorders them by value.
-    """
+    """Launch radix selection on a contiguous matrix."""
     if out_dtype not in (torch.int32, torch.int64):
-        raise ValueError(f"Unsupported out_dtype: {out_dtype}")
+        raise ValueError(f"Unsupported out_dtype: {out_dtype!r}")
     if not x.is_cuda:
-        raise ValueError("cute_topk requires a CUDA tensor")
+        raise ValueError("radix_topk requires a CUDA tensor")
     if x.dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ValueError(f"Unsupported dtype: {x.dtype}")
+        raise ValueError(f"Unsupported dtype: {x.dtype!r}")
 
-    orig_shape = x.shape
-    orig_dtype = x.dtype
-    x2d = x.reshape(-1, orig_shape[-1])
-    batch_size, n = x2d.shape
+    batch_size, n = x.shape
     if k > n:
         raise ValueError(f"k ({k}) must be <= n ({n})")
 
     out_indices = torch.empty(batch_size, k, dtype=torch.int32, device=x.device)
-    is_bf16 = orig_dtype == torch.bfloat16
-
-    if is_bf16:
-        x_input = x2d.contiguous()
-    else:
-        x_input = x2d.float().contiguous()
+    is_bf16 = x.dtype == torch.bfloat16
+    x_input = x if is_bf16 else x.float()
 
     # The row loads are 16-byte vectors, so every row must start 16-byte
     # aligned.  -inf pads never get selected: k <= n and ties keep the lowest
@@ -994,7 +963,7 @@ def _cute_topk_indices(
         chunk_size = ((chunk_size + vec_elems - 1) // vec_elems) * vec_elems
         chunk_size = min(chunk_size, smem_cap)
 
-        num_sms = _get_num_sms()
+        num_sms = get_num_sms(x.device)
         num_groups = min(num_sms // ctas_per_group, batch_size)
         num_groups = max(num_groups, 1)
 
@@ -1027,43 +996,34 @@ def _cute_topk_indices(
             0,
         )
 
-    if sorted:
-        gathered_vals = torch.gather(
-            x.reshape(-1, orig_shape[-1]).float(), -1, out_indices.long()
-        )
-        _, sort_perm = gathered_vals.sort(dim=-1, descending=True)
-        out_indices = torch.gather(out_indices, -1, sort_perm)
-
-    out_shape = (*orig_shape[:-1], k)
-    return out_indices.to(out_dtype).reshape(out_shape)
+    return out_indices.to(out_dtype)
 
 
-# ====================================================================
+# ---------------------------------------------------------------------------
 # Public API
-# ====================================================================
+# ---------------------------------------------------------------------------
 
 
-def cutedsl_topk(
+def radix_topk(
     x: torch.Tensor,
     k: int,
     *,
     sorted: bool = False,
     out_dtype: torch.dtype = torch.int64,
 ) -> torch.Tensor:
-    """Return top-k **indices** along the last dimension.
+    """Return the top-k indices along the last dimension of a CUDA tensor.
 
-    Each row's indices are ascending; ties at the k-th value keep the lowest
-    indices, so the result is deterministic.  Value-sorted output is not
-    supported; pass ``sorted=False`` (the default).  ``out_dtype`` is
-    torch.int64 (default) or torch.int32.
+    Supports FP32, FP16, and BF16 inputs and INT32 or INT64 indices. Indices
+    ascend within each row, with ties favoring lower indices. Only
+    ``sorted=False`` is supported.
     """
     if sorted:
-        raise ValueError("cutedsl_topk does not support sorted=True")
+        raise ValueError("radix_topk does not support sorted=True")
 
     orig_shape = x.shape
     x2d = x.reshape(-1, orig_shape[-1]).contiguous()
-    with nvtx.record(f"DSA/cutedsl_topk rows={x2d.shape[0]} cols={x2d.shape[1]} k={k}"):
-        indices = _cute_topk_indices(x2d, k, sorted=False, out_dtype=out_dtype)
+    with nvtx.record(f"radix_topk rows={x2d.shape[0]} cols={x2d.shape[1]} k={k}"):
+        indices = _radix_topk_indices(x2d, k, out_dtype=out_dtype)
 
     out_shape = (*orig_shape[:-1], k)
     return indices.reshape(out_shape)

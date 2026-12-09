@@ -36,6 +36,7 @@ from bench_sparse_analysis._common import (
     _has_entry,
     _indices_to_ranges,
     _load_results,
+    _ncu_env,
     _out_dir,
     _results_path,
     _save_results,
@@ -141,7 +142,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                         )
                         flops_S = topk
@@ -171,7 +172,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=False,
                         )
                         flops_S = topk
@@ -195,7 +196,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                         )
                         flops_S = topk
@@ -214,7 +215,7 @@ def _phase5_bench(force=False, max_kvseqlen=None):
                         kw = dict(
                             q_ranges=q_ranges,
                             k_ranges=k_ranges,
-                            attn_type_map=atm,
+                            mask_types=atm,
                             pack_gqa=True,
                             block_sparse=True,
                             sparse_k_block_size=KBS,
@@ -466,11 +467,11 @@ def _phase5_ncu():
         ("bs_loopq", "block_sparse", "bwd_loopq"),
     ]
 
+    env = _ncu_env()
     script_template = """\
-import os, sys, torch
+import os
+import torch
 os.environ["CUDA_VISIBLE_DEVICES"] = "{GPU}"
-sys.path.insert(0, "/home/niubility2/cenzhiyao/MagiAttention")
-sys.path.insert(0, "/home/niubility2/cenzhiyao/MagiAttention/exps/attn/sparse")
 from bench_sparse_analysis._common import NHQ, NHK, HD, KBS, _build_idx_kbs128, _indices_to_ranges
 from magi_attention.functional import flex_flash_attn_func
 torch.manual_seed(42)
@@ -494,7 +495,7 @@ print("[DONE]")
 q_ranges = torch.tensor([[0, topk]], dtype=torch.int32, device=device)
 k_ranges = torch.tensor([[0, topk]], dtype=torch.int32, device=device)
 atm = torch.zeros(1, dtype=torch.int32, device=device)
-kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
+kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
 q = torch.randn(topk, NHQ, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 k = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 v = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)"""
@@ -507,7 +508,7 @@ q_r = torch.stack([q_starts, q_ends], dim=-1)
 k_r = torch.zeros(n_qblocks, 2, dtype=torch.int32, device=device)
 k_r[:, 1] = topk
 atm = torch.zeros(n_qblocks, dtype=torch.int32, device=device)
-kw = dict(q_ranges=q_r, k_ranges=k_r, attn_type_map=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
+kw = dict(q_ranges=q_r, k_ranges=k_r, mask_types=atm, pack_gqa=True, swap_bwd_qk_loop={SWAP_QK})
 q = torch.randn(topk, NHQ, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 k = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)
 v = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_grad=True)"""
@@ -515,7 +516,7 @@ v = torch.randn(topk, NHK, HD, dtype=torch.bfloat16, device=device, requires_gra
     setup_bs = """\
 indices = _build_idx_kbs128(S, topk, device)
 q_ranges, k_ranges, atm = _indices_to_ranges(indices, S)
-kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, attn_type_map=atm,
+kw = dict(q_ranges=q_ranges, k_ranges=k_ranges, mask_types=atm,
     pack_gqa=True, block_sparse=True, sparse_k_block_size=KBS, swap_bwd_qk_loop={SWAP_QK})"""
 
     setup_is = """\
@@ -561,7 +562,9 @@ kw = dict(index_sparse_indices=indices, pack_gqa=True, sparse_k_block_size=KBS, 
         ]
         print(f"  [{_ts()}] NCU {name}...", end=" ", flush=True)
         with open(csv_path, "w") as out_f:
-            subprocess.run(cmd, stdout=out_f, stderr=subprocess.STDOUT, timeout=1800)
+            subprocess.run(
+                cmd, stdout=out_f, stderr=subprocess.STDOUT, timeout=1800, env=env
+            )
         print("done", flush=True)
 
     print(f"\n[{_ts()}] Phase 5 NCU results in {out}/ncu_*.csv")

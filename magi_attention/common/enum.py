@@ -22,6 +22,8 @@ GroupReduceOp: TypeAlias = Literal["sum", "avg", "lse"]
 OutMaybeWithLSE: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 AttnSinkLayout: TypeAlias = Literal["sh", "shd", "ssh"]
+SinkGradReduceOp: TypeAlias = Literal["none", "sum", "avg"]
+IndexerKernelBackend: TypeAlias = Literal["auto", "cutedsl", "triton"]
 
 
 class AttnType(Enum):
@@ -145,7 +147,34 @@ class MagiAttentionKernelBackend(Enum):
     SDPA = "sdpa"
     SDPA_OL = "sdpa_ol"
     FA4 = "fa4"
+
+
+class FFABackend(Enum):
+    """Implementation of native Flex Flash Attention."""
+
     CUTEDSL = "cutedsl"
+    CUTLASS = "cutlass"
+    TRITON = "triton"
+
+    @property
+    def supports_out_lse_accumulation(self) -> bool:
+        return self is FFABackend.CUTLASS
+
+    @property
+    def supports_bwd_pack_factor(self) -> bool:
+        return self is FFABackend.CUTEDSL
+
+    @property
+    def requires_sorted_q_for_direct_store(self) -> bool:
+        return self is FFABackend.CUTEDSL
+
+    @property
+    def prefers_fused_dkv_buffer(self) -> bool:
+        return self is FFABackend.CUTLASS
+
+    @property
+    def uses_range_width_bounds(self) -> bool:
+        return self is FFABackend.CUTEDSL
 
 
 class MagiAttentionPrecision(Enum):

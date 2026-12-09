@@ -14,6 +14,7 @@
 
 # mypy: disable-error-code="union-attr,list-item"
 import warnings
+from functools import cached_property
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -26,19 +27,28 @@ from magi_attention import env
 from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common import AttnForwardMeta
-from magi_attention.common.enum import GrpCollBufferName, MagiAttentionKernelBackend
+from magi_attention.common.enum import (
+    FFABackend,
+    GrpCollBufferName,
+    MagiAttentionKernelBackend,
+    SinkGradReduceOp,
+)
 from magi_attention.meta.collection import CalcMeta, CommMeta
 from magi_attention.meta.collection.calc_meta import AttnArg
 from magi_attention.utils import is_same_process_group, nvtx
 from magi_attention.utils.dtype import max_fp_dtype
 
-from .cutedsl_ffa import cutedsl_bwd, cutedsl_fwd
 from .dist_attn_utils import create_kernel_barrier
 from .fa4 import fa4_bwd, fa4_fwd
 from .flex_flash_attn import _flex_flash_attn_backward, _flex_flash_attn_forward
 from .sdpa import sdpa_bwd, sdpa_fwd
 from .sdpa_online import sdpa_online_bwd, sdpa_online_fwd
-from .utils import calc_lse_sink_compiled, correct_attn_out_lse, sink_bwd_compiled
+from .utils import (
+    calc_lse_sink_compiled,
+    correct_attn_out_lse,
+    resolve_ffa_backend,
+    sink_bwd_compiled,
+)
 
 if TYPE_CHECKING:
     from magi_attention.magi_attn_ext import KernelBarrier
@@ -79,11 +89,14 @@ class DistAttnRuntime:
         calc_meta: CalcMeta,
         cp_group_gc: dist.ProcessGroup,
         cp_group_gr: dist.ProcessGroup,
+        *,
+        dsink_all_reduce_op: SinkGradReduceOp | None = None,
     ):
         self.comm_meta = comm_meta
         self.calc_meta = calc_meta
         self.cp_group_gc = cp_group_gc
         self.cp_group_gr = cp_group_gr
+        self._dsink_all_reduce_op = dsink_all_reduce_op
         self.overlap_degree = comm_meta.overlap_degree
         self.no_overlap = calc_meta.no_overlap
 
@@ -111,6 +124,7 @@ class DistAttnRuntime:
         self.fwd_out_lse_use_acc = (
             not self.enable_qo_comm
             and self.kernel_backend == MagiAttentionKernelBackend.FFA
+            and self.ffa_backend.supports_out_lse_accumulation
         )
 
         # NOTE: When enabling qo comm without native group collectives
@@ -147,11 +161,11 @@ class DistAttnRuntime:
             and (not self.use_native_grpcoll)
         )
 
-        # NOTE: only the FFA and CUTEDSL backends support accumulative buffer for dq
+        # NOTE: native FFA supports accumulating into the preceding stage's dQ
         # to avoid an additional explicit `add_`
-        self.bwd_dq_use_acc = not self.enable_qo_comm and self.kernel_backend in (
-            MagiAttentionKernelBackend.FFA,
-            MagiAttentionKernelBackend.CUTEDSL,
+        self.bwd_dq_use_acc = (
+            not self.enable_qo_comm
+            and self.kernel_backend == MagiAttentionKernelBackend.FFA
         )
 
         # NOTE: when neither using native grpcoll nor enabling bwd high precision reduce
@@ -967,9 +981,13 @@ class DistAttnRuntime:
             or env.comm.is_native_grpcoll_enable()
         )
 
-    @property
+    @cached_property
     def kernel_backend(self) -> MagiAttentionKernelBackend:
         return env.general.kernel_backend()
+
+    @cached_property
+    def ffa_backend(self) -> FFABackend:
+        return resolve_ffa_backend(None, layout="distributed")
 
     @property
     def use_native_grpcoll(self) -> bool:
@@ -1030,11 +1048,14 @@ class DistAttnRuntime:
 
     @property
     def dsink_reduce_op(self) -> ReduceOp | None:
+        op: str | None = self._dsink_all_reduce_op
+        if op is None:
+            op = env.comm.dsink_all_reduce_op()
         return {
             "none": None,
             "sum": ReduceOp.SUM,
             "avg": ReduceOp.AVG,
-        }[env.comm.dsink_all_reduce_op()]
+        }[op]
 
     @property
     def fwd_kernel_barrier_fetch_target(self) -> int:
@@ -1216,56 +1237,48 @@ class DistAttnRuntime:
                     sink_layout="sh",
                 )
                 meta = AttnForwardMeta(lse=partial_lse, max_logits=None)
-            case MagiAttentionKernelBackend.CUTEDSL:
-                partial_out, partial_lse, partial_max_logits = cutedsl_fwd(
-                    q=q,
-                    k=k,
-                    v=v,
-                    attn_arg=attn_arg,
-                    softmax_scale=softmax_scale,
-                    softcap=softcap,
-                    # NOTE: sink token needs to be applied only once
-                    # thus we only apply it at the host stage if not skipped
-                    sink=sink if is_host_stage else None,
-                    sm_margin=self.fwd_sm_margin,
-                    return_max_logits=return_max_logits,
-                    max_logits=max_logits_acc,  # directly reduce to max_logits_acc
-                )
-                meta = AttnForwardMeta(lse=partial_lse, max_logits=partial_max_logits)
             case MagiAttentionKernelBackend.FFA:
+                ffa_args = attn_arg.to_ffa_args(is_bwd=False)
+                if not ffa_args:
+                    raise RuntimeError("Cannot launch a skipped FFA forward stage")
+                ffa_backend = self.ffa_backend
+                direct_store = attn_arg.disable_fwd_atomic_reduction and out_acc is None
+                if ffa_backend.requires_sorted_q_for_direct_store:
+                    direct_store = (
+                        attn_arg.disable_fwd_atomic_reduction
+                        and attn_arg.fwd_args_q_sorted
+                    )
+                use_out_acc = ffa_backend.supports_out_lse_accumulation
+                use_range_bounds = ffa_backend.uses_range_width_bounds
                 partial_out, meta = _flex_flash_attn_forward(
                     q=q,
                     k=k,
                     v=v,
-                    # NOTE: sink token needs to be applied only once
-                    # thus we only apply it at the host stage if not skipped
                     sink=sink if is_host_stage else None,
-                    sink_layout="sh",
-                    out=out_acc,  # directly reduce to out_acc
-                    lse=lse_acc,  # directly reduce to lse_acc
-                    **attn_arg.to_ffa_args(is_bwd=False),
+                    # CUTLASS can accumulate into the preceding stage's output and LSE.
+                    out=out_acc if use_out_acc else None,
+                    lse=lse_acc if use_out_acc else None,
+                    **ffa_args,
                     softmax_scale=softmax_scale,
                     softcap=softcap,
-                    # NOTE: always use high-precision for the partial out,
-                    # to reduce the error caused by the out/lse correction
                     out_type=self.hp_dtype,
-                    # NOTE: when using accumulative buffer, we need to always enable atomic reduction
-                    # unless it is the first call when accumulative buffer is still None
-                    disable_fwd_atomic_reduction=(
-                        attn_arg.disable_fwd_atomic_reduction and out_acc is None
-                    ),
+                    disable_fwd_atomic_reduction=direct_store,
                     deterministic=self.deterministic,
                     sm_margin=self.fwd_sm_margin,
-                    # optional args below mainly for sparse attn
-                    ref_block_size=None,
-                    max_outer_range_width=None,
-                    range_merge=env.general.is_range_merge_enable(),
-                    swap_ab=False,
-                    pack_gqa=False,
-                    block_sparse=False,
-                    index_sparse=False,
+                    max_outer_range_width=(
+                        attn_arg.q_ranges.max_seqlen if use_range_bounds else None
+                    ),
+                    max_seqlen_k=attn_arg.k_ranges.max_seqlen
+                    if use_range_bounds
+                    else None,
+                    native_range_merge=env.general.is_range_merge_enable(),
+                    fill_uncovered_rows=(
+                        attn_arg.fwd_args_q_coverage_end != q.shape[0]
+                    ),
+                    pack_gqa=None,
                     return_max_logits=return_max_logits,
-                    max_logits=max_logits_acc,  # directly reduce to max_logits_acc
+                    max_logits=max_logits_acc if return_max_logits else None,
+                    ffa_backend=ffa_backend,
                 )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
@@ -1345,41 +1358,35 @@ class DistAttnRuntime:
                 partial_dkv = self._maybe_concat(
                     partial_dk, partial_dv, need_concat=self.concat_dkv
                 )
-            case MagiAttentionKernelBackend.CUTEDSL:
-                partial_dq, partial_dk, partial_dv, partial_dsink = cutedsl_bwd(
-                    do=do,
-                    q=q,
-                    k=k,
-                    v=v,
-                    o=o,
-                    lse=lse,
-                    attn_arg=attn_arg,
-                    softmax_scale=softmax_scale,
-                    softcap=softcap,
-                    dq_acc=dq_acc,  # directly reduce to dq_acc
-                    # NOTE: dsink should be computed only once
-                    # thus we only compute it at the host stage if not skipped
-                    sink=sink if is_host_stage else None,
-                    sm_margin=self.bwd_sm_margin,
-                )
-                partial_dkv = self._maybe_concat(
-                    partial_dk, partial_dv, need_concat=self.concat_dkv
-                )
             case MagiAttentionKernelBackend.FFA:
-                assert k.shape == v.shape, (
-                    "The fused dKV buffer requires symmetric K/V shapes, "
-                    f"but got {k.shape=} and {v.shape=}."
+                ffa_args = attn_arg.to_ffa_args(is_bwd=True)
+                if not ffa_args:
+                    raise RuntimeError("Cannot launch a skipped FFA backward stage")
+                ffa_backend = self.ffa_backend
+                use_fused_dkv = ffa_backend.prefers_fused_dkv_buffer
+                use_range_bounds = ffa_backend.uses_range_width_bounds
+                cat_gqa = env.general.is_cat_gqa_enable()
+                bwd_pack_factor = (
+                    env.general.bwd_pack_factor()
+                    if ffa_backend.supports_bwd_pack_factor
+                    else 1
                 )
-                dkv_shape = (k.shape[0] * 2, *k.shape[1:])
-                # init partial_dkv buffer
-                # NOTE: we initial partial dkv and chunk to dk, dv to avoid concat them back before return
-                # and we need to zero-initialize partial_dkv since it needs to be reduced
-                partial_dkv = torch.zeros(
-                    dkv_shape,
-                    dtype=self.hp_dtype,
-                    device=k.device,
-                )
-                partial_dk, partial_dv = self._maybe_chunk(partial_dkv, num_chunks=2)
+                grad_dtype = self.hp_dtype
+                partial_dk = partial_dv = None
+                if use_fused_dkv:
+                    assert k.shape == v.shape, (
+                        "The fused dKV buffer requires symmetric K/V shapes, "
+                        f"but got {k.shape=} and {v.shape=}."
+                    )
+                    # CUTLASS accumulates into views of a single dKV buffer.
+                    partial_dkv = torch.zeros(
+                        (k.shape[0] * 2, *k.shape[1:]),
+                        dtype=grad_dtype,
+                        device=k.device,
+                    )
+                    partial_dk, partial_dv = self._maybe_chunk(
+                        partial_dkv, num_chunks=2
+                    )
                 (
                     partial_dq,
                     partial_dk,
@@ -1390,33 +1397,51 @@ class DistAttnRuntime:
                     q=q,
                     k=k,
                     v=v,
-                    # NOTE: dsink should be computed only once
-                    # thus we only compute it at the host stage if not skipped
-                    sink=sink if is_host_stage else None,
-                    sink_layout="sh",
                     out=o,
                     lse=lse,
-                    dq=dq_acc,  # directly reduce to dq_acc
+                    dq=dq_acc,
                     dk=partial_dk,
                     dv=partial_dv,
-                    dsink=None,  # let kernel initialize dsink if required
-                    **attn_arg.to_ffa_args(is_bwd=True),
+                    sink=sink if is_host_stage else None,
+                    sink_layout="sh",
+                    **ffa_args,
                     softmax_scale=softmax_scale,
                     softcap=softcap,
-                    # NOTE: always use high precision for the partial dq, dkv
-                    # to reduce the error caused by the atomic reduction inside the kernel
-                    dq_type=self.hp_dtype,
-                    dk_type=self.hp_dtype,
-                    dv_type=self.hp_dtype,
-                    disable_bwd_dkv_atomic_reduction=attn_arg.disable_bwd_dkv_atomic_reduction,
-                    disable_bwd_dq_atomic_reduction=False,
                     deterministic=self.deterministic,
+                    max_seqlen_q=attn_arg.q_ranges.max_seqlen
+                    if use_range_bounds
+                    else None,
+                    max_seqlen_k=attn_arg.k_ranges.max_seqlen
+                    if use_range_bounds
+                    else None,
+                    declared_q_full_coverage=(
+                        attn_arg.bwd_args_q_coverage_end == q.shape[0]
+                    ),
+                    declared_k_full_coverage=(
+                        attn_arg.bwd_args_k_partition_end == k.shape[0]
+                    ),
+                    disable_fwd_atomic_reduction=(
+                        ffa_backend.requires_sorted_q_for_direct_store
+                        and attn_arg.disable_fwd_atomic_reduction
+                        and attn_arg.bwd_args_q_sorted
+                    ),
+                    disable_bwd_dkv_atomic_reduction=(
+                        attn_arg.bwd_ranges_allow_direct_dkv
+                        and (cat_gqa or bwd_pack_factor > 1)
+                    ),
+                    native_range_merge=env.general.is_range_merge_enable(),
+                    dq_type=grad_dtype,
+                    dk_type=grad_dtype,
+                    dv_type=grad_dtype,
                     sm_margin=self.bwd_sm_margin,
-                    # optional args below mainly for sparse attn
-                    range_merge=env.general.is_range_merge_enable(),
-                    bwd_inner_loop_k=False,
-                    cat_gqa=env.general.is_cat_gqa_enable(),
+                    cat_gqa=cat_gqa,
+                    bwd_pack_factor=bwd_pack_factor,
+                    ffa_backend=ffa_backend,
                 )
+                if not use_fused_dkv:
+                    partial_dkv = self._maybe_concat(
+                        partial_dk, partial_dv, need_concat=self.concat_dkv
+                    )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
         if not self.concat_dkv:  # make partial_dkv tupled tensors
@@ -2242,7 +2267,7 @@ class DistAttnRuntime:
                     "The dsink reduction is skipped by default "
                     "since usually the training framework will handle it automatically. "
                     "However, under the scenarios w/o any framework mechanism to reduce parameters across cp ranks, "
-                    "you can set the env var `MAGI_ATTENTION_DSINK_ALL_REDUCE_OP` to `sum` "
+                    "you can set `DistAttnConfig.dsink_all_reduce_op` to `sum` "
                     "to let `magi_attention` apply reduction. Otherwise, you might need to reduce the dsink manually."
                     ""
                 )
