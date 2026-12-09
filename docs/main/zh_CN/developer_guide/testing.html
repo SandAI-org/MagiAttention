@@ -26,18 +26,18 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
     <script src="../_static/documentation_options.js?v=b4ae3449"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
@@ -47,7 +47,7 @@
     <script src="../_static/translations.js?v=540d3cec"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer_guide/testing';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://raw.githubusercontent.com/SandAI-org/MagiAttention/refs/heads/gh-pages/docs/versions.json';
         DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'main';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
@@ -736,12 +736,12 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
 </section>
 <section id="kernel-backend">
 <h2>Kernel backend<a class="headerlink" href="#kernel-backend" title="链接到此标题。">#</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">test_pipeline.py</span></code> 对 <strong>五种 kernel backend</strong>（<code class="docutils literal notranslate"><span class="pre">ffa</span></code>、<code class="docutils literal notranslate"><span class="pre">sdpa</span></code>、<code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code>、<code class="docutils literal notranslate"><span class="pre">fa4</span></code>、<code class="docutils literal notranslate"><span class="pre">cutedsl</span></code>）进行参数化。各 <code class="docutils literal notranslate"><span class="pre">attn_config</span></code> 标注适用 backend，自动跳过不兼容的组合。</p>
+<p><code class="docutils literal notranslate"><span class="pre">test_pipeline.py</span></code> 对 <strong>四种 kernel backend</strong>（<code class="docutils literal notranslate"><span class="pre">ffa</span></code>、<code class="docutils literal notranslate"><span class="pre">sdpa</span></code>、<code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code>、<code class="docutils literal notranslate"><span class="pre">fa4</span></code>）进行参数化。各 <code class="docutils literal notranslate"><span class="pre">attn_config</span></code> 标注适用 backend，自动跳过不兼容的组合。</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code>：使用 fp16/bf16 运行较长序列配置，以 norm 和 mismatch 容差判定。</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code>：使用 fp16/bf16 运行较长序列配置，以 norm 和 mismatch 容差判定。</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code>：使用 fp64 运行较短序列配置，以精确的 EPSILON 容差判定。</p></li>
 </ul>
-<p>Backend 通过 <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code> 控制，见下文。</p>
+<p>通过 <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code> 选择 kernel backend。FFA 默认按设备选用实现，也可通过 <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FFA_BACKEND</span></code> 显式指定。</p>
 </section>
 <section id="test-case-filtering">
 <h2>测试用例筛选<a class="headerlink" href="#test-case-filtering" title="链接到此标题。">#</a></h2>
@@ -778,7 +778,7 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_TEST_BACKEND</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code></p></td>
-<td><p>规范 <code class="docutils literal notranslate"><span class="pre">.value</span></code>，例如 <code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code></p></td>
+<td><p>规范 <code class="docutils literal notranslate"><span class="pre">.value</span></code>，例如 <code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code></p></td>
 </tr>
 </tbody>
 </table>
@@ -872,46 +872,47 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code></p></td>
 <td><p>kernel backend</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_DETERMINISTIC_MODE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FFA_BACKEND</span></code></p></td>
+<td><p>原生 FFA 实现</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">cutlass</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code> / <code class="docutils literal notranslate"><span class="pre">triton</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_DETERMINISTIC_MODE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">deterministic_mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_HIERARCHICAL_COMM</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_HIERARCHICAL_COMM</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enable_hier_comm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_QO_COMM</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_QO_COMM</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enable_qo_comm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_NATIVE_GRPCOLL</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_NATIVE_GRPCOLL</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enable_native_grpcoll</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">fwd_hp_reduce</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bwd_hp_reduce</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FLATTEN_HEAD_GROUPS</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FLATTEN_HEAD_GROUPS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flatten_head_groups</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bwd_hide_tail_reduce</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<blockquote>
-<div><p><strong>注意：</strong> 保留旧环境变量 <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_SDPA_BACKEND</span></code> 和 <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FA4_BACKEND</span></code> 的兼容性，但<strong>不能</strong>与 <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code> 同时设置。</p>
-</div></blockquote>
 </section>
 </section>
 <section id="flag-combination-generator">
@@ -1050,8 +1051,8 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
   <footer class="bd-footer">
 <div class="bd-footer__inner bd-page-width">
@@ -1084,7 +1085,7 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
         <div class="footer-item">
 <p class="theme-version">
   <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
-  使用 <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.24.0构建.
+  使用 <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.25.0构建.
 </p></div>
       
     </div>

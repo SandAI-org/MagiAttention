@@ -26,18 +26,18 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
     <script src="../_static/documentation_options.js?v=a8da1a53"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
@@ -46,7 +46,7 @@
     <script src="../_static/copybutton.js?v=fd10adb8"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'developer_guide/testing';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://raw.githubusercontent.com/SandAI-org/MagiAttention/refs/heads/gh-pages/docs/versions.json';
         DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'main';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
@@ -766,12 +766,12 @@ synchronized with the real test modules; do not include removed extension APIs.<
 </section>
 <section id="kernel-backend">
 <h2>Kernel Backend<a class="headerlink" href="#kernel-backend" title="Link to this heading">#</a></h2>
-<p><code class="docutils literal notranslate"><span class="pre">test_pipeline.py</span></code> parameterizes over <strong>all five kernel backends</strong> (<code class="docutils literal notranslate"><span class="pre">ffa</span></code>, <code class="docutils literal notranslate"><span class="pre">sdpa</span></code>, <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code>, <code class="docutils literal notranslate"><span class="pre">fa4</span></code>, <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code>). Each <code class="docutils literal notranslate"><span class="pre">attn_config</span></code> is tagged with the set of backends it applies to, so incompatible (backend, config) pairs are automatically skipped.</p>
+<p><code class="docutils literal notranslate"><span class="pre">test_pipeline.py</span></code> parameterizes over <strong>four kernel backends</strong> (<code class="docutils literal notranslate"><span class="pre">ffa</span></code>, <code class="docutils literal notranslate"><span class="pre">sdpa</span></code>, <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code>, <code class="docutils literal notranslate"><span class="pre">fa4</span></code>). Each <code class="docutils literal notranslate"><span class="pre">attn_config</span></code> is tagged with the set of backends it applies to, so incompatible (backend, config) pairs are automatically skipped.</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code> – run large-seqlen configs with fp16/bf16, using norm-based + mismatch-based tolerance checks.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> – run large-seqlen configs with fp16/bf16, using norm-based + mismatch-based tolerance checks.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> – run small-seqlen configs with fp64, using exact (EPSILON) tolerance checks.</p></li>
 </ul>
-<p>The backend is controlled by <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code> (see below).</p>
+<p>The backend is controlled by <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code> (see below). FFA uses the device-selected implementation unless <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FFA_BACKEND</span></code> is set explicitly.</p>
 </section>
 <section id="test-case-filtering">
 <h2>Test Case Filtering<a class="headerlink" href="#test-case-filtering" title="Link to this heading">#</a></h2>
@@ -808,7 +808,7 @@ synchronized with the real test modules; do not include removed extension APIs.<
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_TEST_BACKEND</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code></p></td>
-<td><p>Canonical <code class="docutils literal notranslate"><span class="pre">.value</span></code>, e.g. <code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code></p></td>
+<td><p>Canonical <code class="docutils literal notranslate"><span class="pre">.value</span></code>, e.g. <code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code></p></td>
 </tr>
 </tbody>
 </table>
@@ -902,46 +902,47 @@ synchronized with the real test modules; do not include removed extension APIs.<
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code></p></td>
 <td><p>kernel backend</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa</span></code> / <code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code> / <code class="docutils literal notranslate"><span class="pre">fa4</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_DETERMINISTIC_MODE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FFA_BACKEND</span></code></p></td>
+<td><p>native FFA implementation</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">cutlass</span></code> / <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code> / <code class="docutils literal notranslate"><span class="pre">triton</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_DETERMINISTIC_MODE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">deterministic_mode</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_HIERARCHICAL_COMM</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_HIERARCHICAL_COMM</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enable_hier_comm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_QO_COMM</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_QO_COMM</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enable_qo_comm</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_NATIVE_GRPCOLL</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_NATIVE_GRPCOLL</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">enable_native_grpcoll</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">fwd_hp_reduce</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bwd_hp_reduce</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FLATTEN_HEAD_GROUPS</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FLATTEN_HEAD_GROUPS</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">flatten_head_groups</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">bwd_hide_tail_reduce</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">0</span></code> / <code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
 </tr>
 </tbody>
 </table>
 </div>
-<blockquote>
-<div><p><strong>Note:</strong> The legacy env vars <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_SDPA_BACKEND</span></code> and <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FA4_BACKEND</span></code> are still supported for backward compatibility, but must <strong>not</strong> be set together with <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code>.</p>
-</div></blockquote>
 </section>
 </section>
 <section id="flag-combination-generator">
@@ -1094,8 +1095,8 @@ For an explicit native FFA memory check on Hopper, use
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
   <footer class="bd-footer">
 <div class="bd-footer__inner bd-page-width">
@@ -1128,7 +1129,7 @@ For an explicit native FFA memory check on Hopper, use
         <div class="footer-item">
 <p class="theme-version">
   <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
-  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.24.0.
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.25.0.
 </p></div>
       
     </div>

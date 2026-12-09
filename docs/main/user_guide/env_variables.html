@@ -26,18 +26,18 @@
   </noscript>
   
   <!-- Loaded before other Sphinx assets -->
-  <link href="../_static/styles/theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
-<link href="../_static/styles/pydata-sphinx-theme.css?digest=75c7c72ae941e8b558d8" rel="stylesheet" />
+  <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
+<link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
     <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
   <!-- So that users can add custom icons -->
-  <script defer src="../_static/scripts/fontawesome.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/fontawesome.js?digest=635c5482e65e7b04ff08"></script>
   <!-- Pre-loaded scripts that we'll load fully later -->
-  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8" />
-<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8" />
+  <link rel="preload" as="script" href="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08" />
+<link rel="preload" as="script" href="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08" />
 
     <script src="../_static/documentation_options.js?v=a8da1a53"></script>
     <script src="../_static/doctools.js?v=fd6eb6e6"></script>
@@ -46,7 +46,7 @@
     <script src="../_static/copybutton.js?v=fd10adb8"></script>
     <script>DOCUMENTATION_OPTIONS.pagename = 'user_guide/env_variables';</script>
     <script>
-        DOCUMENTATION_OPTIONS.theme_version = '0.24.0';
+        DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://raw.githubusercontent.com/SandAI-org/MagiAttention/refs/heads/gh-pages/docs/versions.json';
         DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'main';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
@@ -743,16 +743,20 @@ Valid values (case-insensitive) are <code class="docutils literal notranslate"><
 </ul>
 <p>Set this env variable to choose the attn kernel backend. Valid values are:</p>
 <ul class="simple">
-<li><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code>: flex-flash-attention (default, high-performance persistent kernel).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ffa</span></code>: native Flex Flash Attention, with the implementation selected for the device.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sdpa</span></code>: offline SDPA implementation (for testing / high precision like <code class="docutils literal notranslate"><span class="pre">fp32</span></code>/<code class="docutils literal notranslate"><span class="pre">fp64</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">sdpa_ol</span></code>: online (block-wise) SDPA implementation (for testing, lower memory than <code class="docutils literal notranslate"><span class="pre">sdpa</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">fa4</span></code>: Flash-Attention 4 monkey-patch (workaround for Blackwell GPUs).</p></li>
 </ul>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>This supersedes the legacy <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_SDPA_BACKEND=1</span></code> and <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_FA4_BACKEND=1</span></code>
-toggles, which are still supported but must NOT be set together with <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND</span></code>.</p>
-</div>
+<p><strong>MAGI_ATTENTION_FFA_BACKEND</strong></p>
+<ul class="simple">
+<li><p><strong>Defaults to:</strong> <code class="docutils literal notranslate"><span class="pre">auto</span></code></p></li>
+<li><p><strong>Used by:</strong> native FFA, including its local and distributed entry points.</p></li>
+</ul>
+<p><code class="docutils literal notranslate"><span class="pre">auto</span></code> selects CUTLASS on SM90 and CuTeDSL on SM100, SM103 and SM110. Use
+<code class="docutils literal notranslate"><span class="pre">cutlass</span></code> or <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code> to select a specific implementation. <code class="docutils literal notranslate"><span class="pre">triton</span></code> supports
+packed indexed attention only. An explicit implementation must support the device
+and the requested layout.</p>
 <p><strong>MAGI_ATTENTION_PRECISION</strong></p>
 <ul class="simple">
 <li><p><strong>Defaults to:</strong> unset (use the input dtype as-is)</p></li>
@@ -859,17 +863,6 @@ but increases consumer register pressure).</p>
 </table>
 </div>
 <hr class="docutils" />
-<p><strong>MAGI_ATTENTION_FA4_BACKEND</strong></p>
-<ul class="simple">
-<li><p><strong>Defaults to:</strong> <code class="docutils literal notranslate"><span class="pre">0</span></code></p></li>
-<li><p><strong>Used by:</strong> <code class="docutils literal notranslate"><span class="pre">magi_attention.env.general.kernel_backend</span></code></p></li>
-</ul>
-<p>Toggle this env variable to <code class="docutils literal notranslate"><span class="pre">1</span></code> to switch the attn kernel backend from <code class="docutils literal notranslate"><span class="pre">FFA</span></code> to <code class="docutils literal notranslate"><span class="pre">FFA_FA4</span></code>, a monkey patch version of Flash-Attention 4, to temporarily support arbitrary mask on Blackwell GPUs.</p>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>This is a legacy toggle kept for backward compatibility; prefer <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND=fa4</span></code>.
-This is for now a workaround solution might be removed or updated in the future.</p>
-</div>
 <p><strong>MAGI_ATTENTION_NATIVE_GRPCOLL</strong></p>
 <ul class="simple">
 <li><p><strong>Defaults to:</strong> <code class="docutils literal notranslate"><span class="pre">0</span></code></p></li>
@@ -932,7 +925,7 @@ thus please do NOT enable it unless you know exactly what you are doing.</p>
 <li><p><strong>Used by:</strong> <code class="docutils literal notranslate"><span class="pre">magi_attention.env.general.bwd_pack_factor</span></code></p></li>
 </ul>
 <p>Set this env variable to an integer above <code class="docutils literal notranslate"><span class="pre">1</span></code> to make the <code class="docutils literal notranslate"><span class="pre">cutedsl</span></code> flex-flash-attention backward process that many Q heads sharing one KV head together, so that K/V are read once for all Q heads of a KV head. A value above <code class="docutils literal notranslate"><span class="pre">1</span></code> also lets the backward store dK/dV directly when the K ranges of a stage are sorted and non-overlapping; with <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_RANGE_MERGE=1</span></code> dK/dV are reduced atomically.</p>
-<p>The value must be a positive integer that divides <code class="docutils literal notranslate"><span class="pre">num_heads_q</span> <span class="pre">//</span> <span class="pre">num_heads_kv</span></code> and also divides <code class="docutils literal notranslate"><span class="pre">128</span></code> for head dims below <code class="docutils literal notranslate"><span class="pre">128</span></code> and <code class="docutils literal notranslate"><span class="pre">64</span></code> for head dims <code class="docutils literal notranslate"><span class="pre">128</span></code> and <code class="docutils literal notranslate"><span class="pre">192</span></code>. A value above <code class="docutils literal notranslate"><span class="pre">1</span></code> requires <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND=cutedsl</span></code> on SM100/SM110 and cannot be combined with <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_CATGQA=1</span></code>.</p>
+<p>The value must be a positive integer that divides <code class="docutils literal notranslate"><span class="pre">num_heads_q</span> <span class="pre">//</span> <span class="pre">num_heads_kv</span></code> and also divides <code class="docutils literal notranslate"><span class="pre">128</span></code> for head dims below <code class="docutils literal notranslate"><span class="pre">128</span></code> and <code class="docutils literal notranslate"><span class="pre">64</span></code> for head dims <code class="docutils literal notranslate"><span class="pre">128</span></code> and <code class="docutils literal notranslate"><span class="pre">192</span></code>. A value above <code class="docutils literal notranslate"><span class="pre">1</span></code> requires CuTeDSL FFA on SM100/SM103/SM110 and cannot be combined with <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_CATGQA=1</span></code>.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>This feature is experimental and under active development for now,
@@ -1013,17 +1006,6 @@ If the C++ extension is not found or this variable is set to <code class="docuti
 <div class="admonition note">
 <p class="admonition-title">Note</p>
 <p>This is only supposed to be used for testing or debugging, since the extra sanity-check overhead might be non-negligible.</p>
-</div>
-<p><strong>MAGI_ATTENTION_SDPA_BACKEND</strong></p>
-<ul class="simple">
-<li><p><strong>Defaults to:</strong> <code class="docutils literal notranslate"><span class="pre">0</span></code></p></li>
-<li><p><strong>Used by:</strong> <code class="docutils literal notranslate"><span class="pre">magi_attention.env.general.kernel_backend</span></code></p></li>
-</ul>
-<p>Toggle this env variable to <code class="docutils literal notranslate"><span class="pre">1</span></code> can switch the attn kernel backend from ffa to sdpa-math, to support higher precision like <code class="docutils literal notranslate"><span class="pre">fp32</span></code> or <code class="docutils literal notranslate"><span class="pre">fp64</span></code>.</p>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>This is a legacy toggle kept for backward compatibility; prefer <code class="docutils literal notranslate"><span class="pre">MAGI_ATTENTION_KERNEL_BACKEND=sdpa</span></code>.
-This is only supposed to be used for testing or debugging, since the performance is not acceptable.</p>
 </div>
 <p><strong>MAGI_ATTENTION_DETERMINISTIC_MODE</strong></p>
 <ul class="simple">
@@ -1282,8 +1264,8 @@ in the build step. For local builds, the default <code class="docutils literal n
   </div>
   
   <!-- Scripts loaded after <body> so the DOM is not blocked -->
-  <script defer src="../_static/scripts/bootstrap.js?digest=75c7c72ae941e8b558d8"></script>
-<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=75c7c72ae941e8b558d8"></script>
+  <script defer src="../_static/scripts/bootstrap.js?digest=635c5482e65e7b04ff08"></script>
+<script defer src="../_static/scripts/pydata-sphinx-theme.js?digest=635c5482e65e7b04ff08"></script>
 
   <footer class="bd-footer">
 <div class="bd-footer__inner bd-page-width">
@@ -1316,7 +1298,7 @@ in the build step. For local builds, the default <code class="docutils literal n
         <div class="footer-item">
 <p class="theme-version">
   <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
-  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.24.0.
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.25.0.
 </p></div>
       
     </div>
