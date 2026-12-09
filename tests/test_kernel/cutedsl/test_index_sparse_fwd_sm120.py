@@ -77,7 +77,7 @@ _run_fwd_sweep = partial(
 )
 
 # Positions of the compile-key flags of ffa_fwd_sm120_index:
-# (dtype, group, capability, debug, ids_all_valid, stream_k, two_pieces)
+# (dtype, group, capability, debug, ids_all_valid, stream_k, two_pieces, fp16_pv)
 _KEY_GROUP, _KEY_ALL_VALID, _KEY_STREAM_K, _KEY_TWO_PIECES = 1, 4, 5, 6
 
 
@@ -524,6 +524,39 @@ class TestIndexSparseFwdSm120Numerics(_Sm120IndexCheck):
     def test_preallocated_outputs(self, dtype):
         self._check(37, 521, 16, 2, 260, dtype, preallocate=True)
 
+    def test_fp16_pv_rounds_each_tile_and_accumulates_tiles_in_fp32(self):
+        device = torch.cuda.current_device()
+        tile_n = FFAFwdSm120Index.tile_n
+        total_k = 2 * tile_n + 1
+        topk = 2 * tile_n + FFAFwdSm120Index.topk_align
+        q = torch.zeros(3, 128, 128, device=device, dtype=torch.bfloat16)
+        k = torch.zeros(total_k, 1, 128, device=device, dtype=q.dtype)
+        v = torch.zeros_like(k)
+        # Each tile sum fits in FP16, but combining two tile sums in FP16 overflows.
+        v[..., 0] = 384
+        # The second MMA's small contribution rounds away in FP16.
+        v[:16, :, 1] = 64
+        v[16:32, :, 1] = 1 / 64
+        v[32:48, :, 1] = -64
+        idx = (
+            torch.arange(topk, device=device, dtype=torch.int32)
+            .expand(3, 1, topk)
+            .clone()
+        )
+        lengths = torch.tensor(
+            [[total_k], [2 * tile_n], [0]], device=device, dtype=idx.dtype
+        )
+
+        out_fp32, lse_fp32 = ffa_fwd_sm120_index(q, k, v, idx, topk_len=lengths)
+        out, lse = ffa_fwd_sm120_index(q, k, v, idx, topk_len=lengths, fp16_pv=True)
+
+        torch.testing.assert_close(lse, lse_fp32, atol=0, rtol=0)
+        self.assertTrue((out[:2, :, 0] == 384).all().item())
+        self.assertTrue((out_fp32[:2, :, 1] > 0).all().item())
+        self.assertEqual(torch.count_nonzero(out[:2, :, 1]).item(), 0)
+        self.assertEqual(torch.count_nonzero(out[2]).item(), 0)
+        self.assertTrue(lse[2].isneginf().all().item())
+
     @parameterize("group", [1, 4, 8, 128])
     def test_cache_reuse_with_dynamic_shapes(self, group):
         """New lengths, kv heads, topk and scale reuse the compiled kernel.
@@ -560,6 +593,42 @@ class TestIndexSparseFwdSm120StreamK(_Sm120IndexCheck):
             key[_KEY_STREAM_K] is True and key[_KEY_TWO_PIECES] is two_pieces
             for key in _compile_keys()
         )
+
+    @parameterize("dtype", [torch.bfloat16, torch.float16])
+    def test_fp16_pv_stream_k_matches_reference(self, dtype):
+        device = torch.cuda.current_device()
+        total_q, total_k, num_heads_q = 37, 301, 8
+        q_block_size = FFAFwdSm120Index.tile_m // num_heads_q
+        num_q_blocks = -(-total_q // q_block_size)
+        topk = 2 * FFAFwdSm120Index.tile_n
+        q = torch.randn(total_q, num_heads_q, 128, device=device, dtype=dtype)
+        k = torch.randn(total_k, 1, 128, device=device, dtype=dtype)
+        v = torch.randn_like(k)
+        idx = torch.randint(
+            0, total_k, (num_q_blocks, 1, topk), device=device, dtype=torch.int32
+        )
+        reference, ref_lse = index_sparse_ref_fwd(
+            q, k, v, idx, q_block_size=q_block_size
+        )
+        run = partial(
+            ffa_fwd_sm120_index,
+            q_block_size=q_block_size,
+            assume_valid_ids=True,
+        )
+        _, lse_fp32 = run(q, k, v, idx)
+        out, lse = run(q, k, v, idx, fp16_pv=True)
+        if dtype == torch.bfloat16:
+            v_fp16 = v.to(torch.float16)
+            precast_out, precast_lse = run(q, k, v_fp16, idx, fp16_pv=True)
+            torch.testing.assert_close(precast_out, out, atol=0, rtol=0)
+            torch.testing.assert_close(precast_lse, lse, atol=0, rtol=0)
+            with self.assertRaises(AssertionError):
+                run(q, k, v_fp16, idx)
+
+        torch.testing.assert_close(lse, lse_fp32, atol=0, rtol=0)
+        torch.testing.assert_close(lse, ref_lse, atol=1e-5, rtol=1e-5)
+        error = (out.float() - reference.float()).norm() / reference.float().norm()
+        self.assertLess(error.item(), 5e-3)
 
     def test_tiles_split_across_two_ctas(self):
         """256 tiles x 16 KV blocks over the SMs: every split tile has two pieces."""

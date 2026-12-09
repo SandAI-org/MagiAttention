@@ -84,6 +84,7 @@ from .cutedsl_utils import (
     mbar_init,
     mbar_wait,
     mma_16816,
+    mma_16816_fp16_acc,
     opaque_i32,
     shfl_bfly_f32,
     st_global_b32_pred,
@@ -93,6 +94,7 @@ from .cutedsl_utils import (
     st_shared_b32,
     st_shared_v4,
     to_cute_tensor,
+    unpack_f16x2,
 )
 from .dsl_compat import SmemAllocator
 from .ffa_utils import aligned_rows, maybe_contiguous
@@ -125,6 +127,7 @@ class FFAFwdSm120Index:
         ids_all_valid: bool = False,
         stream_k: bool = True,
         two_pieces: bool = False,
+        fp16_pv: bool = False,
     ):
         assert self.tile_m % qhead_per_kvhead == 0
         self.G = qhead_per_kvhead
@@ -135,6 +138,7 @@ class FFAFwdSm120Index:
         # Every split tile is split across exactly two CTAs (each CTA owns >= n_kv - 1 units),
         # so the merge is straight-line code.
         self.two_pieces = two_pieces
+        self.fp16_pv = fp16_pv
         self.load_warp_id = self.num_mma_warps
         # The register file is split per SM sub-partition (16K regs each, warps assigned round
         # robin), so a 9th warp would cap every thread at 168 registers. Instead launch three
@@ -184,6 +188,7 @@ class FFAFwdSm120Index:
                 cute.struct.MemRange[Uint32, self.kv_stages * 4], 16
             ]
             flag: cute.struct.MemRange[Int32, 4]
+            # The K/V ring is byte-addressed and both operands use 16-bit elements.
             kv: cute.struct.Align[
                 cute.struct.MemRange[
                     self.dtype, self.kv_stages * self.tile_n * self.head_dim
@@ -753,25 +758,7 @@ class FFAFwdSm120Index:
             mbar_wait(full_addr + stage * 8, phase)
             sbase = kv_addr + stage * self.stage_bytes
             vaddr = tuple(sbase + v_off[c] for c in range(4))
-            for kk in cutlass.range_constexpr(8):
-                n0 = 2 * kk
-                n1 = 2 * kk + 1
-                a = (
-                    cvt_pack(self.ab_type, tS[n0 * 4 + 0], tS[n0 * 4 + 1]),
-                    cvt_pack(self.ab_type, tS[n0 * 4 + 2], tS[n0 * 4 + 3]),
-                    cvt_pack(self.ab_type, tS[n1 * 4 + 0], tS[n1 * 4 + 1]),
-                    cvt_pack(self.ab_type, tS[n1 * 4 + 2], tS[n1 * 4 + 3]),
-                )
-                for dp in cutlass.range_constexpr(8):
-                    b = ldsm_x4_trans(
-                        vaddr[dp % 4], kk * 2048 + (dp // 4) * self.chunk_bytes
-                    )
-                    for h in cutlass.range_constexpr(2):
-                        df = 2 * dp + h
-                        c = (tO[df * 4], tO[df * 4 + 1], tO[df * 4 + 2], tO[df * 4 + 3])
-                        d = mma_16816(self.ab_type, a, b[2 * h], b[2 * h + 1], c)
-                        for e in cutlass.range_constexpr(4):
-                            tO[df * 4 + e] = d[e]
+            self._accumulate_pv_tile(tS, tO, vaddr)
             cute.arch.sync_warp()
             if lane == 0:
                 mbar_arrive(empty_addr + stage * 8)
@@ -823,6 +810,46 @@ class FFAFwdSm120Index:
                 if done + (kv1 - kv0) == n_kv:
                     pending = tile
         return stage, phase, pending
+
+    @cute.jit
+    def _accumulate_pv_tile(self, tP, tO, vaddr):
+        pv_type = "f16" if const_expr(self.fp16_pv) else self.ab_type
+        if const_expr(self.fp16_pv):
+            # Each register holds two successive FP16 values of the tO fragment.
+            partial = cute.make_rmem_tensor((32,), Int32)
+        for kk in cutlass.range_constexpr(8):
+            n0 = 2 * kk
+            n1 = 2 * kk + 1
+            a = (
+                cvt_pack(pv_type, tP[n0 * 4 + 0], tP[n0 * 4 + 1]),
+                cvt_pack(pv_type, tP[n0 * 4 + 2], tP[n0 * 4 + 3]),
+                cvt_pack(pv_type, tP[n1 * 4 + 0], tP[n1 * 4 + 1]),
+                cvt_pack(pv_type, tP[n1 * 4 + 2], tP[n1 * 4 + 3]),
+            )
+            for dp in cutlass.range_constexpr(8):
+                b = ldsm_x4_trans(
+                    vaddr[dp % 4], kk * 2048 + (dp // 4) * self.chunk_bytes
+                )
+                for h in cutlass.range_constexpr(2):
+                    df = 2 * dp + h
+                    if const_expr(self.fp16_pv):
+                        if const_expr(kk == 0):
+                            c_fp16 = (Int32(0), Int32(0))
+                        else:
+                            c_fp16 = (partial[2 * df], partial[2 * df + 1])
+                        d_fp16 = mma_16816_fp16_acc(a, b[2 * h], b[2 * h + 1], c_fp16)
+                        partial[2 * df], partial[2 * df + 1] = d_fp16
+                    else:
+                        c = (tO[df * 4], tO[df * 4 + 1], tO[df * 4 + 2], tO[df * 4 + 3])
+                        d = mma_16816(self.ab_type, a, b[2 * h], b[2 * h + 1], c)
+                        for e in cutlass.range_constexpr(4):
+                            tO[df * 4 + e] = d[e]
+        if const_expr(self.fp16_pv):
+            # Online softmax rescales the cross-tile output in FP32.
+            for pair in cutlass.range_constexpr(32):
+                lo, hi = unpack_f16x2(partial[pair])
+                tO[2 * pair] += lo
+                tO[2 * pair + 1] += hi
 
     @cute.jit
     def stream_k_publish(
@@ -1125,12 +1152,14 @@ def ffa_fwd_sm120_index(
     lse: Optional[torch.Tensor] = None,
     topk_len: Optional[torch.Tensor] = None,
     assume_valid_ids: bool = False,
+    fp16_pv: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Forward pass of index-sparse (DSA) attention on SM120.
 
     Args:
         q: ``(total_q, num_heads_q, 128)`` fp16 / bf16.
         k, v: ``(total_k, num_heads_kv, 128)``, same dtype as ``q``.
+            With ``fp16_pv``, V can also be preconverted to FP16.
         index_sparse_indices: int32 ``(ceil(total_q / q_block_size), num_heads_kv, topk)``.
             Row ``[b, h_kv]`` lists the global K token ids attended by q tokens
             ``[b * q_block_size, (b + 1) * q_block_size)`` of every q head of kv head ``h_kv``;
@@ -1147,6 +1176,9 @@ def ffa_fwd_sm120_index(
             ``[0, total_k)``. Together with ``topk % 128 == 0`` and no ``topk_len`` this selects a
             compile-time path without validity ballots and softmax masking. A false assertion
             silently attends the wrong tokens.
+        fp16_pv: use FP16 operands and accumulation for PV within each 128-slot KV
+            tile. Online softmax, cross-tile accumulation and Stream-K merging
+            use FP32. Large V values or tile sums may overflow in FP16.
 
     Returns:
         ``(out, lse)``: ``lse`` is the natural-log logsumexp of the scaled scores; a row that
@@ -1157,7 +1189,8 @@ def ffa_fwd_sm120_index(
     total_k, num_heads_kv, _ = k.shape
     assert head_dim == 128, "only head_dim == 128 is supported"
     assert k.shape == v.shape == (total_k, num_heads_kv, head_dim)
-    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype == v.dtype
+    assert q.dtype in (torch.float16, torch.bfloat16) and q.dtype == k.dtype
+    assert v.dtype == q.dtype or (fp16_pv and v.dtype == torch.float16)
     assert (
         num_heads_q % num_heads_kv == 0
     ), "num_heads_q must be divisible by num_heads_kv"
@@ -1206,6 +1239,9 @@ def ffa_fwd_sm120_index(
     assert lse.shape == (total_q, num_heads_q) and lse.dtype == torch.float32
     assert lse.is_contiguous()
 
+    if fp16_pv and v.dtype == torch.bfloat16:
+        v = v.to(torch.float16)
+
     dtype = to_cute_dtype(q.dtype)
     stream_k = topk_len is None
     ids_all_valid = (
@@ -1239,11 +1275,16 @@ def ffa_fwd_sm120_index(
         ids_all_valid,
         stream_k,
         two_pieces,
+        fp16_pv,
     )
     compile_cache = ffa_fwd_sm120_index.compile_cache  # type: ignore[attr-defined]
     if compile_key not in compile_cache:
         kernel = FFAFwdSm120Index(
-            group, ids_all_valid=ids_all_valid, stream_k=stream_k, two_pieces=two_pieces
+            group,
+            ids_all_valid=ids_all_valid,
+            stream_k=stream_k,
+            two_pieces=two_pieces,
+            fp16_pv=fp16_pv,
         )
         q_t, k_t, v_t, out_t = [to_cute_tensor(t) for t in (q, k, v, out)]
         lse_t = to_cute_tensor(lse, assumed_align=4)
