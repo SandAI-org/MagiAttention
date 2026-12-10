@@ -345,13 +345,10 @@ def _compile_fused_score_topk(
             ab_dtype, shape, leading_dim=len(shape) - 1, divisibility=8 if fp16 else 4
         )
 
-    w = (
-        make_fake_tensor(Int32, (s(), s()), leading_dim=1, divisibility=1)
-        if has_window
-        else None
-    )
-    if ragged:
-        w = make_fake_tensor(Int32, (s(),), leading_dim=0, divisibility=1)
+    w = None
+    if has_window:
+        shape = (s(),) if ragged else (s(), s())
+        w = make_fake_tensor(Int32, shape, leading_dim=len(shape) - 1, divisibility=1)
     args = TopKCandidateArgs(
         make_fake_tensor(Float32, (s(),), leading_dim=0, divisibility=1),
         make_fake_tensor(Int64, (s(), s()), leading_dim=1, divisibility=2),
