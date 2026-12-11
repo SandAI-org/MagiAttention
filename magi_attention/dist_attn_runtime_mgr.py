@@ -84,6 +84,8 @@ class DistAttnRuntimeKey:
     is_qo_comm_enable: bool
     native_grpcoll_impl: NativeGrpCollImpl | None
     is_flatten_head_groups_enable: bool
+    is_fwd_high_precision_reduce_enable: bool
+    is_bwd_high_precision_reduce_enable: bool
     kernel_backend: MagiAttentionKernelBackend
     precision: MagiAttentionPrecision | None
     is_range_merge_enable: bool
@@ -116,6 +118,8 @@ class DistAttnRuntimeKey:
                     self.is_qo_comm_enable,
                     self.native_grpcoll_impl,
                     self.is_flatten_head_groups_enable,
+                    self.is_fwd_high_precision_reduce_enable,
+                    self.is_bwd_high_precision_reduce_enable,
                     self.kernel_backend,
                     self.precision,
                     self.is_range_merge_enable,
@@ -460,16 +464,16 @@ class DistAttnRuntimeDict(OrderedDict):
 def check_flag_comb() -> None:
     """Check some invalid flag combinations"""
 
+    native_grpcoll_impl = env.comm.native_grpcoll_impl()
     if env.comm.is_hierarchical_comm_enable():
         assert (  # TODO
             not env.comm.is_qo_comm_enable()
         ), "Hierarchical comm is not compatible with qo comm for now"
 
         assert (  # TODO
-            not env.comm.is_native_grpcoll_enable()
-        ), "Hierarchical comm is not compatible with native grpcoll for now"
+            native_grpcoll_impl != NativeGrpCollImpl.V1
+        ), "Hierarchical comm is not compatible with native grpcoll V1 for now"
 
-    native_grpcoll_impl = env.comm.native_grpcoll_impl()
     if native_grpcoll_impl == NativeGrpCollImpl.V1:
         assert (  # FIXME
             not env.general.is_deterministic_mode_enable()
@@ -566,6 +570,12 @@ def init_dist_attn_runtime_key(
         is_qo_comm_enable=env.comm.is_qo_comm_enable(),
         native_grpcoll_impl=env.comm.native_grpcoll_impl(),
         is_flatten_head_groups_enable=env.general.is_flatten_head_groups_enable(),
+        is_fwd_high_precision_reduce_enable=(
+            env.comm.is_fwd_high_precision_reduce_enable()
+        ),
+        is_bwd_high_precision_reduce_enable=(
+            env.comm.is_bwd_high_precision_reduce_enable()
+        ),
         kernel_backend=env.general.kernel_backend(),
         precision=env.general.precision(),
         is_range_merge_enable=env.general.is_range_merge_enable(),
@@ -580,10 +590,22 @@ def init_grpcoll_buffer_mgr(
     attn_solver: BaseDistAttnSolver,
     grpcoll_config: GrpCollConfig,
     cp_group: dist.ProcessGroup,
+    cp_mesh: DeviceMesh | None = None,
 ) -> None:
     if env.comm.is_native_grpcoll_enable():
+        if (
+            env.comm.is_hierarchical_comm_enable()
+            and env.comm.native_grpcoll_impl() == NativeGrpCollImpl.SYMM
+        ):
+            assert cp_mesh is not None and cp_mesh.ndim == 2, (
+                "Hierarchical comm with MAGI_ATTENTION_NATIVE_GRPCOLL=symm "
+                "requires a 2D cp_mesh"
+            )
+            target_group = cp_mesh.get_group(1)
+        else:
+            target_group = cp_group
         grpcoll_buffer_mgr.initialize(
-            group=cp_group,
+            group=target_group,
             config=grpcoll_config,
         )
 
@@ -988,6 +1010,7 @@ def init_dist_attn_runtime_mgr(
         attn_solver=attn_solver,
         grpcoll_config=grpcoll_config,
         cp_group=cp_group,
+        cp_mesh=cp_mesh,
     )
 
     # Init dist attn runtime

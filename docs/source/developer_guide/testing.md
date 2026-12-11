@@ -222,8 +222,8 @@ These flags are combined using a `heuristic` strategy instead of full Cartesian 
 - `no_overlap` mode disallows `qo_comm=True`
 - `qo_comm=True` only allows `disable_mso` or `no_overlap` overlap configs
 - `qo_comm=True` disallows `hier_comm=True` or `bwd_hide_tail_reduce=True`
-- `enable_native_grpcoll` (`NativeGrpCollImpl.V1` or `NativeGrpCollImpl.SYMM`) disallows `hier_comm=True`; `NativeGrpCollImpl.V1` (`1`) additionally disallows `deterministic_mode=True`, `uneven_shard=True`, and `sdpa` / `sdpa_ol` backends, and requires effective KV and QO hidden widths (after `split_alignment`) to satisfy `GrpCollBuffer` hidden-size multiples (256 elements for fp16/bf16)
-- `NativeGrpCollImpl.SYMM` (`symm`) disallows `device_max_connections <= 1`, requires 16-byte per-token byte-size multiples on effective KV and QO communication groups, and supports `deterministic_mode=True`, `uneven_shard=True`, `flatten_head_groups=True`, and `sdpa` / `sdpa_ol` (`fp64`) backends
+- `NativeGrpCollImpl.V1` (`1`) disallows `hier_comm=True`, `deterministic_mode=True`, `uneven_shard=True`, and `sdpa` / `sdpa_ol` backends, and requires effective KV and QO hidden widths (after `split_alignment`) to satisfy `GrpCollBuffer` hidden-size multiples (256 elements for fp16/bf16)
+- `NativeGrpCollImpl.SYMM` (`symm`) supports `hier_comm=True` (routing intra-node stages through `grpcoll_symm` when `intra_size <= 8`), disallows `device_max_connections <= 1`, requires 16-byte per-token byte-size multiples on effective KV and QO communication groups, and supports `deterministic_mode=True`, `uneven_shard=True`, `flatten_head_groups=True`, and `sdpa` / `sdpa_ol` (`fp64`) backends
 - `flatten_head_groups=True` requires `qo_comm=True`, and is incompatible with sink and `return_max_logits`
 - `fa4` backend disallows `deterministic`, `fwd_hp_reduce`, `bwd_hp_reduce`, `qo_comm`, `sink`, `bwd_hide_tail_reduce`
 - `sdpa` / `sdpa_ol` backends disallow `NativeGrpCollImpl.V1` (`1`)

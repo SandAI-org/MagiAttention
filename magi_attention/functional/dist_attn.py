@@ -20,6 +20,7 @@ import torch
 
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta
+from magi_attention.common.enum import MagiAttentionKernelBackend
 
 from .dist_attn_runtime import DistAttnRuntime
 from .dist_attn_utils import (
@@ -29,6 +30,15 @@ from .dist_attn_utils import (
 )
 
 logger = getLogger(__name__)
+
+
+def _normalize_symm_input(t: torch.Tensor, need_symm_align: bool) -> torch.Tensor:
+    if not t.is_contiguous():
+        return t.contiguous()
+    # Symmetric copy/reduce kernels require 16-byte aligned base pointers even on contiguous views.
+    if need_symm_align and (t.data_ptr() % 16 != 0):
+        return t.clone()
+    return t
 
 
 class DistAttnFunc(torch.autograd.Function):
@@ -80,7 +90,14 @@ class DistAttnFunc(torch.autograd.Function):
             local_max_logits: [num_heads_q] when return_max_logits is True
         """
         dist_attn_runtime._check_forward_args(global_sink, return_max_logits)
-        if dist_attn_runtime.use_symm_grpcoll and not dist_attn_runtime.skip_comm:
+        need_symm_align = (
+            dist_attn_runtime.use_symm_grpcoll
+            or dist_attn_runtime.use_hier_symm_grpcoll
+        ) and not dist_attn_runtime.skip_comm
+        local_q = _normalize_symm_input(local_q, need_symm_align)
+        local_k = _normalize_symm_input(local_k, need_symm_align)
+        local_v = _normalize_symm_input(local_v, need_symm_align)
+        if need_symm_align:
             dist_attn_runtime.ensure_symm_window_capacity(
                 local_q=local_q,
                 local_k=local_k,
@@ -464,6 +481,28 @@ class DistAttnFunc(torch.autograd.Function):
         local_dv = partial_dv[:local_k_seqlen]
         remote_dk = partial_dk[local_k_seqlen:]
         remote_dv = partial_dv[local_k_seqlen:]
+        if dist_attn_runtime.bwd_local_dkv_lp_init:
+            local_dk = local_dk.to(local_k_t.dtype)
+            local_dv = local_dv.to(local_v_t.dtype)
+
+        if merged_attn_arg.can_skip(is_bwd=True) and (
+            dist_attn_runtime.use_symm_grpcoll
+            or dist_attn_runtime.use_hier_symm_grpcoll
+        ):
+            # Keep skipped remote dKV slices matched to active senders' emitted dtype
+            # so rank-uniform protocol selection agrees across active and skipped ranks.
+            backend_emits_hp = dist_attn_runtime.kernel_backend in (
+                MagiAttentionKernelBackend.FFA,
+                MagiAttentionKernelBackend.CUTEDSL,
+            )
+            target_remote_dtype = dist_attn_runtime._maybe_hp_dtype(
+                local_k_t.dtype,
+                backend_emits_hp
+                if dist_attn_runtime.use_symm_grpcoll
+                else (backend_emits_hp and dist_attn_runtime.bwd_hp_reduce),
+            )
+            remote_dk = remote_dk.to(target_remote_dtype)
+            remote_dv = remote_dv.to(target_remote_dtype)
 
         if dist_attn_runtime.concat_dkv:
             local_dkv = torch.cat([local_dk, local_dv], dim=0)
@@ -537,9 +576,12 @@ class DistAttnFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor, *args):  # pragma: no cover
-        if not grad_output.is_contiguous():
-            grad_output = grad_output.contiguous()
         dist_attn_runtime: DistAttnRuntime = ctx.dist_attn_runtime
+        need_symm_align = (
+            dist_attn_runtime.use_symm_grpcoll
+            or dist_attn_runtime.use_hier_symm_grpcoll
+        ) and not dist_attn_runtime.skip_comm
+        grad_output = _normalize_symm_input(grad_output, need_symm_align)
         if dist_attn_runtime.no_overlap and not dist_attn_runtime.skip_comm:
             return DistAttnFunc._no_overlap_backward(ctx, grad_output, *args)
         if dist_attn_runtime.save_tail_stage:
@@ -750,9 +792,9 @@ def dist_attn_func(
         q, k, v, dist_attn_runtime.kernel_backend, env.general.precision()
     )
 
-    need_bwd = torch.is_grad_enabled() and any(
-        t is not None and t.requires_grad for t in (q, k, v, sink)
-    )
+    # Symmetric backward window sizing depends on torch.is_grad_enabled() rather than
+    # tensor requires_grad so ranks with detached local shards stay collective-uniform.
+    need_bwd = torch.is_grad_enabled()
 
     out, lse, max_logits = DistAttnFunc.apply(
         q,

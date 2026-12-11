@@ -259,16 +259,15 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
         native_grpcoll_registered = (
             importlib.util.find_spec("magi_attention.magi_attn_comm") is not None
         )
+        self.grpcoll_config = GrpCollConfig(
+            num_sms=24,
+            num_nvl_bytes=int(2e9) * self.world_size // 8,  # ~2GB for 8 ranks
+        )
         for nccl_group in self.nccl_groups:
             try:
                 grpcoll_buffer_mgr.initialize(
                     group=nccl_group,
-                    config=GrpCollConfig(
-                        num_sms=24,
-                        num_nvl_bytes=int(2e9)
-                        * self.world_size
-                        // 8,  # ~2GB for 8 ranks
-                    ),
+                    config=self.grpcoll_config,
                 )
             except ValueError:
                 raise
@@ -404,6 +403,8 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
     def destroy_pg(self) -> None:
         for nccl_group in getattr(self, "nccl_groups", []):
             grpcoll_buffer_mgr.release_group(nccl_group)
+        if getattr(self, "device_mesh", None) is not None:
+            grpcoll_buffer_mgr.release_group(self.device_mesh.get_group("intra"))
         super().destroy_pg()
 
     @property
@@ -493,9 +494,6 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
                 return False
 
         if native_grpcoll is not None:
-            if hier_comm:
-                return False
-
             # Per-token hidden sizes as the solver and the comm kernels see them:
             # flatten_head_groups leaves (num_heads_q // num_heads_kv, 1) heads,
             # asymmetric K/V travels as one tensor with K and V concatenated.
@@ -510,6 +508,8 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
             )
 
             if native_grpcoll == NativeGrpCollImpl.V1:
+                if hier_comm:
+                    return False
                 if deterministic:
                     return False
                 # Native grpcoll V1 requires uniform chunk split alignment across ranks;
@@ -531,6 +531,8 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
                 ):
                     return False
             elif native_grpcoll == NativeGrpCollImpl.SYMM:
+                if hier_comm and test_config.get("intra_size", 1) > 8:
+                    return False
                 if flag_comb.get("device_max_connections", 8) <= 1:
                     return False
                 # Symmetric grpcoll requires 16-byte per-token alignment on each active
@@ -1306,6 +1308,7 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
                 "head_dim": head_dim,
                 "head_dim_v": head_dim_v,
                 "dtype": dtype,
+                "intra_size": int(self.device_mesh.get_group("intra").size()),
             }
             flag_comb = self.flag_generator.get_next_valid_comb(
                 test_config=test_config,
@@ -1434,9 +1437,8 @@ class TestPipelineBaseWithWorldSize1(LoopbackTcpStoreMixin, DistTestBase):
                     corr_factor=get_a2a_corr_factor(self.world_size),
                 ),
             ),
-            # NOTE: this config is useless for this test
-            # since we already register/release buffer in `init_pg`/`destroy_pg`
-            grpcoll_config=GrpCollConfig(),
+            # Reuse the GrpCollConfig registered in init_pg() across parent and derived groups.
+            grpcoll_config=self.grpcoll_config,
         )
 
         # -----   init attn_mask_type ----- #
