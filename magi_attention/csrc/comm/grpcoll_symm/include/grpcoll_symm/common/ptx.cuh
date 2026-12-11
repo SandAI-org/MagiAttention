@@ -75,9 +75,9 @@ __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t val) 
   asm volatile("st.release.sys.global.u64 [%0], %1;" ::"l"(ptr), "l"(val) : "memory");
 }
 
-__device__ __forceinline__ uint64_t ld_volatile_global_u64(const uint64_t* ptr) {
+__device__ __forceinline__ uint64_t ld_relaxed_sys_u64(const uint64_t* ptr) {
   uint64_t ret = 0;
-  asm volatile("ld.volatile.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
+  asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
   return ret;
 }
 

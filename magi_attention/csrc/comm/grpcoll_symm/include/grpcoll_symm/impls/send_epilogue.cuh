@@ -103,7 +103,7 @@ __device__ __forceinline__ void wait_workspace_signal_kind_mask(
   while (true) {
     uint64_t observed = target_epoch;
     if (active) {
-      observed = ld_acquire_sys_u64(addr);
+      observed = ld_relaxed_sys_u64(addr);
     }
     const bool ready = (observed >= target_epoch);
     if (__all_sync(0xffffffffu, ready)) {
@@ -135,6 +135,11 @@ __device__ __forceinline__ void wait_workspace_signal_kind_mask(
     if (sleep_ns < 1024u) {
       sleep_ns <<= 1;
     }
+  }
+
+  // Establish one formal .sys acquire edge per active peer after arrival without
+  // invalidating the SM L1 cache (CCTL.IVALL) on every spin-wait iteration.
+  while (!__all_sync(0xffffffffu, !active || ld_acquire_sys_u64(addr) >= target_epoch)) {
   }
 }
 

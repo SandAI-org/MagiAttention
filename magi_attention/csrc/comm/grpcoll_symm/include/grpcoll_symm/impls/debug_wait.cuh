@@ -72,7 +72,9 @@ __global__ __launch_bounds__(kDebugWaitThreads) void signal_wait_gate_kernel(con
   uint32_t sleep_ns = 64u;
 
   while (true) {
-    const uint64_t observed = (addr != nullptr) ? ld_acquire_sys_u64(addr) : args.target_epoch;
+    // Poll with relaxed .sys load to avoid repeating CCTL.IVALL (SM-wide L1 invalidation)
+    // on co-resident compute warps; fence_acq_rel_sys() below establishes formal acquire ordering.
+    const uint64_t observed = (addr != nullptr) ? ld_relaxed_sys_u64(addr) : args.target_epoch;
     if (__all_sync(0xffffffffu, observed >= args.target_epoch)) {
       break;
     }
@@ -103,7 +105,7 @@ __global__ __launch_bounds__(kDebugWaitThreads) void debug_wait_kernel(DebugWait
   while (true) {
     uint64_t observed = args.target_epoch;
     if (lane < args.count) {
-      observed = ld_acquire_sys_u64(args.addrs[lane]);
+      observed = ld_relaxed_sys_u64(args.addrs[lane]);
     }
     const bool ready = (observed >= args.target_epoch);
     if (__all_sync(0xffffffffu, ready)) {

@@ -200,7 +200,7 @@ __device__ __forceinline__ void wait_reduce_chunk_ready(
     uint32_t lane0_state = 0u; // bit 0: ready, bit 1: timed out
     uint64_t observed = 0ULL;
     if (lane_id == 0) {
-      observed = ld_volatile_global_u64(addr);
+      observed = ld_relaxed_sys_u64(addr);
       if (observed >= epoch) {
         lane0_state = 1u;
       } else if (timeout_ms > 0 && (globaltimer_ns() - start_ns) > timeout_ns) {
