@@ -17,17 +17,26 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import inspect
+import multiprocessing as mp
+import os
 import unittest
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
-from unittest import TestCase
+from unittest import TestCase, mock
+
+import torch
+import torch.distributed as dist
 
 from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
+from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
 from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollSymmHandle,
 )
+from magi_attention.comm.primitive.grpcoll._mgr import GrpCollBufferMgr
+from magi_attention.common.enum import GrpCollBufferName
 from magi_attention.meta.collection.comm_meta import SymmGroupCollectiveArg
 from magi_attention.testing import parameterize
 from magi_attention.testing.utils import switch_env
@@ -137,7 +146,7 @@ class TestGrpCollSymmUnit(TestCase):
     """Pure-CPU compiler input, overflow, and validation unit tests for grpcoll_symm."""
 
     @parameterize("ws", ALL_WORLD_SIZES)
-    def test_mla_fused_320_cast_and_unequal_reduce_rejection(self, ws: int) -> None:
+    def test_mla_fused_320_cast_and_unequal_reduce(self, ws: int) -> None:
         in_splits = [[4] for _ in range(ws)]
         dst_indices = [[[(r + 1) % ws]] for r in range(ws)]
         out_splits, src_index = _build_cast_routing_from_sender_splits(
@@ -169,10 +178,46 @@ class TestGrpCollSymmUnit(TestCase):
         self.assertGreater(unequal_cast_plan.max_slot_bytes, 0)
         self.assertEqual(unequal_cast_plan.max_slot_bytes % 4096, 0)
 
-        # Unequal [192, 128] in compile_group_reduce_plan must be rejected.
+        # Unequal [192, 128] and 3-group mixed-precision [384, 256, 128] -> [192, 128, 64]
+        # succeed in group_reduce when num_heads == 0 (sum/avg).
         red_in, red_dst = _build_reduce_sender_from_owner_splits(
             ws, in_splits, dst_indices
         )
+        unequal_red_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=red_in,
+            output_split_sizes_per_rank=in_splits,
+            dst_index_per_rank=red_dst,
+            src_indices_per_rank=dst_indices,
+            input_tb=[192, 128],
+        )
+        self.assertGreater(unequal_red_plan.max_slot_bytes, 0)
+        self.assertEqual(unequal_red_plan.max_slot_bytes % 4096, 0)
+
+        # Mixed-precision 3-group unequal reduce (e.g. fp32 -> bf16 comm -> bf16 out)
+        # with multi-source fan-in exercises multimem eligibility when ws >= 2.
+        fanin_out = [[8] for _ in range(ws)]
+        fanin_src = [[list(range(ws))] for _ in range(ws)]
+        fanin_in = [[8] * ws for _ in range(ws)]
+        fanin_dst = [list(range(ws)) for _ in range(ws)]
+        unequal_3g_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=ws,
+            input_split_sizes_per_rank=fanin_in,
+            output_split_sizes_per_rank=fanin_out,
+            dst_index_per_rank=fanin_dst,
+            src_indices_per_rank=fanin_src,
+            input_tb=[384, 256, 128],
+            comm_tb=[192, 128, 64],
+            output_tb=[192, 128, 64],
+            requires_dtype_cast=True,
+        )
+        self.assertGreater(unequal_3g_plan.max_slot_bytes, 0)
+        self.assertEqual(unequal_3g_plan.max_slot_bytes % 4096, 0)
+        self.assertEqual(unequal_3g_plan.can_use_multimem, ws >= 2)
+
+        # Unequal [192, 128] with LSE (num_heads > 0) must still be rejected.
         with self.assertRaisesRegex(RuntimeError, "identical"):
             magi_attn_comm_symm.compile_group_reduce_plan(
                 rank=0,
@@ -182,6 +227,34 @@ class TestGrpCollSymmUnit(TestCase):
                 dst_index_per_rank=red_dst,
                 src_indices_per_rank=dst_indices,
                 input_tb=[192, 128],
+                num_heads=4,
+                lse_elem_bytes=4,
+            )
+
+        # Inconsistent dtype ratios across groups must be rejected.
+        with self.assertRaisesRegex(RuntimeError, "dtype ratio"):
+            magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=0,
+                world_size=ws,
+                input_split_sizes_per_rank=red_in,
+                output_split_sizes_per_rank=in_splits,
+                dst_index_per_rank=red_dst,
+                src_indices_per_rank=dst_indices,
+                input_tb=[192, 256],
+                comm_tb=[192, 128],
+                output_tb=[192, 128],
+            )
+        with self.assertRaisesRegex(RuntimeError, "dtype ratio"):
+            magi_attn_comm_symm.compile_group_reduce_plan(
+                rank=0,
+                world_size=ws,
+                input_split_sizes_per_rank=red_in,
+                output_split_sizes_per_rank=in_splits,
+                dst_index_per_rank=red_dst,
+                src_indices_per_rank=dst_indices,
+                input_tb=[384, 256],
+                comm_tb=[192, 128],
+                output_tb=[192, 256],
             )
 
     def test_per_dtype_tb_alignment_and_mixed_precision_reduce(self) -> None:
@@ -753,6 +826,44 @@ class TestGrpCollSymmUnit(TestCase):
                         src_index=[0],
                         group=None,  # type: ignore[arg-type]
                         input_ready_event=fake_ev,
+                    )
+
+    def test_multi_tensor_list_rejects_a2av_and_hier_backends(self) -> None:
+        import torch
+
+        t0 = torch.empty((4, 16))
+        t1 = torch.empty((4, 8))
+        for native_val, hier_val in (("0", "0"), ("0", "1"), ("symm", "1")):
+            with switch_env(
+                {
+                    "MAGI_ATTENTION_NATIVE_GRPCOLL": native_val,
+                    "MAGI_ATTENTION_HIERARCHICAL_COMM": hier_val,
+                }
+            ):
+                with self.assertRaisesRegex(
+                    NotImplementedError, "Multi-tensor list input/output"
+                ):
+                    group_cast(
+                        input=[t0, t1],
+                        output=None,
+                        input_split_sizes=[4],
+                        output_split_sizes=[4],
+                        dst_indices=[[0]],
+                        src_index=[0],
+                        group=None,  # type: ignore[arg-type]
+                    )
+                with self.assertRaisesRegex(
+                    NotImplementedError, "Multi-tensor list input/output"
+                ):
+                    group_reduce(
+                        input=[t0, t1],
+                        output=None,
+                        input_split_sizes=[4],
+                        output_split_sizes=[4],
+                        dst_index=[0],
+                        src_indices=[[0]],
+                        group=None,  # type: ignore[arg-type]
+                        acc_reduce=False,
                     )
 
     def test_compile_group_reduce_plan_direct_chunk_tasks(self) -> None:
@@ -2362,6 +2473,289 @@ class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
                     num_steps=2,
                     broadcast_release_to_all_peers=False,
                 )
+
+    def test_transfer_plan_requires_dtype_cast_and_non_constructible_types(
+        self,
+    ) -> None:
+        same_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=2,
+            input_split_sizes_per_rank=[[4], [4]],
+            output_split_sizes_per_rank=[[4], [4]],
+            dst_index_per_rank=[[0], [1]],
+            src_indices_per_rank=[[[0]], [[1]]],
+            input_tb=[128],
+            comm_tb=[128],
+            output_tb=[128],
+            requires_dtype_cast=False,
+        )
+        self.assertFalse(same_plan.requires_dtype_cast)
+
+        cast_plan = magi_attn_comm_symm.compile_group_reduce_plan(
+            rank=0,
+            world_size=2,
+            input_split_sizes_per_rank=[[4], [4]],
+            output_split_sizes_per_rank=[[4], [4]],
+            dst_index_per_rank=[[0], [1]],
+            src_indices_per_rank=[[[0]], [[1]]],
+            input_tb=[64],
+            comm_tb=[128],
+            output_tb=[128],
+            requires_dtype_cast=True,
+        )
+        self.assertTrue(cast_plan.requires_dtype_cast)
+
+        for cls in (
+            magi_attn_comm_symm.TransferPlan,
+            magi_attn_comm_symm.PreStagedDescriptors,
+            magi_attn_comm_symm.PooledCudaEvent,
+        ):
+            with self.assertRaises(TypeError):
+                cls()
+
+    def test_hierarchical_comm_check_flag_comb_and_contracts(self) -> None:
+        import torch
+
+        from magi_attention.dist_attn_runtime_mgr import check_flag_comb
+        from magi_attention.magi_attn_ext import KernelBarrier
+
+        base_flags = {
+            "MAGI_ATTENTION_SDPA_BACKEND": "0",
+            "MAGI_ATTENTION_FA4_BACKEND": "0",
+            "MAGI_ATTENTION_KERNEL_BACKEND": "ffa",
+            "MAGI_ATTENTION_DETERMINISTIC_MODE": "0",
+            "MAGI_ATTENTION_FORWARD_HIGH_PRECISION_REDUCE": "0",
+            "MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "0",
+            "MAGI_ATTENTION_CATGQA": "0",
+            "MAGI_ATTENTION_BWD_PACK_FACTOR": "1",
+            "MAGI_ATTENTION_HIERARCHICAL_COMM": "1",
+            "MAGI_ATTENTION_QO_COMM": "0",
+            "CUDA_DEVICE_MAX_CONNECTIONS": "8",
+        }
+
+        with switch_env({**base_flags, "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}):
+            check_flag_comb()
+
+            dummy = torch.empty((4, 16))
+            with self.assertRaisesRegex(ValueError, "zero_copy=True"):
+                group_cast(
+                    input=dummy,
+                    output=None,
+                    input_split_sizes=[4],
+                    output_split_sizes=[4],
+                    dst_indices=[[0]],
+                    src_index=[0],
+                    group=None,  # type: ignore[arg-type]
+                    zero_copy=True,
+                )
+            with self.assertRaisesRegex(ValueError, "input_ready_event"):
+                group_cast(
+                    input=dummy,
+                    output=dummy.clone(),
+                    input_split_sizes=[4],
+                    output_split_sizes=[4],
+                    dst_indices=[[0]],
+                    src_index=[0],
+                    group=None,  # type: ignore[arg-type]
+                    input_ready_event=torch.cuda.Event(),
+                )
+            with self.assertRaisesRegex(AssertionError, "kernel_barrier"):
+                group_cast(
+                    input=dummy,
+                    output=dummy.clone(),
+                    input_split_sizes=[4],
+                    output_split_sizes=[4],
+                    dst_indices=[[0]],
+                    src_index=[0],
+                    group=None,  # type: ignore[arg-type]
+                    kernel_barrier=KernelBarrier(1),
+                )
+            with self.assertRaisesRegex(AssertionError, "kernel_barrier"):
+                group_reduce(
+                    input=dummy,
+                    output=dummy.clone(),
+                    input_split_sizes=[4],
+                    output_split_sizes=[4],
+                    dst_index=[0],
+                    src_indices=[[0]],
+                    group=None,  # type: ignore[arg-type]
+                    acc_reduce=True,
+                    kernel_barrier=KernelBarrier(1),
+                )
+
+        with switch_env({**base_flags, "MAGI_ATTENTION_NATIVE_GRPCOLL": "1"}):
+            with self.assertRaisesRegex(
+                AssertionError,
+                "Hierarchical comm is not compatible with native grpcoll V1",
+            ):
+                check_flag_comb()
+
+        with switch_env(
+            {
+                **base_flags,
+                "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm",
+                "CUDA_DEVICE_MAX_CONNECTIONS": "1",
+            }
+        ):
+            with self.assertRaisesRegex(AssertionError, "CUDA_DEVICE_MAX_CONNECTIONS"):
+                check_flag_comb()
+
+        with switch_env(
+            {
+                **base_flags,
+                "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm",
+                "MAGI_ATTENTION_QO_COMM": "1",
+            }
+        ):
+            with self.assertRaisesRegex(AssertionError, "qo comm"):
+                check_flag_comb()
+
+
+def _run_a26_default_stream_worker(store_port_path: str, error_queue: Any) -> None:
+    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    os.environ["MAGI_ATTENTION_NATIVE_GRPCOLL"] = "symm"
+    try:
+        tcp_port = int(Path(store_port_path).read_text(encoding="utf-8").strip())
+        client_store = dist.TCPStore("127.0.0.1", tcp_port, 1, is_master=False)
+        dist.init_process_group(
+            backend="nccl",
+            store=client_store,
+            world_size=1,
+            rank=0,
+        )
+        torch.cuda.set_device(0)
+        from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
+
+        grpcoll_buffer_mgr.initialize(dist.distributed_c10d._get_default_group())
+        symm_buf = grpcoll_buffer_mgr.get_symm_buffer(
+            dist.distributed_c10d._get_default_group(),
+            GrpCollBufferName.GroupReduceDefault,
+        )
+        symm_buf.ensure_direct_output_pool(4096)
+
+        s_default = torch.cuda.default_stream()
+        s_other = torch.cuda.Stream()
+
+        def _count_wait_events(stream_ctx: torch.cuda.Stream) -> int:
+            with (
+                torch.cuda.stream(stream_ctx),
+                torch.profiler.profile(
+                    activities=[
+                        torch.profiler.ProfilerActivity.CPU,
+                        torch.profiler.ProfilerActivity.CUDA,
+                    ]
+                ) as prof,
+            ):
+                symm_buf.ensure_direct_output_pool(4096)
+            return sum(
+                int(ev.count) for ev in prof.events() if ev.key == "cudaStreamWaitEvent"
+            )
+
+        with torch.cuda.stream(s_other):
+            symm_buf.mark_direct_output_pool_consumed(s_default)
+        assert _count_wait_events(s_default) == 0
+        assert _count_wait_events(s_other) >= 1
+
+        with torch.cuda.stream(s_other):
+            symm_buf.native_buffer.mark_direct_output_pool_consumed(None)
+        assert _count_wait_events(s_other) == 0
+        assert _count_wait_events(s_default) >= 1
+    except BaseException as exc:
+        error_queue.put(repr(exc))
+        raise
+    finally:
+        if dist.is_initialized():
+            from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
+
+            grpcoll_buffer_mgr.release_group(dist.distributed_c10d._get_default_group())
+            dist.destroy_process_group()
+
+
+class TestGrpCollSymmBufferMgrAndStreamOwnership(TestCase):
+    def test_derived_group_tracking_cascading_release_and_config_mismatch(self) -> None:
+        mgr = GrpCollBufferMgr.__new__(GrpCollBufferMgr)
+        GrpCollBufferMgr.__init__(mgr)
+        parent_a = mock.Mock(spec=dist.ProcessGroup)
+        parent_b = mock.Mock(spec=dist.ProcessGroup)
+        child_only = mock.Mock(spec=dist.ProcessGroup)
+        child_shared = mock.Mock(spec=dist.ProcessGroup)
+
+        cfg_default = GrpCollConfig(num_sms=16, symm_num_slots=4)
+        cfg_other = GrpCollConfig(num_sms=8, symm_num_slots=4)
+
+        with switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", "symm"):
+            mgr.initialize(group=parent_a, config=cfg_default)
+            mgr.initialize(group=parent_b, config=cfg_default)
+
+            mgr.ensure_derived_group_initialized(parent_a, child_only)
+            mgr.ensure_derived_group_initialized(parent_a, child_shared)
+            mgr.ensure_derived_group_initialized(parent_b, child_shared)
+            self.assertTrue(mgr._is_initialized(child_only))
+            self.assertTrue(mgr._is_initialized(child_shared))
+            self.assertEqual(mgr.get_config(child_only), cfg_default)
+
+            # Releasing parent_a cascades to child_only but keeps child_shared owned by parent_b.
+            mgr.release_group(parent_a)
+            self.assertFalse(mgr._is_initialized(parent_a))
+            self.assertFalse(mgr._is_initialized(child_only))
+            self.assertTrue(mgr._is_initialized(child_shared))
+
+            # Releasing parent_b cascades to child_shared once no remaining parent owns it.
+            mgr.release_group(parent_b)
+            self.assertFalse(mgr._is_initialized(child_shared))
+
+            # Manually pre-initialized derived group is validated but not cascade-released.
+            child_manual = mock.Mock(spec=dist.ProcessGroup)
+            mgr.initialize(group=parent_a, config=cfg_default)
+            mgr.initialize(group=child_manual, config=cfg_default)
+            mgr.ensure_derived_group_initialized(parent_a, child_manual)
+            mgr.release_group(parent_a)
+            self.assertTrue(mgr._is_initialized(child_manual))
+            mgr.release_group(child_manual)
+
+            # Re-initializing parent_a with a different config while child_only holds a stale
+            # config raises RuntimeError rather than silently reusing mismatched buffers.
+            mgr.initialize(group=parent_a, config=cfg_other)
+            mgr.initialize(group=child_only, config=cfg_default)
+            with self.assertRaisesRegex(RuntimeError, "does not match parent"):
+                mgr.ensure_derived_group_initialized(parent_a, child_only)
+            mgr.release_group(parent_a)
+            mgr.release_group(child_only)
+
+    @unittest.skipUnless(
+        SYMM_GRPCOLL_AVAILABLE and torch.cuda.is_available(),
+        "magi_attn_comm_symm and CUDA GPU required",
+    )
+    def test_mark_direct_output_pool_consumed_distinguishes_default_stream_from_omitted(
+        self,
+    ) -> None:
+        tmp_dir = Path(__file__).resolve().parents[2] / ".agent-tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        port_file = tmp_dir / f"a26_port_{os.getpid()}.txt"
+        master_store = dist.TCPStore(
+            "127.0.0.1", 0, 1, is_master=True, wait_for_workers=False
+        )
+        port_file.write_text(str(master_store.port), encoding="utf-8")
+        ctx = mp.get_context("spawn")
+        err_q = ctx.SimpleQueue()
+        proc = ctx.Process(
+            target=_run_a26_default_stream_worker,
+            args=(str(port_file), err_q),
+        )
+        try:
+            proc.start()
+            proc.join(timeout=60)
+            self.assertEqual(
+                proc.exitcode,
+                0,
+                msg=f"A2.6 GPU worker failed (exit={proc.exitcode}): {err_q.get() if not err_q.empty() else 'see stderr'}",
+            )
+        finally:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+            port_file.unlink(missing_ok=True)
+            del master_store
 
 
 if __name__ == "__main__":
