@@ -125,7 +125,7 @@ class EventPool : public std::enable_shared_from_this<EventPool> {
 
 // Singleton per physical CUDA device managing at most kNumBuffers (4) comm streams and
 // 1 reduce stream from PyTorch's high-priority CUDA stream pool, enforcing hardware queue
-// connection headroom and identical ProcessGroup global-rank membership across contexts.
+// connection headroom while allowing multiple heterogeneous SymmContext instances to coexist.
 class DeviceStreamPool {
  public:
   static DeviceStreamPool& instance(int device_id);
@@ -133,11 +133,11 @@ class DeviceStreamPool {
   DeviceStreamPool(const DeviceStreamPool&) = delete;
   DeviceStreamPool& operator=(const DeviceStreamPool&) = delete;
 
-  // Validates CUDA_DEVICE_MAX_CONNECTIONS (> 1 and > max(active_symm_streams, 1) + 1) and checks
-  // group_ranks compatibility without mutating bound state if subsequent registration fails.
+  // Validates group_ranks bounds [1, kMaxLsaRanks] and CUDA_DEVICE_MAX_CONNECTIONS headroom
+  // (> 1 and > max(active_symm_streams, 1) + 1) without mutating bound context state.
   void validate_group(const std::vector<int>& group_ranks) const;
 
-  // Latches group_ranks on first successful SymmContext registration (or verifies exact match).
+  // Tracks active SymmContext lifetime count on this device stream pool.
   void bind_group(const std::vector<int>& group_ranks);
   void unbind_group() noexcept;
 
@@ -154,7 +154,6 @@ class DeviceStreamPool {
 
   int active_symm_streams() const;
   bool has_bound_group() const;
-  std::vector<int> bound_group_ranks() const;
 
   int device_id() const noexcept {
     return device_id_;
@@ -179,7 +178,6 @@ class DeviceStreamPool {
   std::array<std::optional<at::cuda::CUDAStream>, kNumBuffers> comm_streams_{};
   std::optional<at::cuda::CUDAStream> reduce_stream_{};
   int active_streams_ = 0;
-  std::optional<std::vector<int>> bound_group_ranks_{};
   int bound_contexts_ = 0;
   std::shared_ptr<EventPool> event_pool_;
 };

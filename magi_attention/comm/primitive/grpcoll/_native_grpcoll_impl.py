@@ -43,8 +43,8 @@ __all__ = [
 # Host meta interface
 @overload
 def native_group_cast_impl(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int],
     output_split_sizes: list[int],
     dst_indices: list[list[int]],
@@ -62,8 +62,8 @@ def native_group_cast_impl(
 # Device meta interface
 @overload
 def native_group_cast_impl(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: torch.Tensor,
     output_split_sizes: torch.Tensor,
     dst_indices: torch.Tensor,
@@ -80,8 +80,8 @@ def native_group_cast_impl(
 
 @nvtx.instrument
 def native_group_cast_impl(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int] | torch.Tensor,
     output_split_sizes: list[int] | torch.Tensor,
     dst_indices: list[list[int]] | torch.Tensor,
@@ -209,8 +209,8 @@ def native_group_cast_impl(
 # Host meta interface
 @overload
 def native_group_reduce_impl(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int],
     output_split_sizes: list[int],
     dst_index: list[int],
@@ -230,8 +230,8 @@ def native_group_reduce_impl(
 # Device meta interface
 @overload
 def native_group_reduce_impl(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: torch.Tensor,
     output_split_sizes: torch.Tensor,
     dst_index: torch.Tensor,
@@ -250,8 +250,8 @@ def native_group_reduce_impl(
 
 @nvtx.instrument
 def native_group_reduce_impl(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int] | torch.Tensor,
     output_split_sizes: list[int] | torch.Tensor,
     dst_index: list[int] | torch.Tensor,

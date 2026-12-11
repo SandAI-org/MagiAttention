@@ -19,8 +19,9 @@ import importlib.util
 import math
 import sys
 import weakref
+from collections.abc import Sequence
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
 
 import torch
 import torch.distributed as dist
@@ -40,13 +41,64 @@ _SYMM_EXT_MODULE_NAME = "magi_attention.magi_attn_comm_symm"
 _UNSET = object()
 
 
-def load_symm_comm_extension() -> ModuleType:
+class SymmCommExtension(Protocol):
+    """Static interface protocol mirroring the optional ``magi_attn_comm_symm`` extension."""
+
+    kNumBuffers: int
+    kMaxSlots: int
+    kDataUnitBytes: int
+    kMaxDebugWaitTimeoutMs: int
+    TransferPlan: type[symm.TransferPlan]
+    PreStagedDescriptors: type[symm.PreStagedDescriptors]
+    PooledCudaEvent: type[symm.PooledCudaEvent]
+    SymmContext: type[symm.SymmContext]
+    SymmBuffer: type[symm.SymmBuffer]
+
+    def compile_group_cast_plan(
+        self,
+        rank: int,
+        world_size: int,
+        input_split_sizes_per_rank: Sequence[Sequence[int]],
+        output_split_sizes_per_rank: Sequence[Sequence[int]],
+        dst_indices_per_rank: Sequence[Sequence[Sequence[int]]],
+        src_index_per_rank: Sequence[Sequence[int]],
+        input_tb: Sequence[int],
+        comm_tb: Sequence[int] | None = None,
+        output_tb: Sequence[int] | None = None,
+        num_heads: int = 0,
+        lse_elem_bytes: int = 0,
+    ) -> symm.TransferPlan:
+        ...
+
+    def compile_group_reduce_plan(
+        self,
+        rank: int,
+        world_size: int,
+        input_split_sizes_per_rank: Sequence[Sequence[int]],
+        output_split_sizes_per_rank: Sequence[Sequence[int]],
+        dst_index_per_rank: Sequence[Sequence[int]],
+        src_indices_per_rank: Sequence[Sequence[Sequence[int]]],
+        input_tb: Sequence[int],
+        comm_tb: Sequence[int] | None = None,
+        output_tb: Sequence[int] | None = None,
+        num_heads: int = 0,
+        lse_elem_bytes: int = 0,
+        requires_dtype_cast: bool = False,
+    ) -> symm.TransferPlan:
+        ...
+
+
+if TYPE_CHECKING:
+    _SYMM_EXTENSION_CHECK: SymmCommExtension = symm
+
+
+def load_symm_comm_extension() -> SymmCommExtension:
     # DEVIATION: dynamic module lookup via importlib for optional compiled extension
     # Reason: setup.py skips building magi_attn_comm_symm when PyTorch NCCL < 2.30.4 or CUDA build is skipped
-    # Mitigation: target module is magi_attention.magi_attn_comm_symm (see TYPE_CHECKING import above)
+    # Mitigation: target module is magi_attention.magi_attn_comm_symm (verified against SymmCommExtension above)
     cached = sys.modules.get(_SYMM_EXT_MODULE_NAME, _UNSET)
     if isinstance(cached, ModuleType):
-        return cached
+        return cast(SymmCommExtension, cached)
     if cached is None or importlib.util.find_spec(_SYMM_EXT_MODULE_NAME) is None:
         raise RuntimeError(
             "The `magi_attn_comm_symm` extension module is not available."
@@ -54,10 +106,11 @@ def load_symm_comm_extension() -> ModuleType:
             f"No module named {_SYMM_EXT_MODULE_NAME!r}",
             name=_SYMM_EXT_MODULE_NAME,
         )
-    return importlib.import_module(_SYMM_EXT_MODULE_NAME)
+    return cast(SymmCommExtension, importlib.import_module(_SYMM_EXT_MODULE_NAME))
 
 
 __all__ = [
+    "SymmCommExtension",
     "SymmEventWork",
     "GrpCollSymmCastResult",
     "SymmGrpCollBuffer",
@@ -166,8 +219,9 @@ class SymmGrpCollBuffer:
         num_slots: int,
         config: GrpCollConfig | None = None,
     ) -> None:
-        # DEVIATION: GrpCollConfig ring-channel sizing fields are ignored by SymmGrpCollBuffer.
-        # Reason: they size GrpCollBuffer rings, while SymmGrpCollBuffer sizes windows via ensure_window_capacity().
+        # DEVIATION: GrpCollConfig V1 ring-channel sizing fields are unused by SymmGrpCollBuffer.
+        # Reason: SymmGrpCollBuffer receives GrpCollConfig.symm_num_slots via GrpCollBufferMgr.get_symm_buffer()
+        # and sizes symmetric windows via ensure_window_capacity(), while V1 ring fields apply only to GrpCollBuffer.
         # Recovery: grpcoll_buffer_mgr.get_config(group) returns the unmodified GrpCollConfig.
         del config
         self._group: dist.ProcessGroup = group
@@ -177,7 +231,7 @@ class SymmGrpCollBuffer:
         self._rank: int = int(ctx.group_rank)
         self._world_size: int = int(ctx.group_size)
         self._device_id: int = int(ctx.device_id)
-        self._symm: Any = load_symm_comm_extension()
+        self._symm: SymmCommExtension = load_symm_comm_extension()
         self._data_unit_bytes: int = int(self._symm.kDataUnitBytes)
         self._buffer: symm.SymmBuffer = self._symm.SymmBuffer(
             ctx, self._buf_idx, self._num_slots
@@ -234,6 +288,34 @@ class SymmGrpCollBuffer:
         if min_slot_bytes < 0:
             raise ValueError(f"min_slot_bytes must be >= 0, got {min_slot_bytes}")
         return int(self._buffer.ensure_capacity(int(min_slot_bytes)))
+
+    def ensure_direct_output_pool(self, min_bytes: int) -> torch.Tensor:
+        """Ensure this buffer's direct symmetric output pool holds at least ``min_bytes`` bytes.
+
+        Growing the pool deregisters the previous window and invalidates tensor views returned by
+        earlier smaller calls.
+        """
+        if min_bytes <= 0:
+            raise ValueError(f"min_bytes must be > 0, got {min_bytes}")
+        return self._buffer.ensure_direct_output_pool(int(min_bytes))
+
+    def mark_direct_output_pool_consumed(
+        self, stream: torch.cuda.Stream | None = None
+    ) -> None:
+        """Record a completion event on ``stream`` after consumers finish reading the direct output pool."""
+        target_stream = torch.cuda.current_stream() if stream is None else stream
+        expected_dev = self._device_id
+        if target_stream.device_index != expected_dev:
+            raise RuntimeError(
+                f"mark_direct_output_pool_consumed stream device_index ({target_stream.device_index}) "
+                f"does not match SymmContext device_id ({expected_dev})"
+            )
+        stream_ptr = int(target_stream.cuda_stream)
+        if stream_ptr == 0 and torch.cuda.current_device() != expected_dev:
+            with torch.cuda.device(expected_dev):
+                self._buffer.mark_direct_output_pool_consumed(stream_ptr)
+        else:
+            self._buffer.mark_direct_output_pool_consumed(stream_ptr)
 
     def allocate_symm_tensor(
         self,
@@ -541,29 +623,55 @@ class SymmGrpCollBuffer:
         input_tb = self._compute_input_tb(inputs)
         in0 = inputs[0]
         num_inputs = len(inputs)
+        is_lse = reduce_op == "lse"
         for idx in range(1, num_inputs):
-            if inputs[idx].dtype != in0.dtype or inputs[idx].shape[1:] != in0.shape[1:]:
+            if inputs[idx].dtype != in0.dtype or inputs[idx].size(0) != in0.size(0):
                 raise RuntimeError(
-                    "SymmGrpCollBuffer.group_reduce requires identical dtype and trailing shape across all input groups"
+                    "SymmGrpCollBuffer.group_reduce requires identical dtype and "
+                    "token dimension size(0) across all input groups"
+                )
+            if is_lse and inputs[idx].shape[1:] != in0.shape[1:]:
+                raise RuntimeError(
+                    "SymmGrpCollBuffer.group_reduce with reduce_op='lse' requires identical shape across all input groups"
                 )
 
         data_unit_bytes = self._data_unit_bytes
-        trailing_elems = input_tb[0] // in0.element_size()
+        in_elem_size = in0.element_size()
         eff_comm_dtype = in0.dtype if comm_dtype is None else comm_dtype
-        comm_tb_single = trailing_elems * eff_comm_dtype.itemsize
-        if comm_tb_single <= 0 or comm_tb_single % data_unit_bytes != 0:
-            raise RuntimeError(
-                f"comm_dtype ({eff_comm_dtype}) per-token byte size ({comm_tb_single}) must be divisible by 16"
-            )
-        comm_tb = (comm_tb_single,) * num_inputs
+        comm_elem_size = eff_comm_dtype.itemsize
+        trailing_elems_per_group = tuple(tb // in_elem_size for tb in input_tb)
+        comm_tb_list: list[int] = []
+        for idx, trailing_elems in enumerate(trailing_elems_per_group):
+            tb_comm = trailing_elems * comm_elem_size
+            if tb_comm <= 0 or tb_comm % data_unit_bytes != 0:
+                raise RuntimeError(
+                    f"comm_dtype ({eff_comm_dtype}) per-token byte size ({tb_comm}) for input[{idx}] must be divisible by 16"
+                )
+            comm_tb_list.append(tb_comm)
+        comm_tb = tuple(comm_tb_list)
 
         if outputs is not None and len(outputs) > 0:
-            out_tb_single = trailing_elems * outputs[0].element_size()
-            if out_tb_single <= 0 or out_tb_single % data_unit_bytes != 0:
+            if len(outputs) != num_inputs:
                 raise RuntimeError(
-                    f"output per-token byte size ({out_tb_single}) must be divisible by 16"
+                    f"outputs group count ({len(outputs)}) must match inputs group count ({num_inputs})"
                 )
-            output_tb = (out_tb_single,) * num_inputs
+            out0 = outputs[0]
+            out_elem_size = out0.element_size()
+            out_tb_list: list[int] = []
+            for idx, (out_g, trailing_elems) in enumerate(
+                zip(outputs, trailing_elems_per_group)
+            ):
+                if out_g.dtype != out0.dtype:
+                    raise RuntimeError(
+                        "SymmGrpCollBuffer.group_reduce requires identical dtype across all output groups"
+                    )
+                tb_out = trailing_elems * out_elem_size
+                if tb_out <= 0 or tb_out % data_unit_bytes != 0:
+                    raise RuntimeError(
+                        f"output[{idx}] per-token byte size ({tb_out}) must be divisible by 16"
+                    )
+                out_tb_list.append(tb_out)
+            output_tb = tuple(out_tb_list)
         else:
             output_tb = input_tb
 

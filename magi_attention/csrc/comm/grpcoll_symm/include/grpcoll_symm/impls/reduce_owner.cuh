@@ -300,10 +300,9 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
     uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
+    const __grid_constant__ ReduceOwnerGroupHints hints,
     int num_groups,
     size_t out_num_tokens,
-    size_t elems_per_token,
-    uint32_t group_stride_units,
     uint32_t macro_chunk_tokens,
     bool is_avg,
     bool acc_reduce,
@@ -358,14 +357,11 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     (void)timeout_ms;
   }
 
-  const size_t vecs_per_token = elems_per_token / static_cast<size_t>(kVec);
-  const size_t tiles_per_token = ceil_div(vecs_per_token, kWarpTileVecs);
-  const size_t group_tiles_per_token = static_cast<size_t>(num_groups) * tiles_per_token;
+  const size_t group_tiles_per_token = hints.tile_prefix[num_groups];
   const size_t total_tiles = out_num_tokens * group_tiles_per_token;
   const size_t num_cta_tiles = ceil_div(total_tiles, static_cast<size_t>(kWarpsPerBlock));
   const bool use_u32_div = (total_tiles <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
   const uint32_t group_tiles_u32 = static_cast<uint32_t>(group_tiles_per_token);
-  const uint32_t tiles_per_tok_u32 = static_cast<uint32_t>(tiles_per_token);
 
   bool has_cached_split = false;
   ReduceSplitDesc cached_sp{};
@@ -382,27 +378,24 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     }
 
     size_t sched_tok_sz = 0;
-    int g = 0;
-    size_t tile_in_tok = 0;
+    size_t rem = 0;
     if (use_u32_div) {
       const uint32_t t32 = static_cast<uint32_t>(tile_idx);
       const uint32_t tok32 = t32 / group_tiles_u32;
       const uint32_t rem32 = t32 - tok32 * group_tiles_u32;
       sched_tok_sz = static_cast<size_t>(tok32);
-      if (num_groups == 1) {
-        g = 0;
-        tile_in_tok = static_cast<size_t>(rem32);
-      } else {
-        const uint32_t g32 = rem32 / tiles_per_tok_u32;
-        g = static_cast<int>(g32);
-        tile_in_tok = static_cast<size_t>(rem32 - g32 * tiles_per_tok_u32);
-      }
+      rem = static_cast<size_t>(rem32);
     } else {
       sched_tok_sz = tile_idx / group_tiles_per_token;
-      const size_t rem = tile_idx % group_tiles_per_token;
-      g = static_cast<int>(rem / tiles_per_token);
-      tile_in_tok = rem % tiles_per_token;
+      rem = tile_idx - sched_tok_sz * group_tiles_per_token;
     }
+    int g = 0;
+    if (num_groups > 1 && rem >= hints.tile_prefix[1]) {
+      g = (num_groups > 2 && rem >= hints.tile_prefix[2]) ? 2 : 1;
+    }
+    const size_t tile_in_tok = rem - hints.tile_prefix[g];
+    const size_t elems_per_token = hints.elems_per_token[g];
+    const size_t vecs_per_token = hints.vecs_per_token[g];
 
     const uint32_t sched_tok = static_cast<uint32_t>(sched_tok_sz);
     if (!has_cached_split || sched_tok < cached_sp.sched_token_off || (sched_tok - cached_sp.sched_token_off) >= cached_sp.num_tokens) {
@@ -457,13 +450,15 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const size_t out_tok_sz = static_cast<size_t>(sp.out_token_off) + tok_in_split;
     auto* out_group_ptr = static_cast<OutT*>(output_ptrs.ptr[g]);
     OutT* out_tile_ptr = out_group_ptr + out_tok_sz * elems_per_token + tile_vec_base * static_cast<size_t>(kVec);
+    const uint8_t* staged_group_base = local_slot_base + static_cast<size_t>(hints.group_base_units[g]) * kDataUnitBytes;
     const size_t staged_tok_elem_off = tok_in_split * elems_per_token + tile_vec_base * static_cast<size_t>(kVec);
     const uint32_t entry_off = sp.src_entry_off();
 
     if constexpr (kEnableSingleSrcTmaG2S) {
       if (num_srcs == 1u) {
         const ReduceSrcEntry entry0 = d_entries[entry_off];
-        const auto* staged0_ptr = reinterpret_cast<const OutT*>(local_slot_base + entry0.group_byte_offset(g, group_stride_units)) + staged_tok_elem_off;
+        const auto* staged0_ptr =
+            reinterpret_cast<const OutT*>(staged_group_base) + static_cast<size_t>(entry0.staging_tok_off) * elems_per_token + staged_tok_elem_off;
         const uint32_t copy_bytes = static_cast<uint32_t>(valid_vecs * kOutVecBytes);
         auto* smem_stage_out = reinterpret_cast<OutT*>(smem->stage_buf[warp_id][stage]);
         if (is_leader) {
@@ -502,7 +497,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
       AlignedVec<CommT, kVec> first_src_vec[kUnroll];
       if (num_srcs > 0) {
         const ReduceSrcEntry entry0 = d_entries[entry_off];
-        const auto* staged0_ptr = reinterpret_cast<const CommT*>(local_slot_base + entry0.group_byte_offset(g, group_stride_units)) + staged_tok_elem_off;
+        const auto* staged0_ptr =
+            reinterpret_cast<const CommT*>(staged_group_base) + static_cast<size_t>(entry0.staging_tok_off) * elems_per_token + staged_tok_elem_off;
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
           first_src_vec[u].load_cs(staged0_ptr + static_cast<size_t>(u * kWarpSize + lane_id) * static_cast<size_t>(kVec));
@@ -549,7 +545,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
 
       for (uint32_t k = 1; k < num_srcs; ++k) {
         const ReduceSrcEntry entry = d_entries[entry_off + k];
-        const auto* staged_base_ptr = reinterpret_cast<const CommT*>(local_slot_base + entry.group_byte_offset(g, group_stride_units)) + staged_tok_elem_off;
+        const auto* staged_base_ptr =
+            reinterpret_cast<const CommT*>(staged_group_base) + static_cast<size_t>(entry.staging_tok_off) * elems_per_token + staged_tok_elem_off;
         AlignedVec<CommT, kVec> src_vec[kUnroll];
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -648,7 +645,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
 
       for (uint32_t k = 0; k < num_srcs; ++k) {
         const ReduceSrcEntry entry = d_entries[entry_off + k];
-        const auto* staged_base_ptr = reinterpret_cast<const CommT*>(local_slot_base + entry.group_byte_offset(g, group_stride_units)) + staged_tok_elem_off;
+        const auto* staged_base_ptr =
+            reinterpret_cast<const CommT*>(staged_group_base) + static_cast<size_t>(entry.staging_tok_off) * elems_per_token + staged_tok_elem_off;
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
           const size_t vec_in_tile = static_cast<size_t>(u * kWarpSize + lane_id);
@@ -717,6 +715,11 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     }
   }
 
+  if (is_leader && s2g_in_flight > 0) {
+    cp_async_bulk_wait_group_0();
+  }
+  __syncwarp();
+
   if constexpr (kEnableSingleSrcTmaG2S) {
     if (is_leader) {
 #pragma unroll
@@ -740,12 +743,12 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
     uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
+    const __grid_constant__ ReduceOwnerGroupHints hints,
     LseT* __restrict__ output_lse_ptr,
     int num_groups,
     size_t out_num_tokens,
     size_t num_heads,
     size_t head_dim,
-    uint32_t group_stride_units,
     uint32_t macro_chunk_tokens,
     bool acc_reduce,
     int buf_idx,
@@ -907,7 +910,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
         const bool zero_inp_w = (inp_w_acc == AccT(0));
 
         for (int g = 0; g < num_groups; ++g) {
-          const auto* staged_g_ptr = reinterpret_cast<const CommT*>(local_slot_base + entry.group_byte_offset(g, group_stride_units)) + staged_head_elem_base;
+          const auto* staged_g_ptr = reinterpret_cast<const CommT*>(local_slot_base + static_cast<size_t>(hints.group_base_units[g]) * kDataUnitBytes) +
+              static_cast<size_t>(entry.staging_tok_off) * elems_per_token + staged_head_elem_base;
 #pragma unroll
           for (int i = 0; i < kItemsPerLane; ++i) {
             const size_t d = d_base + static_cast<size_t>(i * kWarpSize + lane_id);
@@ -969,6 +973,11 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
       }
     }
   }
+
+  if (is_leader && s2g_in_flight > 0) {
+    cp_async_bulk_wait_group_0();
+  }
+  __syncwarp();
 
   reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);
 }

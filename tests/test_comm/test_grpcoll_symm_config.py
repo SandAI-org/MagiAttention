@@ -26,6 +26,7 @@ from unittest import TestCase
 
 import magi_attention
 from magi_attention import env
+from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
 from magi_attention.comm.primitive.grpcoll._mgr import (
     _SYMM_BUFFER_SPECS,
     _ensure_symm_comm_extension_loaded,
@@ -138,12 +139,32 @@ class TestGrpCollSymmConfig(TestCase):
             magi_attn_comm_symm.kMaxDebugWaitTimeoutMs,
             env.comm._MAX_DEBUG_WAIT_TIMEOUT_MS,
         )
-        for spec_key, (_, buf_idx, num_slots) in _SYMM_BUFFER_SPECS.items():
+        for spec_key, (_, buf_idx) in _SYMM_BUFFER_SPECS.items():
             self.assertGreaterEqual(buf_idx, 0, msg=spec_key)
             self.assertLess(buf_idx, magi_attn_comm_symm.kNumBuffers, msg=spec_key)
-            self.assertGreaterEqual(num_slots, 1, msg=spec_key)
-            self.assertLessEqual(num_slots, magi_attn_comm_symm.kMaxSlots, msg=spec_key)
         _ensure_symm_comm_extension_loaded()
+
+    def test_grpcoll_config_symm_num_slots_default_and_positional(self) -> None:
+        self.assertEqual(GrpCollConfig().symm_num_slots, 4)
+        self.assertEqual(GrpCollConfig(24, 6, 256, 6, 128).symm_num_slots, 4)
+        self.assertEqual(
+            GrpCollConfig.get_default_group_cast_config(8).symm_num_slots, 4
+        )
+        self.assertEqual(
+            GrpCollConfig.get_default_group_reduce_config(8).symm_num_slots, 4
+        )
+
+    @parameterize("valid_slots", [2, 4, 8])
+    def test_grpcoll_config_symm_num_slots_valid(self, valid_slots: int) -> None:
+        cfg = GrpCollConfig(symm_num_slots=valid_slots)
+        self.assertEqual(cfg.symm_num_slots, valid_slots)
+
+    @parameterize("invalid_slots", [0, 1, -1, 9, 16, True, False, 1.5, "4", None])
+    def test_grpcoll_config_symm_num_slots_invalid_raises(
+        self, invalid_slots: object
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, "symm_num_slots"):
+            GrpCollConfig(symm_num_slots=invalid_slots)  # type: ignore[arg-type]
 
     def test_native_grpcoll_impl_enum_reexport(self) -> None:
         self.assertIs(NativeGrpCollImpl, EnumNativeGrpCollImpl)

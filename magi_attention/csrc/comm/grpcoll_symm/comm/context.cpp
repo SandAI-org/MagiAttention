@@ -292,32 +292,18 @@ void DeviceStreamPool::validate_group(const std::vector<int>& group_ranks) const
   SYMM_HOST_ASSERT(!group_ranks.empty() && group_ranks.size() <= static_cast<size_t>(kMaxLsaRanks), "group_ranks size must be within [1, kMaxLsaRanks]");
 
   check_connection_headroom(std::max(active_streams_, 1));
-
-  if (bound_group_ranks_.has_value()) {
-    SYMM_HOST_ASSERT(
-        bound_group_ranks_.value() == group_ranks,
-        "Mismatched ProcessGroup global rank membership on CUDA device " + std::to_string(device_id_) +
-            ": all SymmContext instances sharing a device stream pool must have identical group_ranks");
-  }
 }
 
 void DeviceStreamPool::bind_group(const std::vector<int>& group_ranks) {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (bound_group_ranks_.has_value()) {
-    SYMM_HOST_ASSERT(
-        bound_group_ranks_.value() == group_ranks,
-        "Mismatched ProcessGroup global rank membership on CUDA device " + std::to_string(device_id_) +
-            ": all SymmContext instances sharing a device stream pool must have identical group_ranks");
-  } else {
-    bound_group_ranks_ = group_ranks;
-  }
+  SYMM_HOST_ASSERT(!group_ranks.empty() && group_ranks.size() <= static_cast<size_t>(kMaxLsaRanks), "group_ranks size must be within [1, kMaxLsaRanks]");
   ++bound_contexts_;
 }
 
 void DeviceStreamPool::unbind_group() noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (bound_contexts_ > 0 && --bound_contexts_ == 0) {
-    bound_group_ranks_.reset();
+  if (bound_contexts_ > 0) {
+    --bound_contexts_;
   }
 }
 
@@ -382,12 +368,7 @@ int DeviceStreamPool::active_symm_streams() const {
 
 bool DeviceStreamPool::has_bound_group() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return bound_group_ranks_.has_value();
-}
-
-std::vector<int> DeviceStreamPool::bound_group_ranks() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return bound_group_ranks_.value_or(std::vector<int>{});
+  return bound_contexts_ > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +412,49 @@ void drain_nccl_comm_noexcept(ncclComm_t comm) noexcept {
       std::this_thread::yield();
     }
   } while (async_state == ncclInProgress);
+}
+
+void deregister_buffer_window(SymmWindow& win, int buf_idx, int active_leases, int device_id, const char* window_label) {
+  SYMM_HOST_ASSERT(
+      active_leases == 0,
+      "Cannot deregister " + std::string(window_label) + " for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_leases) +
+          " zero-copy slot lease(s) are active");
+  if (!win.is_registered()) {
+    return;
+  }
+  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id));
+  CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+  win.deregister();
+}
+
+bool try_resolve_window_ptr(
+    const SymmWindow& win,
+    uintptr_t ptr,
+    size_t min_bytes,
+    int group_size,
+    LsaPeerAddrs& out_peer_bases,
+    uint64_t& out_self_byte_off,
+    bool& out_matched_address) noexcept {
+  if (!win.is_registered()) {
+    return false;
+  }
+  const uintptr_t base = reinterpret_cast<uintptr_t>(win.local_ptr());
+  const size_t win_sz = win.size();
+  const bool in_window = (min_bytes == 0) ? (ptr >= base && (ptr - base) <= win_sz) : (ptr >= base && (ptr - base) < win_sz);
+  if (!in_window) {
+    return false;
+  }
+  out_matched_address = true;
+  const size_t byte_off = static_cast<size_t>(ptr - base);
+  if (min_bytes > win_sz - byte_off) {
+    return false;
+  }
+  const auto& peer_bases = win.lsa_peer_addrs();
+  for (int r = 0; r < group_size; ++r) {
+    out_peer_bases.addr[r] = static_cast<uintptr_t>(peer_bases[static_cast<size_t>(r)]);
+  }
+  out_self_byte_off = static_cast<uint64_t>(byte_off);
+  return true;
 }
 
 } // namespace
@@ -681,9 +705,9 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
   const int cc_major = get_cuda_device_attribute(device_id_, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
   multimem_enabled_ = (props.multimemSupport != 0) && (cc_major >= 9) && (group_size_ >= 2);
 
-  // Validate hardware stream-connection headroom and identical per-device PG membership
-  // before checking LSA team rank order or issuing collective NCCL window registration,
-  // and latch bound_group_ranks_ only after workspace_window_ registration succeeds.
+  // Validate hardware stream-connection headroom and group bounds before checking LSA team
+  // rank order or issuing collective NCCL window registration, and register context lifetime
+  // on DeviceStreamPool only after workspace_window_ registration succeeds.
   auto& stream_pool = DeviceStreamPool::instance(device_id_);
   stream_pool.validate_group(group_ranks_);
 
@@ -740,6 +764,9 @@ void SymmContext::close_impl(bool from_dtor) {
     }
   }
   for (int b = 0; b < kNumBuffers; ++b) {
+    if (direct_out_windows_[static_cast<size_t>(b)].is_registered()) {
+      direct_out_windows_[static_cast<size_t>(b)].deregister();
+    }
     if (data_windows_[static_cast<size_t>(b)].is_registered()) {
       data_windows_[static_cast<size_t>(b)].deregister();
     }
@@ -828,17 +855,62 @@ void SymmContext::deregister_data_window(int buf_idx) {
   check_open();
   check_buf_idx(buf_idx);
   const size_t idx = static_cast<size_t>(buf_idx);
-  SYMM_HOST_ASSERT(
-      active_slot_leases_[idx] == 0,
-      "Cannot deregister symmetric data window for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_slot_leases_[idx]) +
-          " zero-copy slot lease(s) are active");
-  SymmWindow& win = data_windows_[idx];
-  if (!win.is_registered()) {
-    return;
-  }
+  deregister_buffer_window(data_windows_[idx], buf_idx, active_slot_leases_[idx], device_id_, "symmetric data window");
+}
+
+at::Tensor SymmContext::ensure_direct_output_pool(int buf_idx, size_t min_bytes) {
+  check_open();
+  check_buf_idx(buf_idx);
+  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, "ensure_direct_output_pool requires min_bytes in (0, SIZE_MAX - (kSlotAlignBytes - 1)]");
+
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
-  CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-  win.deregister();
+  const size_t target_bytes = align_up(min_bytes, kSlotAlignBytes);
+  SymmWindow& pool_win = direct_out_windows_[static_cast<size_t>(buf_idx)];
+
+  if (!pool_win.is_registered() || pool_win.size() < target_bytes) {
+    const int leases = active_slot_leases_[static_cast<size_t>(buf_idx)];
+    SYMM_HOST_ASSERT(
+        leases == 0,
+        "Cannot grow or register symmetric direct output pool for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(leases) +
+            " zero-copy slot lease(s) are active");
+
+    if (pool_win.is_registered()) {
+      // Synchronize local device work before collective registration of the enlarged pool;
+      // the collective ncclCommWindowRegister barrier ensures all peers have drained old-pool
+      // operations before any rank deregisters and frees its previous window.
+      CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+      SymmWindow new_win(comm_, target_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/false);
+      pool_win.deregister();
+      pool_win = std::move(new_win);
+    } else {
+      pool_win = SymmWindow(comm_, target_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/false);
+    }
+  }
+
+  // Growing the pool deregisters and frees the previous window, invalidating any tensor views
+  // returned by earlier smaller ensure_direct_output_pool calls.
+  SYMM_HOST_ASSERT(pool_win.size() <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "ensure_direct_output_pool window size exceeds int64_t");
+  const auto opts = torch::TensorOptions().dtype(at::kByte).device(torch::kCUDA, device_id_);
+  return torch::from_blob(pool_win.local_ptr(), {static_cast<int64_t>(pool_win.size())}, opts);
+}
+
+bool SymmContext::has_direct_output_pool(int buf_idx) const {
+  check_open();
+  check_buf_idx(buf_idx);
+  return direct_out_windows_[static_cast<size_t>(buf_idx)].is_registered();
+}
+
+size_t SymmContext::direct_output_pool_size(int buf_idx) const {
+  check_open();
+  check_buf_idx(buf_idx);
+  return direct_out_windows_[static_cast<size_t>(buf_idx)].size();
+}
+
+void SymmContext::deregister_direct_output_pool(int buf_idx) {
+  check_open();
+  check_buf_idx(buf_idx);
+  const size_t idx = static_cast<size_t>(buf_idx);
+  deregister_buffer_window(direct_out_windows_[idx], buf_idx, active_slot_leases_[idx], device_id_, "symmetric direct output pool");
 }
 
 at::Tensor SymmContext::allocate_symm_tensor(const std::vector<int64_t>& sizes, at::ScalarType dtype) {
@@ -894,24 +966,24 @@ bool SymmContext::resolve_symm_tensor(const void* ptr, size_t min_bytes, LsaPeer
     return false;
   }
   const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+  bool matched_address = false;
+  for (int b = 0; b < kNumBuffers; ++b) {
+    if (try_resolve_window_ptr(direct_out_windows_[static_cast<size_t>(b)], p, min_bytes, group_size_, out_peer_bases, out_self_byte_off, matched_address)) {
+      return true;
+    }
+    if (matched_address) {
+      return false;
+    }
+  }
   for (const auto& user_win : user_windows_) {
-    if (user_win == nullptr || !user_win->is_registered()) {
+    if (user_win == nullptr) {
       continue;
     }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(user_win->local_ptr());
-    const size_t win_sz = user_win->size();
-    const bool in_window = (min_bytes == 0) ? (p >= base && (p - base) <= win_sz) : (p >= base && (p - base) < win_sz);
-    if (in_window) {
-      const size_t byte_off = static_cast<size_t>(p - base);
-      if (min_bytes > win_sz - byte_off) {
-        return false;
-      }
-      const auto& peer_bases = user_win->lsa_peer_addrs();
-      for (int r = 0; r < group_size_; ++r) {
-        out_peer_bases.addr[r] = static_cast<uintptr_t>(peer_bases[static_cast<size_t>(r)]);
-      }
-      out_self_byte_off = static_cast<uint64_t>(byte_off);
+    if (try_resolve_window_ptr(*user_win, p, min_bytes, group_size_, out_peer_bases, out_self_byte_off, matched_address)) {
       return true;
+    }
+    if (matched_address) {
+      return false;
     }
   }
   return false;

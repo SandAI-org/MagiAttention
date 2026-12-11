@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Union
 
 import torch
@@ -27,41 +28,37 @@ from magi_attention.utils.metaclass import SingletonMeta
 
 from ._buffer import GrpCollBuffer
 from ._config import GrpCollConfig
-from ._symm_buffer import SymmGrpCollBuffer, load_symm_comm_extension
+from ._symm_buffer import SymmCommExtension, SymmGrpCollBuffer, load_symm_comm_extension
 
 if TYPE_CHECKING:
     import magi_attention.magi_attn_comm_symm as symm
 
 __all__ = ["grpcoll_buffer_mgr"]
 
-_SYMM_BUFFER_SPECS: dict[str, tuple[str, int, int]] = {
-    "default": (GrpCollBufferName.GroupCastDefault.value, 0, 4),
+_SYMM_BUFFER_SPECS: dict[str, tuple[str, int]] = {
+    "default": (GrpCollBufferName.GroupCastDefault.value, 0),
     GrpCollBufferName.GroupCastDefault.value: (
         GrpCollBufferName.GroupCastDefault.value,
         0,
-        4,
     ),
     GrpCollBufferName.GroupReduceDefault.value: (
         GrpCollBufferName.GroupReduceDefault.value,
         1,
-        4,
     ),
     GrpCollBufferName.GroupCastQO.value: (
         GrpCollBufferName.GroupCastQO.value,
         2,
-        4,
     ),
     GrpCollBufferName.GroupReduceQO.value: (
         GrpCollBufferName.GroupReduceQO.value,
         3,
-        4,
     ),
 }
 
 
 def _resolve_symm_buffer_spec(
     buffer_name: Union[str, GrpCollBufferName],
-) -> tuple[str, int, int]:
+) -> tuple[str, int]:
     raw_key = (
         buffer_name.value
         if isinstance(buffer_name, GrpCollBufferName)
@@ -82,21 +79,25 @@ def _ensure_v1_comm_extension_loaded() -> None:
     importlib.import_module("magi_attention.magi_attn_comm.grpcoll")
 
 
-def _ensure_symm_comm_extension_loaded() -> None:
+def _ensure_symm_comm_extension_loaded() -> SymmCommExtension:
     symm_ext = load_symm_comm_extension()
     num_buffers = int(symm_ext.kNumBuffers)
-    max_slots = int(symm_ext.kMaxSlots)
-    for spec_key, (_, buf_idx, num_slots) in _SYMM_BUFFER_SPECS.items():
+    for spec_key, (_, buf_idx) in _SYMM_BUFFER_SPECS.items():
         if not (0 <= buf_idx < num_buffers):
             raise RuntimeError(
                 f"_SYMM_BUFFER_SPECS[{spec_key!r}] buf_idx={buf_idx} "
                 f"out of range [0, {num_buffers})"
             )
-        if not (1 <= num_slots <= max_slots):
-            raise RuntimeError(
-                f"_SYMM_BUFFER_SPECS[{spec_key!r}] num_slots={num_slots} "
-                f"out of range [1, {max_slots}]"
-            )
+    return symm_ext
+
+
+def _validate_symm_num_slots(symm_ext: SymmCommExtension, num_slots: int) -> int:
+    max_slots = int(symm_ext.kMaxSlots)
+    if not (2 <= num_slots <= max_slots):
+        raise ValueError(
+            f"GrpCollConfig.symm_num_slots={num_slots} out of range [2, {max_slots}]"
+        )
+    return num_slots
 
 
 class GrpCollBufferMgr(metaclass=SingletonMeta):
@@ -113,6 +114,10 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         self._group_to_symm_ctx: dict[dist.ProcessGroup, symm.SymmContext] = {}
         self._group_to_config: dict[dist.ProcessGroup, GrpCollConfig] = {}
         self._group_to_common_args: dict[dist.ProcessGroup, dict[str, Any]] = {}
+        self._derived_subgroups: dict[
+            dist.ProcessGroup, set[dist.ProcessGroup]
+        ] = defaultdict(set)
+        self._auto_initialized_derived: set[dist.ProcessGroup] = set()
 
     def initialize(
         self,
@@ -128,7 +133,8 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         if impl == NativeGrpCollImpl.V1:
             _ensure_v1_comm_extension_loaded()
         elif impl == NativeGrpCollImpl.SYMM:
-            _ensure_symm_comm_extension_loaded()
+            symm_ext = _ensure_symm_comm_extension_loaded()
+            _validate_symm_num_slots(symm_ext, config.symm_num_slots)
 
         buffer_args = config.to_buffer_args()
         buffer_args.update(kwargs)
@@ -166,12 +172,22 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
     ) -> SymmGrpCollBuffer:
         """Retrieve or lazily create a ``SymmGrpCollBuffer`` for ``(group, buffer_name)``."""
         self.check_initialized(group=group)
-        canonical_key, buf_idx, num_slots = _resolve_symm_buffer_spec(buffer_name)
+        canonical_key, buf_idx = _resolve_symm_buffer_spec(buffer_name)
         key = (group, NativeGrpCollImpl.SYMM, canonical_key)
+
+        config = self._group_to_config[group]
+        symm_ext = load_symm_comm_extension()
+        num_slots = _validate_symm_num_slots(symm_ext, config.symm_num_slots)
 
         existing = self._buffers.get(key)
         if existing is not None:
             assert isinstance(existing, SymmGrpCollBuffer)
+            if existing.num_slots != num_slots:
+                raise RuntimeError(
+                    f"Existing SymmGrpCollBuffer {canonical_key!r} has num_slots={existing.num_slots}, "
+                    f"which mismatches configured symm_num_slots={num_slots}; "
+                    f"release the group before changing symm_num_slots."
+                )
             return existing
 
         ctx = self._get_or_create_symm_context(group)
@@ -180,7 +196,7 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
             ctx=ctx,
             buf_idx=buf_idx,
             num_slots=num_slots,
-            config=self._group_to_config[group],
+            config=config,
         )
         self._buffers[key] = new_buf
         return new_buf
@@ -220,7 +236,7 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         """Release and destroy a specific named buffer for a group."""
         self.check_initialized(group=group)
         if env.comm.native_grpcoll_impl() == NativeGrpCollImpl.SYMM:
-            canonical_key, _, _ = _resolve_symm_buffer_spec(buffer_name)
+            canonical_key, _ = _resolve_symm_buffer_spec(buffer_name)
             symm_key = (group, NativeGrpCollImpl.SYMM, canonical_key)
             symm_buf = self._buffers.get(symm_key)
             if symm_buf is None:
@@ -243,11 +259,40 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
         self._buffers.pop(v1_key, None)
         dist.barrier(group)
 
+    def ensure_derived_group_initialized(
+        self,
+        parent_group: dist.ProcessGroup,
+        derived_group: dist.ProcessGroup,
+    ) -> None:
+        """Initialize ``derived_group`` from ``parent_group`` config and track cascading release ownership."""
+        if self._is_initialized(derived_group):
+            if self._is_initialized(parent_group):
+                derived_cfg = self.get_config(derived_group)
+                parent_cfg = self.get_config(parent_group)
+                if derived_cfg != parent_cfg:
+                    raise RuntimeError(
+                        f"Derived group config {derived_cfg} does not match parent group config {parent_cfg}"
+                    )
+                if derived_group in self._auto_initialized_derived:
+                    self._derived_subgroups[parent_group].add(derived_group)
+            return
+
+        self.check_initialized(group=parent_group)
+        self.initialize(group=derived_group, config=self.get_config(parent_group))
+        self._auto_initialized_derived.add(derived_group)
+        self._derived_subgroups[parent_group].add(derived_group)
+
     def release_group(self, group: dist.ProcessGroup) -> None:
         """
-        Release all buffers and any symmetric context belonging to a group.
+        Release all buffers and any symmetric context belonging to a group,
+        then cascade-release derived subgroups no longer owned by other parents.
         Exceptions on SYMM buffer/context teardown are never swallowed.
         """
+        self._auto_initialized_derived.discard(group)
+        derived_set = self._derived_subgroups.pop(group, set())
+        for remaining_derived in self._derived_subgroups.values():
+            remaining_derived.discard(group)
+
         symm_keys = [
             k for k in self._buffers if k[0] is group and k[1] == NativeGrpCollImpl.SYMM
         ]
@@ -272,6 +317,15 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
 
         self._group_to_config.pop(group, None)
         self._group_to_common_args.pop(group, None)
+
+        for sub_grp in derived_set:
+            if sub_grp is group:
+                continue
+            if any(
+                sub_grp in remaining for remaining in self._derived_subgroups.values()
+            ):
+                continue
+            self.release_group(sub_grp)
 
     def _is_initialized(self, group: dist.ProcessGroup) -> bool:
         return group in self._group_to_config
@@ -310,6 +364,8 @@ class GrpCollBufferMgr(metaclass=SingletonMeta):
             self._group_to_symm_ctx.clear()
             self._group_to_config.clear()
             self._group_to_common_args.clear()
+            self._derived_subgroups.clear()
+            self._auto_initialized_derived.clear()
         except Exception:
             pass
 

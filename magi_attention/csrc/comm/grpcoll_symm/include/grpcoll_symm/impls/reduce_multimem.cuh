@@ -118,11 +118,9 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
     uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
+    const __grid_constant__ ReduceMultimemGroupHints hints,
     int num_groups,
     size_t out_num_tokens,
-    size_t elems_per_token,
-    uint32_t mm_group_stride_units,
-    uint32_t uni_group_stride_units,
     bool acc_reduce,
     uint8_t remote_wait_mask,
     int buf_idx,
@@ -161,10 +159,7 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
   const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
   const bool is_leader = elect_one_sync();
 
-  const size_t vecs_per_token = elems_per_token / static_cast<size_t>(kVec);
-  const size_t total_vecs_per_group = out_num_tokens * vecs_per_token;
-  const size_t tiles_per_group = ceil_div(total_vecs_per_group, kWarpTileVecs);
-  const size_t total_tiles = static_cast<size_t>(num_groups) * tiles_per_group;
+  const size_t total_tiles = hints.tile_prefix[num_groups];
   const size_t num_cta_tiles = ceil_div(total_tiles, static_cast<size_t>(kWarpsPerBlock));
 
   bool has_cached_split = false;
@@ -179,14 +174,20 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
       continue;
     }
 
-    const int g = (num_groups == 1) ? 0 : static_cast<int>(tile_idx / tiles_per_group);
-    const size_t tile_in_group = (num_groups == 1) ? tile_idx : (tile_idx - static_cast<size_t>(g) * tiles_per_group);
+    int g = 0;
+    if (num_groups > 1 && tile_idx >= hints.tile_prefix[1]) {
+      g = (num_groups > 2 && tile_idx >= hints.tile_prefix[2]) ? 2 : 1;
+    }
+    const size_t tile_in_group = tile_idx - hints.tile_prefix[g];
+    const size_t vecs_per_token = hints.vecs_per_token[g];
+    const size_t total_vecs_per_group = hints.total_vecs[g];
     const size_t tile_vec_start = tile_in_group * kWarpTileVecs;
     if (tile_vec_start >= total_vecs_per_group) {
       continue;
     }
     const size_t rem_vecs = total_vecs_per_group - tile_vec_start;
     const size_t valid_vecs = rem_vecs < kWarpTileVecs ? rem_vecs : kWarpTileVecs;
+    const size_t vec_bytes_per_token = vecs_per_token * static_cast<size_t>(kVec) * sizeof(CommT);
 
     const uint32_t start_sched_tok = static_cast<uint32_t>(tile_vec_start / vecs_per_token);
     if (!has_cached_split || start_sched_tok < cached_sp.sched_token_off || (start_sched_tok - cached_sp.sched_token_off) >= cached_sp.num_tokens) {
@@ -212,7 +213,7 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
 
       AlignedVec<CommT, kVec> mm_vec[kUnroll];
       if (sp_mode == MultimemSplitMode::kMultimem) {
-        const size_t group_byte_off = (static_cast<size_t>(sp.staging_off16()) + static_cast<size_t>(g) * static_cast<size_t>(mm_group_stride_units)) * kDataUnitBytes;
+        const size_t group_byte_off = static_cast<size_t>(hints.mm_base_units[g]) * kDataUnitBytes + static_cast<size_t>(sp.staging_tok_off()) * vec_bytes_per_token;
         const auto* mc_split_ptr = reinterpret_cast<const CommT*>(mc_slot_base + group_byte_off);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -220,7 +221,7 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
           multimem_load_reduce_vec<CommT, kVec>(mm_vec[u], mc_split_ptr + vec_off * static_cast<size_t>(kVec));
         }
       } else if (sp_mode == MultimemSplitMode::kUnicast) {
-        const size_t group_byte_off = (static_cast<size_t>(sp.staging_off16()) + static_cast<size_t>(g) * static_cast<size_t>(uni_group_stride_units)) * kDataUnitBytes;
+        const size_t group_byte_off = static_cast<size_t>(hints.uni_base_units[g]) * kDataUnitBytes + static_cast<size_t>(sp.staging_tok_off()) * vec_bytes_per_token;
         const auto* uni_split_ptr = reinterpret_cast<const CommT*>(local_slot_base + group_byte_off);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -337,12 +338,12 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
         AlignedVec<CommT, kVec> mm_v;
         if (lane_mode == MultimemSplitMode::kMultimem) {
           const size_t group_byte_off =
-              (static_cast<size_t>(lane_sp.staging_off16()) + static_cast<size_t>(g) * static_cast<size_t>(mm_group_stride_units)) * kDataUnitBytes;
+              static_cast<size_t>(hints.mm_base_units[g]) * kDataUnitBytes + static_cast<size_t>(lane_sp.staging_tok_off()) * vec_bytes_per_token;
           const auto* mc_split_ptr = reinterpret_cast<const CommT*>(mc_slot_base + group_byte_off);
           multimem_load_reduce_vec<CommT, kVec>(mm_v, mc_split_ptr + lane_rel_vec * static_cast<size_t>(kVec));
         } else if (lane_mode == MultimemSplitMode::kUnicast) {
           const size_t group_byte_off =
-              (static_cast<size_t>(lane_sp.staging_off16()) + static_cast<size_t>(g) * static_cast<size_t>(uni_group_stride_units)) * kDataUnitBytes;
+              static_cast<size_t>(hints.uni_base_units[g]) * kDataUnitBytes + static_cast<size_t>(lane_sp.staging_tok_off()) * vec_bytes_per_token;
           const auto* uni_split_ptr = reinterpret_cast<const CommT*>(local_slot_base + group_byte_off);
           mm_v.load_cs(uni_split_ptr + lane_rel_vec * static_cast<size_t>(kVec));
         }
@@ -416,6 +417,11 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
       }
     }
   }
+
+  if (is_leader && s2g_in_flight > 0) {
+    cp_async_bulk_wait_group_0();
+  }
+  __syncwarp();
 
   reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);
 }

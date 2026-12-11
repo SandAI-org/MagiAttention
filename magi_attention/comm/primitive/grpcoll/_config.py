@@ -52,9 +52,18 @@ class GrpCollConfig:
     # NOTE: set it to a positive value (e.g. `int(1e9)`)
     # if and only if internode communication is required
     num_rdma_bytes: int = 0
+    # Number of symmetric-memory slots per buffer for native symm grpcoll (`2..8`).
+    symm_num_slots: int = 4
 
     def __post_init__(self):
-        pass
+        if (
+            not isinstance(self.symm_num_slots, int)
+            or isinstance(self.symm_num_slots, bool)
+            or not (2 <= self.symm_num_slots <= 8)
+        ):
+            raise ValueError(
+                f"symm_num_slots must be an integer in [2, 8], got {self.symm_num_slots!r}"
+            )
 
     def to_kernel_config(self) -> "Config":
         if _NativeConfig is None:

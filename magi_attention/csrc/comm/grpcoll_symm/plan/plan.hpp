@@ -77,6 +77,7 @@ struct TransferPlan {
   // True iff the plan qualifies for 0-SM Copy Engine bulk transfers (bounded segment
   // count and large average contiguous segment size without dtype conversion or LSE).
   bool can_use_ce = false;
+  bool requires_dtype_cast = false;
 
   // Peer handshake sets (strictly ascending remote LSA ranks in [0, world_size), excluding rank).
   bool has_self_target = false;
@@ -105,8 +106,8 @@ struct TransferPlan {
   bool mm_prefer_direct_symm_out = false;
   size_t total_mm_tokens = 0;
   uint64_t total_mm_bytes = 0;
-  uint32_t mm_group_stride_units = 0;
-  uint32_t mm_unicast_group_stride_units = 0;
+  std::array<uint32_t, kMaxDataGroups> mm_group_base_units = {0, 0, 0};
+  std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units = {0, 0, 0};
   std::vector<int> mm_remote_notify_ranks;
   std::vector<int> mm_remote_wait_ranks;
   std::vector<CeSegment> mm_ce_segments;
