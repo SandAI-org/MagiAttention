@@ -114,19 +114,19 @@ SYMM_STATIC_ASSERT(
 
 // 16-byte staged contribution entry within an owner reduction split.
 // Entries for each split are ordered in strictly ascending src_rank order for deterministic reduction.
-// staging_off16 is in 16-byte units from the owner slot base (group 0);
+// staging_tok_off is the starting token index within each data group's staging region;
 // lse_staging_off4 is in 4-byte units from the owner slot base;
 // src_rel_tok_off and chunk_base_idx map token `tok_in_split` to macro-chunk
 // `chunk_base_idx + (src_rel_tok_off + tok_in_split) / macro_chunk_tokens`.
 struct alignas(16) ReduceSrcEntry {
-  uint32_t staging_off16;
+  uint32_t staging_tok_off;
   uint32_t lse_staging_off4;
   uint32_t src_rel_tok_off;
   uint16_t chunk_base_idx;
   uint16_t src_rank;
 
-  __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(int group_idx, uint32_t group_stride_units) const {
-    return (static_cast<size_t>(staging_off16) + static_cast<size_t>(group_idx) * static_cast<size_t>(group_stride_units)) * kDataUnitBytes;
+  __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(uint32_t group_base_units, size_t comm_tb_bytes, size_t tok_in_split) const {
+    return static_cast<size_t>(group_base_units) * kDataUnitBytes + (static_cast<size_t>(staging_tok_off) + tok_in_split) * comm_tb_bytes;
   }
 
   __host__ __device__ __forceinline__ constexpr size_t lse_byte_offset() const {
@@ -138,6 +138,20 @@ SYMM_STATIC_ASSERT(sizeof(ReduceSrcEntry) == 16 && alignof(ReduceSrcEntry) == 16
 SYMM_STATIC_ASSERT(
     std::is_standard_layout_v<ReduceSrcEntry>&& std::is_trivially_copyable_v<ReduceSrcEntry>,
     "ReduceSrcEntry must be standard-layout and trivially copyable");
+
+// Per-group staging base units and warp-tile partition prefix passed by value to reduce_owner kernels.
+struct alignas(16) ReduceOwnerGroupHints {
+  size_t elems_per_token[kMaxDataGroups];
+  size_t vecs_per_token[kMaxDataGroups];
+  size_t tile_prefix[kMaxDataGroups + 1];
+  uint32_t group_base_units[kMaxDataGroups];
+  uint32_t pad0;
+};
+
+SYMM_STATIC_ASSERT(sizeof(ReduceOwnerGroupHints) == 96 && alignof(ReduceOwnerGroupHints) == 16, "ReduceOwnerGroupHints must be 96 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<ReduceOwnerGroupHints>&& std::is_trivially_copyable_v<ReduceOwnerGroupHints>,
+    "ReduceOwnerGroupHints must be standard-layout and trivially copyable");
 
 // Pre-resolved intra-node LSA peer base addresses passed by value to device kernels.
 struct alignas(16) LsaPeerAddrs {
@@ -164,30 +178,30 @@ enum class MultimemSplitMode : uint32_t {
   kZeroSource = 2u,
 };
 
-// 30-bit 16-byte unit offset span (2^30 * 16 B = 16 GiB for group 0 base within a single slot).
-constexpr uint32_t kMaxMultimemStagingOffset16 = 0x3FFFFFFFu;
+// 30-bit token index span (up to 1 Gi - 1 tokens within the multimem or unicast sub-region).
+constexpr uint32_t kMaxMultimemStagingTokens = 0x3FFFFFFFu;
 
 // 16-byte owner reduction descriptor for NVSwitch multimem single-hop sum reduction.
-// staging_off16_and_mode packs 30-bit group-0 16-byte offset in [0:29] and 2-bit MultimemSplitMode in [30:31]:
-// - kMultimem   (0): 128-bit multimem.ld_reduce.global.add from mc_slot_base + (staging_off16 + g * mm_group_stride_units) * 16
-// - kUnicast    (1): 128-bit ld.global.cs.v4.u32 from local_slot_base + (staging_off16 + g * uni_group_stride_units) * 16
+// staging_tok_and_mode packs 30-bit staging token offset in [0:29] and 2-bit MultimemSplitMode in [30:31]:
+// - kMultimem   (0): 128-bit multimem.ld_reduce.global.add from mc_slot_base + mm_base_units[g] * 16 + staging_tok_off * comm_tb[g]
+// - kUnicast    (1): 128-bit ld.global.cs.v4.u32 from local_slot_base + uni_base_units[g] * 16 + staging_tok_off * comm_tb[g]
 // - kZeroSource (2): 0-source uncovered split (writes 0 when !acc_reduce, skipped when acc_reduce)
 struct alignas(16) MultimemReduceSplitDesc {
   uint32_t sched_token_off;
   uint32_t out_token_off;
   uint32_t num_tokens;
-  uint32_t staging_off16_and_mode;
+  uint32_t staging_tok_and_mode;
 
-  static __host__ __device__ __forceinline__ constexpr uint32_t pack_offset_and_mode(uint32_t staging_off16, MultimemSplitMode mode) noexcept {
-    return (staging_off16 & kMaxMultimemStagingOffset16) | (static_cast<uint32_t>(mode) << 30);
+  static __host__ __device__ __forceinline__ constexpr uint32_t pack_tok_and_mode(uint32_t staging_tok_off, MultimemSplitMode mode) noexcept {
+    return (staging_tok_off & kMaxMultimemStagingTokens) | (static_cast<uint32_t>(mode) << 30);
   }
 
-  __host__ __device__ __forceinline__ constexpr uint32_t staging_off16() const noexcept {
-    return staging_off16_and_mode & kMaxMultimemStagingOffset16;
+  __host__ __device__ __forceinline__ constexpr uint32_t staging_tok_off() const noexcept {
+    return staging_tok_and_mode & kMaxMultimemStagingTokens;
   }
 
   __host__ __device__ __forceinline__ constexpr MultimemSplitMode mode() const noexcept {
-    return static_cast<MultimemSplitMode>(staging_off16_and_mode >> 30);
+    return static_cast<MultimemSplitMode>(staging_tok_and_mode >> 30);
   }
 };
 
@@ -195,5 +209,22 @@ SYMM_STATIC_ASSERT(sizeof(MultimemReduceSplitDesc) == 16 && alignof(MultimemRedu
 SYMM_STATIC_ASSERT(
     std::is_standard_layout_v<MultimemReduceSplitDesc>&& std::is_trivially_copyable_v<MultimemReduceSplitDesc>,
     "MultimemReduceSplitDesc must be standard-layout and trivially copyable");
+
+// Per-group staging base units and warp-tile partition prefix passed by value to reduce_multimem_sum_kernel.
+struct alignas(16) ReduceMultimemGroupHints {
+  size_t vecs_per_token[kMaxDataGroups];
+  size_t total_vecs[kMaxDataGroups];
+  size_t tile_prefix[kMaxDataGroups + 1];
+  uint32_t mm_base_units[kMaxDataGroups];
+  uint32_t uni_base_units[kMaxDataGroups];
+  uint64_t pad0;
+};
+
+SYMM_STATIC_ASSERT(
+    sizeof(ReduceMultimemGroupHints) == 112 && alignof(ReduceMultimemGroupHints) == 16,
+    "ReduceMultimemGroupHints must be 112 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<ReduceMultimemGroupHints>&& std::is_trivially_copyable_v<ReduceMultimemGroupHints>,
+    "ReduceMultimemGroupHints must be standard-layout and trivially copyable");
 
 } // namespace magi_attn_comm::grpcoll_symm

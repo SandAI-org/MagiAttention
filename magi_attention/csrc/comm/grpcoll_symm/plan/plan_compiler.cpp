@@ -78,7 +78,7 @@ void validate_world_and_rank(int rank, int world_size) {
   SYMM_HOST_ASSERT(rank >= 0 && rank < world_size, "rank must be in [0, world_size)");
 }
 
-int validate_tb_vectors(const std::vector<size_t>& input_tb, const std::vector<size_t>& comm_tb, const std::vector<size_t>& output_tb, bool is_reduce) {
+int validate_tb_vectors(const std::vector<size_t>& input_tb, const std::vector<size_t>& comm_tb, const std::vector<size_t>& output_tb, bool is_reduce, bool has_lse) {
   const size_t num_groups = input_tb.size();
   SYMM_HOST_ASSERT(num_groups >= 1 && num_groups <= static_cast<size_t>(kMaxDataGroups), "num_groups must be in [1, 3]");
   SYMM_HOST_ASSERT(comm_tb.size() == num_groups && output_tb.size() == num_groups, "input_tb, comm_tb, and output_tb must all have length num_groups");
@@ -92,15 +92,47 @@ int validate_tb_vectors(const std::vector<size_t>& input_tb, const std::vector<s
     }
   }
 
-  if (is_reduce) {
+  if (is_reduce && num_groups > 1) {
+    const size_t gcd_ic0 = std::gcd(input_tb[0], comm_tb[0]);
+    const size_t in_r0 = input_tb[0] / gcd_ic0;
+    const size_t cm_r0 = comm_tb[0] / gcd_ic0;
+    const size_t gcd_oc0 = std::gcd(output_tb[0], comm_tb[0]);
+    const size_t out_r0 = output_tb[0] / gcd_oc0;
+    const size_t cm_or0 = comm_tb[0] / gcd_oc0;
     for (size_t g = 1; g < num_groups; ++g) {
-      SYMM_HOST_ASSERT(input_tb[g] == input_tb[0], "group_reduce requires identical input_tb across all data groups");
-      SYMM_HOST_ASSERT(comm_tb[g] == comm_tb[0], "group_reduce requires identical comm_tb across all data groups");
-      SYMM_HOST_ASSERT(output_tb[g] == output_tb[0], "group_reduce requires identical output_tb across all data groups");
+      if (has_lse) {
+        SYMM_HOST_ASSERT(input_tb[g] == input_tb[0], "group_reduce with LSE requires identical input_tb across all data groups");
+        SYMM_HOST_ASSERT(comm_tb[g] == comm_tb[0], "group_reduce with LSE requires identical comm_tb across all data groups");
+        SYMM_HOST_ASSERT(output_tb[g] == output_tb[0], "group_reduce with LSE requires identical output_tb across all data groups");
+      }
+      const size_t gcd_icg = std::gcd(input_tb[g], comm_tb[g]);
+      SYMM_HOST_ASSERT(
+          (input_tb[g] / gcd_icg) == in_r0 && (comm_tb[g] / gcd_icg) == cm_r0, "group_reduce requires consistent input/comm dtype ratio across all data groups");
+      const size_t gcd_ocg = std::gcd(output_tb[g], comm_tb[g]);
+      SYMM_HOST_ASSERT(
+          (output_tb[g] / gcd_ocg) == out_r0 && (comm_tb[g] / gcd_ocg) == cm_or0, "group_reduce requires consistent output/comm dtype ratio across all data groups");
     }
   }
 
   return static_cast<int>(num_groups);
+}
+
+bool can_fit_reduce_slot(size_t staging_tokens, int num_groups, const std::array<size_t, kMaxDataGroups>& tb_per_group, size_t max_bytes) noexcept {
+  size_t cursor = 0;
+  size_t raw_end = 0;
+  for (int g = 0; g < num_groups; ++g) {
+    const size_t tb = tb_per_group[static_cast<size_t>(g)];
+    if (tb == 0 || (tb % kDataUnitBytes) != 0 || staging_tokens > max_bytes / tb) {
+      return false;
+    }
+    const size_t g_bytes = staging_tokens * tb;
+    if (cursor > max_bytes - g_bytes) {
+      return false;
+    }
+    raw_end = cursor + g_bytes;
+    cursor = align_up(raw_end, kGroupAlignBytes);
+  }
+  return align_up(raw_end, kSlotAlignBytes) <= max_bytes;
 }
 
 void validate_rank_tensor_bounds(
@@ -392,9 +424,9 @@ TransferPlan compile_group_cast_plan(
     size_t num_heads,
     size_t lse_elem_bytes) {
   validate_world_and_rank(rank, world_size);
-  const int num_groups = validate_tb_vectors(input_tb, comm_tb, output_tb, /*is_reduce=*/false);
   const bool has_lse = lse_elem_bytes != 0;
   validate_lse_layout_params(has_lse, num_heads, lse_elem_bytes);
+  const int num_groups = validate_tb_vectors(input_tb, comm_tb, output_tb, /*is_reduce=*/false, has_lse);
 
   const size_t ws = static_cast<size_t>(world_size);
   SYMM_HOST_ASSERT(
@@ -411,6 +443,7 @@ TransferPlan compile_group_cast_plan(
   plan.num_heads = num_heads;
   plan.lse_elem_bytes = lse_elem_bytes;
   plan.can_use_ce = false;
+  plan.requires_dtype_cast = false;
   plan.can_use_sync_single_stream = true;
 
   for (int g = 0; g < num_groups; ++g) {
@@ -584,9 +617,9 @@ TransferPlan compile_group_reduce_plan(
     size_t lse_elem_bytes,
     bool requires_dtype_cast) {
   validate_world_and_rank(rank, world_size);
-  const int num_groups = validate_tb_vectors(input_tb, comm_tb, output_tb, /*is_reduce=*/true);
   const bool has_lse = lse_elem_bytes != 0;
   validate_lse_layout_params(has_lse, num_heads, lse_elem_bytes);
+  const int num_groups = validate_tb_vectors(input_tb, comm_tb, output_tb, /*is_reduce=*/true, has_lse);
 
   const size_t ws = static_cast<size_t>(world_size);
   SYMM_HOST_ASSERT(
@@ -603,6 +636,7 @@ TransferPlan compile_group_reduce_plan(
   plan.num_heads = num_heads;
   plan.lse_elem_bytes = lse_elem_bytes;
   plan.can_use_ce = false;
+  plan.requires_dtype_cast = requires_dtype_cast;
   plan.can_use_sync_single_stream = true;
 
   for (int g = 0; g < num_groups; ++g) {
@@ -628,7 +662,11 @@ TransferPlan compile_group_reduce_plan(
   std::vector<std::vector<RawReduceSplit>> raw_splits_per_rank(ws);
   std::vector<LocalReduceSplitBuild> local_builds;
 
-  const uint64_t bytes_per_staging_tok = static_cast<uint64_t>(num_groups) * static_cast<uint64_t>(plan.comm_tb[0]) + static_cast<uint64_t>(lse_row_bytes);
+  uint64_t bytes_per_staging_tok = static_cast<uint64_t>(lse_row_bytes);
+  for (int g = 0; g < num_groups; ++g) {
+    SYMM_HOST_ASSERT(static_cast<uint64_t>(plan.comm_tb[g]) <= std::numeric_limits<uint64_t>::max() - bytes_per_staging_tok, "Per-token staging byte size overflow");
+    bytes_per_staging_tok += static_cast<uint64_t>(plan.comm_tb[g]);
+  }
 
   for (int r = 0; r < world_size; ++r) {
     const auto& in_sizes = input_split_sizes_per_rank[r];
@@ -857,10 +895,7 @@ TransferPlan compile_group_reduce_plan(
   // Materialize local owner ReduceSrcEntry table from local_reduce_layout.
   plan.reduce_src_entries.reserve(local_pending_entries.size());
   for (const auto& pe : local_pending_entries) {
-    const uint64_t g0_byte_off = static_cast<uint64_t>(plan.local_reduce_layout.token_group_byte_offset(0, pe.staging_tok_off));
-    SYMM_HOST_ASSERT(g0_byte_off % kDataUnitBytes == 0, "Reduce staging group 0 offset must be 16-byte aligned");
-    const uint64_t staging_off16 = g0_byte_off / kDataUnitBytes;
-    SYMM_HOST_ASSERT(staging_off16 <= std::numeric_limits<uint32_t>::max(), "ReduceSrcEntry staging_off16 overflows uint32_t");
+    SYMM_HOST_ASSERT(pe.staging_tok_off <= std::numeric_limits<uint32_t>::max(), "ReduceSrcEntry staging_tok_off overflows uint32_t");
 
     uint64_t lse_off4 = 0;
     if (has_lse) {
@@ -872,7 +907,7 @@ TransferPlan compile_group_reduce_plan(
 
     plan.reduce_src_entries.push_back(
         ReduceSrcEntry{
-            static_cast<uint32_t>(staging_off16),
+            static_cast<uint32_t>(pe.staging_tok_off),
             static_cast<uint32_t>(lse_off4),
             pe.src_rel_tok_off,
             pe.chunk_base_idx,
@@ -1095,33 +1130,22 @@ TransferPlan compile_group_reduce_plan(
       constexpr uint64_t kSmallMultimemSlotBytes = 16ULL * 1024ULL * 1024ULL;
       const bool mm_density_ok = (total_mm_bytes <= kSmallMultimemSlotBytes) || (total_mm_tokens <= 2 * max_mm_owner_contrib);
 
-      constexpr uint64_t kMaxMultimemRegionBytes = (static_cast<uint64_t>(kMaxMultimemStagingOffset16) + 1ULL) * static_cast<uint64_t>(kDataUnitBytes);
-      bool offset_bounds_ok = mm_density_ok && (total_mm_bytes <= kMaxMultimemRegionBytes);
+      bool offset_bounds_ok = mm_density_ok && (total_mm_tokens <= static_cast<size_t>(kMaxMultimemStagingTokens)) && (total_mm_bytes <= kMaxDataOffsetBytes) &&
+          can_fit_reduce_slot(total_mm_tokens, num_groups, plan.comm_tb, kMaxDataOffsetBytes);
 
       ReduceSlotLayout mm_layout{};
       std::vector<ReduceSlotLayout> unicast_layouts(ws);
       if (offset_bounds_ok) {
         mm_layout = ReduceSlotLayout::make(total_mm_tokens, num_groups, plan.comm_tb.data(), /*has_lse=*/false, 0, 0);
-        const uint64_t mm_g0_max_off16 = (static_cast<uint64_t>(total_mm_tokens) * static_cast<uint64_t>(plan.comm_tb[0])) / kDataUnitBytes;
-        if (mm_g0_max_off16 > kMaxMultimemStagingOffset16 || mm_layout.slot_bytes > kMaxDataOffsetBytes) {
-          offset_bounds_ok = false;
-        }
-        for (int r = 0; offset_bounds_ok && r < world_size; ++r) {
+        for (int r = 0; r < world_size; ++r) {
           if (unicast_tokens_per_rank[r] > 0) {
-            const uint64_t uni_bytes_r = static_cast<uint64_t>(unicast_tokens_per_rank[r]) * bytes_per_staging_tok;
-            if (uni_bytes_r > kMaxDataOffsetBytes || mm_layout.slot_bytes > kMaxDataOffsetBytes - uni_bytes_r) {
+            if (unicast_tokens_per_rank[r] > static_cast<size_t>(kMaxMultimemStagingTokens) ||
+                !can_fit_reduce_slot(unicast_tokens_per_rank[r], num_groups, plan.comm_tb, kMaxDataOffsetBytes - mm_layout.slot_bytes)) {
               offset_bounds_ok = false;
               break;
             }
             unicast_layouts[r] = ReduceSlotLayout::make(unicast_tokens_per_rank[r], num_groups, plan.comm_tb.data(), /*has_lse=*/false, 0, 0);
             if (mm_layout.slot_bytes > kMaxDataOffsetBytes - unicast_layouts[r].slot_bytes) {
-              offset_bounds_ok = false;
-              break;
-            }
-            const uint64_t uni_g0_max_off16 =
-                (static_cast<uint64_t>(mm_layout.slot_bytes) + static_cast<uint64_t>(unicast_tokens_per_rank[r]) * static_cast<uint64_t>(plan.comm_tb[0])) /
-                kDataUnitBytes;
-            if (uni_g0_max_off16 > kMaxMultimemStagingOffset16) {
               offset_bounds_ok = false;
               break;
             }
@@ -1133,8 +1157,20 @@ TransferPlan compile_group_reduce_plan(
         plan.can_use_multimem = true;
         plan.total_mm_tokens = total_mm_tokens;
         plan.total_mm_bytes = total_mm_bytes;
-        plan.mm_group_stride_units = mm_layout.group_stride_units;
-        plan.mm_unicast_group_stride_units = unicast_tokens_per_rank[rank] > 0 ? unicast_layouts[rank].group_stride_units : 0u;
+        for (int g = 0; g < num_groups; ++g) {
+          const uint64_t mm_units = static_cast<uint64_t>(mm_layout.group_offset[g]) / kDataUnitBytes;
+          SYMM_HOST_ASSERT(mm_units <= std::numeric_limits<uint32_t>::max(), "Multimem group base offset overflows uint32_t 16-byte units");
+          plan.mm_group_base_units[g] = static_cast<uint32_t>(mm_units);
+          if (unicast_tokens_per_rank[rank] > 0) {
+            const uint64_t uni_byte_off = static_cast<uint64_t>(mm_layout.slot_bytes) + static_cast<uint64_t>(unicast_layouts[rank].group_offset[g]);
+            SYMM_HOST_ASSERT(
+                uni_byte_off % kDataUnitBytes == 0 && (uni_byte_off / kDataUnitBytes) <= std::numeric_limits<uint32_t>::max(),
+                "Multimem unicast group base offset overflows uint32_t 16-byte units");
+            plan.mm_unicast_group_base_units[g] = static_cast<uint32_t>(uni_byte_off / kDataUnitBytes);
+          } else {
+            plan.mm_unicast_group_base_units[g] = 0u;
+          }
+        }
 
         const size_t max_det_staging_tokens = *std::max_element(staging_tokens_per_rank.begin(), staging_tokens_per_rank.end());
         const uint64_t max_det_staging_bytes = static_cast<uint64_t>(max_det_staging_tokens) * bytes_per_staging_tok;
@@ -1191,13 +1227,12 @@ TransferPlan compile_group_reduce_plan(
                 append_coalesced_split_span(local_mm_zero_spans, cur_mm_off, rsp.num_tokens);
               }
               if (owner == rank) {
-                const uint64_t off16 = (static_cast<uint64_t>(cur_mm_off) * static_cast<uint64_t>(plan.comm_tb[0])) / kDataUnitBytes;
                 plan.mm_reduce_splits.push_back(
                     MultimemReduceSplitDesc{
                         local_sched_cursor,
                         static_cast<uint32_t>(rsp.out_tok_off),
                         static_cast<uint32_t>(rsp.num_tokens),
-                        MultimemReduceSplitDesc::pack_offset_and_mode(static_cast<uint32_t>(off16), MultimemSplitMode::kMultimem),
+                        MultimemReduceSplitDesc::pack_tok_and_mode(static_cast<uint32_t>(cur_mm_off), MultimemSplitMode::kMultimem),
                     });
                 local_sched_cursor += static_cast<uint32_t>(rsp.num_tokens);
               }
@@ -1215,14 +1250,12 @@ TransferPlan compile_group_reduce_plan(
                 if (sole_src != rank) {
                   unicast_remote_wait[static_cast<size_t>(sole_src)] = true;
                 }
-                const uint64_t off16 =
-                    (static_cast<uint64_t>(mm_layout.slot_bytes) + static_cast<uint64_t>(cur_uni_off) * static_cast<uint64_t>(plan.comm_tb[0])) / kDataUnitBytes;
                 plan.mm_reduce_splits.push_back(
                     MultimemReduceSplitDesc{
                         local_sched_cursor,
                         static_cast<uint32_t>(rsp.out_tok_off),
                         static_cast<uint32_t>(rsp.num_tokens),
-                        MultimemReduceSplitDesc::pack_offset_and_mode(static_cast<uint32_t>(off16), MultimemSplitMode::kUnicast),
+                        MultimemReduceSplitDesc::pack_tok_and_mode(static_cast<uint32_t>(cur_uni_off), MultimemSplitMode::kUnicast),
                     });
                 local_sched_cursor += static_cast<uint32_t>(rsp.num_tokens);
               }
@@ -1233,7 +1266,7 @@ TransferPlan compile_group_reduce_plan(
                         local_sched_cursor,
                         static_cast<uint32_t>(rsp.out_tok_off),
                         static_cast<uint32_t>(rsp.num_tokens),
-                        MultimemReduceSplitDesc::pack_offset_and_mode(0u, MultimemSplitMode::kZeroSource),
+                        MultimemReduceSplitDesc::pack_tok_and_mode(0u, MultimemSplitMode::kZeroSource),
                     });
                 local_sched_cursor += static_cast<uint32_t>(rsp.num_tokens);
               }

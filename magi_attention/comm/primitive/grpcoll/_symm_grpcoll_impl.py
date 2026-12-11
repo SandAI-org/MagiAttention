@@ -396,19 +396,23 @@ def symm_group_reduce_impl(
         raise RuntimeError(
             f"symm_group_reduce_impl requires 1..3 input tensor groups, got {len(input_list)}"
         )
+    is_lse = reduce_op == "lse"
     for g_idx in range(1, len(input_list)):
         if (
-            input_list[g_idx].shape != input_list[0].shape
+            input_list[g_idx].size(0) != input_list[0].size(0)
             or input_list[g_idx].dtype != input_list[0].dtype
         ):
             raise RuntimeError(
-                "symm_group_reduce_impl requires identical shape and dtype across all input groups"
+                "symm_group_reduce_impl requires identical token dimension size(0) and dtype across all input groups"
+            )
+        if is_lse and input_list[g_idx].shape[1:] != input_list[0].shape[1:]:
+            raise RuntimeError(
+                "symm_group_reduce_impl with reduce_op='lse' requires identical shape across all input groups"
             )
 
     output_list: list[torch.Tensor] | None = (
         wrap_to_list(output) if output is not None else None
     )
-    is_lse = reduce_op == "lse"
     if acc_reduce and output_list is None:
         raise RuntimeError("acc_reduce=True requires non-None output")
     if is_lse:

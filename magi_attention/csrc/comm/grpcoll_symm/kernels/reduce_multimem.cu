@@ -59,9 +59,9 @@ struct ReduceMultimemLaunchCtx {
   const ReduceOutputPtrs& dev_output_ptrs;
   int num_groups;
   size_t out_num_tokens;
-  size_t elems_per_token;
-  uint32_t mm_group_stride_units;
-  uint32_t uni_group_stride_units;
+  const std::array<size_t, kMaxDataGroups>& elems_per_token;
+  const std::array<uint32_t, kMaxDataGroups>& mm_group_base_units;
+  const std::array<uint32_t, kMaxDataGroups>& uni_group_base_units;
   bool acc_reduce;
   uint8_t remote_wait_mask;
   int buf_idx;
@@ -74,7 +74,7 @@ struct ReduceMultimemLaunchCtx {
 };
 
 template <typename OutT, typename CommT, bool kUseBulkAtomicAdd>
-void launch_reduce_multimem_kernel(uint32_t grid_x, const ReduceMultimemLaunchCtx& ctx) {
+void launch_reduce_multimem_kernel(uint32_t grid_x, const ReduceMultimemGroupHints& hints, const ReduceMultimemLaunchCtx& ctx) {
   constexpr size_t kSmemBytes = sizeof(ReduceMultimemSmem<kReduceMultimemWarpsPerBlock>);
   ensure_reduce_multimem_smem_attribute<OutT, CommT, kUseBulkAtomicAdd>();
 
@@ -87,11 +87,9 @@ void launch_reduce_multimem_kernel(uint32_t grid_x, const ReduceMultimemLaunchCt
       ctx.peer_ws_addrs,
       ctx.reduce_cta_done_counter,
       ctx.dev_output_ptrs,
+      hints,
       ctx.num_groups,
       ctx.out_num_tokens,
-      ctx.elems_per_token,
-      ctx.mm_group_stride_units,
-      ctx.uni_group_stride_units,
       ctx.acc_reduce,
       ctx.remote_wait_mask,
       ctx.buf_idx,
@@ -107,22 +105,32 @@ template <typename OutT, typename CommT>
 void dispatch_reduce_multimem_typed(const ReduceMultimemLaunchCtx& ctx) {
   constexpr size_t kVec = static_cast<size_t>(reduce_owner_vec_elems<OutT, CommT>());
   constexpr size_t kWarpTileVecs = reduce_multimem_warp_tile_vecs<OutT, CommT>();
-  SYMM_HOST_ASSERT(ctx.elems_per_token > 0 && (ctx.elems_per_token % kVec) == 0, "elems_per_token must be > 0 and divisible by 16-byte vector width");
+  ReduceMultimemGroupHints hints{};
+  hints.tile_prefix[0] = 0;
+  for (int g = 0; g < ctx.num_groups; ++g) {
+    const size_t ep = ctx.elems_per_token[static_cast<size_t>(g)];
+    SYMM_HOST_ASSERT(ep > 0 && (ep % kVec) == 0, "elems_per_token[g] must be > 0 and divisible by 16-byte vector width");
+    const size_t vecs = ep / kVec;
+    const size_t total_vecs = ctx.out_num_tokens * vecs;
+    const size_t tiles = ceil_div(total_vecs, kWarpTileVecs);
+    hints.vecs_per_token[g] = vecs;
+    hints.total_vecs[g] = total_vecs;
+    hints.tile_prefix[g + 1] = hints.tile_prefix[g] + tiles;
+    hints.mm_base_units[g] = ctx.mm_group_base_units[static_cast<size_t>(g)];
+    hints.uni_base_units[g] = ctx.uni_group_base_units[static_cast<size_t>(g)];
+  }
 
-  const size_t vecs_per_token = ctx.elems_per_token / kVec;
-  const size_t total_vecs_per_group = ctx.out_num_tokens * vecs_per_token;
-  const size_t tiles_per_group = ceil_div(total_vecs_per_group, kWarpTileVecs);
-  const size_t total_warps = static_cast<size_t>(ctx.num_groups) * tiles_per_group;
+  const size_t total_warps = hints.tile_prefix[ctx.num_groups];
   const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceMultimemWarpsPerBlock));
   const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(ctx.max_ctas)));
 
   if constexpr (std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>) {
     if (ctx.acc_reduce) {
-      launch_reduce_multimem_kernel<OutT, CommT, true>(grid_x, ctx);
+      launch_reduce_multimem_kernel<OutT, CommT, true>(grid_x, hints, ctx);
       return;
     }
   }
-  launch_reduce_multimem_kernel<OutT, CommT, false>(grid_x, ctx);
+  launch_reduce_multimem_kernel<OutT, CommT, false>(grid_x, hints, ctx);
 }
 
 template <typename OutT>
@@ -158,9 +166,9 @@ void launch_reduce_multimem(
     const std::array<void*, kMaxDataGroups>& output_ptrs,
     int num_groups,
     size_t out_num_tokens,
-    size_t elems_per_token,
-    uint32_t mm_group_stride_units,
-    uint32_t uni_group_stride_units,
+    const std::array<size_t, kMaxDataGroups>& elems_per_token,
+    const std::array<uint32_t, kMaxDataGroups>& mm_group_base_units,
+    const std::array<uint32_t, kMaxDataGroups>& uni_group_base_units,
     SymmDType output_dtype,
     SymmDType comm_dtype,
     bool acc_reduce,
@@ -201,8 +209,8 @@ void launch_reduce_multimem(
       num_groups,
       out_num_tokens,
       elems_per_token,
-      mm_group_stride_units,
-      uni_group_stride_units,
+      mm_group_base_units,
+      uni_group_base_units,
       acc_reduce,
       remote_wait_mask,
       buf_idx,

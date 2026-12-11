@@ -333,6 +333,11 @@ class GrpCollSymmHandle(GrpCollHandle):
     def world_size(self) -> int:
         return len(self._route_snapshot[0])
 
+    @property
+    def max_cast_in_tokens(self) -> int:
+        """Maximum local input token count across all ranks in the handle."""
+        return max(self._cast_in_tokens_per_rank)
+
     def _public_lists_have_expected_shape(self, rank: int, world_size: int) -> bool:
         in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
         if (

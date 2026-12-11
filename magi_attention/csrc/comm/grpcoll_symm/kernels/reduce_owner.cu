@@ -39,10 +39,10 @@ struct ReduceOwnerLaunchCtx {
   void* output_lse_ptr;
   int num_groups;
   size_t out_num_tokens;
-  size_t elems_per_token;
+  const std::array<size_t, kMaxDataGroups>& elems_per_token;
   size_t num_heads;
   size_t head_dim;
-  uint32_t group_stride_units;
+  const std::array<uint32_t, kMaxDataGroups>& group_base_units;
   uint32_t macro_chunk_tokens;
   SymmDType lse_dtype;
   SymmReduceOp reduce_op;
@@ -59,7 +59,7 @@ struct ReduceOwnerLaunchCtx {
 };
 
 template <typename OutT, typename CommT, bool kWaitPerChunk>
-void launch_reduce_owner_sum_avg_wait(uint32_t grid_x, bool is_avg, const ReduceOwnerLaunchCtx& ctx) {
+void launch_reduce_owner_sum_avg_wait(uint32_t grid_x, bool is_avg, const ReduceOwnerGroupHints& hints, const ReduceOwnerLaunchCtx& ctx) {
   constexpr size_t kSmemBytes = sizeof(ReduceOwnerSumAvgSmem<kReduceOwnerWarpsPerBlock, kWaitPerChunk>);
   static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerSumAvgSmem must fit within default 48 KiB dynamic shared memory");
 
@@ -74,10 +74,9 @@ void launch_reduce_owner_sum_avg_wait(uint32_t grid_x, bool is_avg, const Reduce
           ctx.peer_ws_addrs,
           ctx.reduce_cta_done_counter,
           ctx.dev_output_ptrs,
+          hints,
           ctx.num_groups,
           ctx.out_num_tokens,
-          ctx.elems_per_token,
-          ctx.group_stride_units,
           ctx.macro_chunk_tokens,
           is_avg,
           ctx.acc_reduce,
@@ -101,10 +100,9 @@ void launch_reduce_owner_sum_avg_wait(uint32_t grid_x, bool is_avg, const Reduce
       ctx.peer_ws_addrs,
       ctx.reduce_cta_done_counter,
       ctx.dev_output_ptrs,
+      hints,
       ctx.num_groups,
       ctx.out_num_tokens,
-      ctx.elems_per_token,
-      ctx.group_stride_units,
       ctx.macro_chunk_tokens,
       is_avg,
       ctx.acc_reduce,
@@ -118,7 +116,7 @@ void launch_reduce_owner_sum_avg_wait(uint32_t grid_x, bool is_avg, const Reduce
 }
 
 template <typename OutT, typename CommT, typename LseT, bool kWaitPerChunk>
-void launch_reduce_owner_lse_wait(uint32_t grid_x, LseT* output_lse_ptr, const ReduceOwnerLaunchCtx& ctx) {
+void launch_reduce_owner_lse_wait(uint32_t grid_x, LseT* output_lse_ptr, const ReduceOwnerGroupHints& hints, const ReduceOwnerLaunchCtx& ctx) {
   constexpr size_t kColsPerPass = static_cast<size_t>(kWarpSize * 4);
   constexpr size_t kSmemBytes = sizeof(ReduceOwnerLseSmem<OutT, kReduceOwnerWarpsPerBlock, kColsPerPass, kWaitPerChunk>);
   static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerLseSmem must fit within default 48 KiB dynamic shared memory");
@@ -132,12 +130,12 @@ void launch_reduce_owner_lse_wait(uint32_t grid_x, LseT* output_lse_ptr, const R
       ctx.peer_ws_addrs,
       ctx.reduce_cta_done_counter,
       ctx.dev_output_ptrs,
+      hints,
       output_lse_ptr,
       ctx.num_groups,
       ctx.out_num_tokens,
       ctx.num_heads,
       ctx.head_dim,
-      ctx.group_stride_units,
       ctx.macro_chunk_tokens,
       ctx.acc_reduce,
       ctx.buf_idx,
@@ -151,22 +149,32 @@ void launch_reduce_owner_lse_wait(uint32_t grid_x, LseT* output_lse_ptr, const R
 
 template <typename OutT, typename CommT>
 void dispatch_reduce_owner_typed(const ReduceOwnerLaunchCtx& ctx) {
+  ReduceOwnerGroupHints hints{};
+  hints.tile_prefix[0] = 0;
+
   if (ctx.reduce_op == SymmReduceOp::kSum || ctx.reduce_op == SymmReduceOp::kAvg) {
     constexpr size_t kVec = static_cast<size_t>(reduce_owner_vec_elems<OutT, CommT>());
     constexpr size_t kWarpTileVecs = reduce_owner_warp_tile_vecs<OutT, CommT>();
-    SYMM_HOST_ASSERT(ctx.elems_per_token > 0 && (ctx.elems_per_token % kVec) == 0, "elems_per_token must be > 0 and divisible by 16-byte vector width");
+    for (int g = 0; g < ctx.num_groups; ++g) {
+      const size_t ep = ctx.elems_per_token[static_cast<size_t>(g)];
+      SYMM_HOST_ASSERT(ep > 0 && (ep % kVec) == 0, "elems_per_token[g] must be > 0 and divisible by 16-byte vector width");
+      const size_t vecs = ep / kVec;
+      const size_t tiles = ceil_div(vecs, kWarpTileVecs);
+      hints.elems_per_token[g] = ep;
+      hints.vecs_per_token[g] = vecs;
+      hints.tile_prefix[g + 1] = hints.tile_prefix[g] + tiles;
+      hints.group_base_units[g] = ctx.group_base_units[static_cast<size_t>(g)];
+    }
 
-    const size_t vecs_per_token = ctx.elems_per_token / kVec;
-    const size_t tiles_per_token = ceil_div(vecs_per_token, kWarpTileVecs);
-    const size_t total_warps = ctx.out_num_tokens * static_cast<size_t>(ctx.num_groups) * tiles_per_token;
+    const size_t total_warps = ctx.out_num_tokens * hints.tile_prefix[ctx.num_groups];
     const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceOwnerWarpsPerBlock));
     const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(1, needed_ctas), static_cast<size_t>(ctx.max_ctas)));
 
     const bool is_avg = (ctx.reduce_op == SymmReduceOp::kAvg);
     if (ctx.wait_per_chunk) {
-      launch_reduce_owner_sum_avg_wait<OutT, CommT, true>(grid_x, is_avg, ctx);
+      launch_reduce_owner_sum_avg_wait<OutT, CommT, true>(grid_x, is_avg, hints, ctx);
     } else {
-      launch_reduce_owner_sum_avg_wait<OutT, CommT, false>(grid_x, is_avg, ctx);
+      launch_reduce_owner_sum_avg_wait<OutT, CommT, false>(grid_x, is_avg, hints, ctx);
     }
     return;
   }
@@ -174,8 +182,13 @@ void dispatch_reduce_owner_typed(const ReduceOwnerLaunchCtx& ctx) {
   SYMM_HOST_ASSERT(ctx.reduce_op == SymmReduceOp::kLse, "Unsupported SymmReduceOp in launch_reduce_owner");
   SYMM_HOST_ASSERT(ctx.output_lse_ptr != nullptr, "launch_reduce_owner LSE requires non-null output_lse_ptr");
   SYMM_HOST_ASSERT(ctx.num_heads >= 1 && ctx.num_heads <= kMaxLseHeads, "launch_reduce_owner LSE requires num_heads in [1, 128]");
-  SYMM_HOST_ASSERT(
-      ctx.head_dim >= 1 && ctx.elems_per_token == ctx.num_heads * ctx.head_dim, "launch_reduce_owner LSE requires elems_per_token == num_heads * head_dim");
+  for (int g = 0; g < ctx.num_groups; ++g) {
+    SYMM_HOST_ASSERT(
+        ctx.head_dim >= 1 && ctx.elems_per_token[static_cast<size_t>(g)] == ctx.num_heads * ctx.head_dim,
+        "launch_reduce_owner LSE requires elems_per_token == num_heads * head_dim");
+    hints.elems_per_token[g] = ctx.elems_per_token[static_cast<size_t>(g)];
+    hints.group_base_units[g] = ctx.group_base_units[static_cast<size_t>(g)];
+  }
 
   const size_t total_warps = ctx.out_num_tokens * ctx.num_heads;
   const size_t needed_ctas = ceil_div(total_warps, static_cast<size_t>(kReduceOwnerWarpsPerBlock));
@@ -183,17 +196,17 @@ void dispatch_reduce_owner_typed(const ReduceOwnerLaunchCtx& ctx) {
 
   if (ctx.lse_dtype == SymmDType::kFloat32) {
     if (ctx.wait_per_chunk) {
-      launch_reduce_owner_lse_wait<OutT, CommT, float, true>(grid_x, static_cast<float*>(ctx.output_lse_ptr), ctx);
+      launch_reduce_owner_lse_wait<OutT, CommT, float, true>(grid_x, static_cast<float*>(ctx.output_lse_ptr), hints, ctx);
     } else {
-      launch_reduce_owner_lse_wait<OutT, CommT, float, false>(grid_x, static_cast<float*>(ctx.output_lse_ptr), ctx);
+      launch_reduce_owner_lse_wait<OutT, CommT, float, false>(grid_x, static_cast<float*>(ctx.output_lse_ptr), hints, ctx);
     }
     return;
   }
   if (ctx.lse_dtype == SymmDType::kFloat64) {
     if (ctx.wait_per_chunk) {
-      launch_reduce_owner_lse_wait<OutT, CommT, double, true>(grid_x, static_cast<double*>(ctx.output_lse_ptr), ctx);
+      launch_reduce_owner_lse_wait<OutT, CommT, double, true>(grid_x, static_cast<double*>(ctx.output_lse_ptr), hints, ctx);
     } else {
-      launch_reduce_owner_lse_wait<OutT, CommT, double, false>(grid_x, static_cast<double*>(ctx.output_lse_ptr), ctx);
+      launch_reduce_owner_lse_wait<OutT, CommT, double, false>(grid_x, static_cast<double*>(ctx.output_lse_ptr), hints, ctx);
     }
     return;
   }
@@ -235,10 +248,10 @@ void launch_reduce_owner(
     void* output_lse_ptr,
     int num_groups,
     size_t out_num_tokens,
-    size_t elems_per_token,
+    const std::array<size_t, kMaxDataGroups>& elems_per_token,
     size_t num_heads,
     size_t head_dim,
-    uint32_t group_stride_units,
+    const std::array<uint32_t, kMaxDataGroups>& group_base_units,
     uint32_t macro_chunk_tokens,
     SymmDType output_dtype,
     SymmDType comm_dtype,
@@ -288,7 +301,7 @@ void launch_reduce_owner(
       elems_per_token,
       num_heads,
       head_dim,
-      group_stride_units,
+      group_base_units,
       macro_chunk_tokens,
       lse_dtype,
       reduce_op,

@@ -126,13 +126,10 @@ struct ReduceSlotLayout {
   size_t lse_offset = 0;
   size_t lse_bytes = 0;
   size_t lse_aligned_bytes = 0;
-  size_t comm_tb = 0;
-  size_t group_bytes = 0;
-  size_t group_aligned_bytes = 0;
-  // Byte distance between consecutive data group regions (multiple of kGroupAlignBytes; 0 when num_groups == 1).
-  size_t group_stride = 0;
-  uint32_t group_stride_units = 0;
+  size_t group_tb[kMaxDataGroups] = {0, 0, 0};
   size_t group_offset[kMaxDataGroups] = {0, 0, 0};
+  size_t group_bytes[kMaxDataGroups] = {0, 0, 0};
+  size_t group_aligned_bytes[kMaxDataGroups] = {0, 0, 0};
   size_t slot_bytes = 0;
 
   __host__ __device__ __forceinline__ constexpr size_t token_lse_byte_offset(size_t staging_token_idx) const {
@@ -140,7 +137,7 @@ struct ReduceSlotLayout {
   }
 
   __host__ __device__ __forceinline__ constexpr size_t token_group_byte_offset(int group_idx, size_t staging_token_idx) const {
-    return group_offset[group_idx] + staging_token_idx * comm_tb;
+    return group_offset[group_idx] + staging_token_idx * group_tb[group_idx];
   }
 
   static inline ReduceSlotLayout make(
@@ -154,12 +151,11 @@ struct ReduceSlotLayout {
     SYMM_HOST_ASSERT(tb_per_group != nullptr, "tb_per_group must not be null");
     validate_lse_layout_params(has_lse, num_heads, lse_elem_bytes);
 
-    const size_t tb0 = tb_per_group[0];
-    SYMM_HOST_ASSERT(tb0 > 0 && tb0 % kDataUnitBytes == 0, "ReduceSlotLayout requires per-token byte size > 0 and divisible by 16");
-    for (int g = 1; g < num_groups; ++g) {
-      SYMM_HOST_ASSERT(
-          tb_per_group[g] > 0 && tb_per_group[g] % kDataUnitBytes == 0, "ReduceSlotLayout requires every group per-token byte size > 0 and divisible by 16");
-      SYMM_HOST_ASSERT(tb_per_group[g] == tb0, "ReduceSlotLayout requires identical per-token byte size across all data groups");
+    if (has_lse) {
+      const size_t tb0 = tb_per_group[0];
+      for (int g = 1; g < num_groups; ++g) {
+        SYMM_HOST_ASSERT(tb_per_group[g] == tb0, "ReduceSlotLayout with LSE requires identical per-token byte size across all data groups");
+      }
     }
 
     ReduceSlotLayout layout;
@@ -170,7 +166,6 @@ struct ReduceSlotLayout {
     layout.lse_elem_bytes = lse_elem_bytes;
     layout.lse_row_bytes = has_lse ? (num_heads * lse_elem_bytes) : 0;
     layout.lse_offset = 0;
-    layout.comm_tb = tb0;
 
     if (has_lse) {
       SYMM_HOST_ASSERT(staging_tokens <= kMaxLseOffsetBytes / layout.lse_row_bytes, "Reduce LSE staging region exceeds 16 GiB uint32_t 4-byte offset limit");
@@ -178,23 +173,22 @@ struct ReduceSlotLayout {
       layout.lse_aligned_bytes = align_up(layout.lse_bytes, kGroupAlignBytes);
     }
 
-    SYMM_HOST_ASSERT(staging_tokens <= kMaxDataOffsetBytes / tb0, "Reduce data group payload exceeds 64 GiB uint32_t 16-byte offset limit");
-    layout.group_bytes = staging_tokens * tb0;
-    layout.group_aligned_bytes = align_up(layout.group_bytes, kGroupAlignBytes);
-    layout.group_stride = num_groups > 1 ? layout.group_aligned_bytes : 0;
-
     size_t cursor = layout.lse_aligned_bytes;
     for (int g = 0; g < num_groups; ++g) {
-      SYMM_HOST_ASSERT(cursor <= kMaxDataOffsetBytes - layout.group_bytes, "Reduce slot data offset exceeds 64 GiB uint32_t 16-byte offset limit");
+      const size_t tb = tb_per_group[g];
+      SYMM_HOST_ASSERT(tb > 0 && tb % kDataUnitBytes == 0, "ReduceSlotLayout requires every group per-token byte size > 0 and divisible by 16");
+      SYMM_HOST_ASSERT(staging_tokens <= kMaxDataOffsetBytes / tb, "Reduce data group payload exceeds 64 GiB uint32_t 16-byte offset limit");
+      const size_t g_bytes = staging_tokens * tb;
+      const size_t g_aligned = align_up(g_bytes, kGroupAlignBytes);
+      SYMM_HOST_ASSERT(cursor <= kMaxDataOffsetBytes - g_bytes, "Reduce slot data offset exceeds 64 GiB uint32_t 16-byte offset limit");
+      layout.group_tb[g] = tb;
       layout.group_offset[g] = cursor;
-      cursor += layout.group_aligned_bytes;
+      layout.group_bytes[g] = g_bytes;
+      layout.group_aligned_bytes[g] = g_aligned;
+      cursor = align_up(cursor + g_bytes, kGroupAlignBytes);
     }
 
-    const uint64_t stride_units = layout.group_stride / kDataUnitBytes;
-    SYMM_HOST_ASSERT(stride_units <= std::numeric_limits<uint32_t>::max(), "Reduce group_stride_units overflows uint32_t");
-    layout.group_stride_units = static_cast<uint32_t>(stride_units);
-
-    const size_t raw_end = layout.group_offset[num_groups - 1] + layout.group_bytes;
+    const size_t raw_end = layout.group_offset[num_groups - 1] + layout.group_bytes[num_groups - 1];
     layout.slot_bytes = align_up(raw_end, kSlotAlignBytes);
     SYMM_HOST_ASSERT(layout.slot_bytes <= kMaxDataOffsetBytes, "Reduce slot_bytes exceeds 64 GiB limit");
     return layout;

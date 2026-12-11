@@ -210,6 +210,17 @@ class SymmBuffer {
   // rejecting growth if any zero-copy slot is currently active.
   size_t ensure_capacity(size_t min_slot_bytes);
 
+  // Ensures this buffer's monotonic direct-output symmetric pool holds at least
+  // align_up(min_bytes, kSlotAlignBytes) bytes, draining pending deferred reduces
+  // before growing and fencing any cross-stream consumer via direct_pool_consumed_event_,
+  // and returns a 1D CUDA uint8 view over the pool window. Growing the pool deregisters the
+  // previous window and invalidates tensor views returned by earlier smaller calls.
+  at::Tensor ensure_direct_output_pool(size_t min_bytes);
+
+  // Records direct_pool_consumed_event_ on *stream (defaulting to current device stream
+  // when stream is std::nullopt; nullptr represents the explicit legacy default stream 0).
+  void mark_direct_output_pool_consumed(std::optional<cudaStream_t> stream = std::nullopt);
+
   // Packs immutable [chunk_tasks, reduce_splits, reduce_src_entries] into a pinned host
   // buffer and asynchronously copies them into a 16B-aligned CUDA uint8 tensor on this
   // SymmBuffer's comm_stream(buf_idx_). First-use stream ordering relies on consuming the
@@ -302,12 +313,12 @@ class SymmBuffer {
     uint8_t* local_slot_base = nullptr;
     int num_groups = 0;
     size_t out_num_tokens = 0;
-    size_t elems_per_token = 0;
+    std::array<size_t, kMaxDataGroups> elems_per_token{};
     size_t num_heads = 0;
     size_t head_dim = 0;
-    uint32_t group_stride_units = 0;
-    uint32_t mm_group_stride_units = 0;
-    uint32_t mm_unicast_group_stride_units = 0;
+    std::array<uint32_t, kMaxDataGroups> group_base_units{};
+    std::array<uint32_t, kMaxDataGroups> mm_group_base_units{};
+    std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units{};
     uint32_t macro_chunk_tokens = 0;
     SymmDType out_symm_dtype = SymmDType::kBFloat16;
     SymmDType comm_symm_dtype = SymmDType::kBFloat16;
@@ -369,9 +380,11 @@ class SymmBuffer {
   bool destroyed_ = true;
 
   PooledCudaEvent last_reduce_epilogue_event_;
+  PooledCudaEvent direct_pool_consumed_event_;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
   std::array<bool, kMaxSlots> slot_prev_used_multimem_{};
+  std::array<bool, kMaxSlots> slot_prev_used_direct_symm_out_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_in_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_reduce_ready_{};

@@ -49,6 +49,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   py::class_<TransferPlan>(m, "TransferPlan")
       .def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes)
+      .def_readonly("requires_dtype_cast", &TransferPlan::requires_dtype_cast)
       .def_readonly("can_use_multimem", &TransferPlan::can_use_multimem)
       .def_readonly("mm_can_use_ce", &TransferPlan::mm_can_use_ce)
       .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
@@ -171,6 +172,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("slot_stride_bytes", &SymmBuffer::slot_stride_bytes)
       .def("is_slot_in_use", &SymmBuffer::is_slot_in_use, py::arg("slot_idx"))
       .def("ensure_capacity", &SymmBuffer::ensure_capacity, py::arg("min_slot_bytes"))
+      .def("ensure_direct_output_pool", &SymmBuffer::ensure_direct_output_pool, py::arg("min_bytes"))
+      .def(
+          "mark_direct_output_pool_consumed",
+          [](SymmBuffer& self, std::optional<uintptr_t> stream) {
+            std::optional<cudaStream_t> target_stream = std::nullopt;
+            if (stream.has_value()) {
+              target_stream = reinterpret_cast<cudaStream_t>(*stream);
+            }
+            self.mark_direct_output_pool_consumed(target_stream);
+          },
+          py::arg("stream") = py::none())
       .def("upload_plan_descriptors", &SymmBuffer::upload_plan_descriptors, py::arg("plan"))
       .def(
           "group_cast",
