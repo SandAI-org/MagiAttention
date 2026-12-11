@@ -32,6 +32,12 @@ from magi_attention.comm.primitive.grpcoll._a2av_grpcoll_impl import (
     a2av_group_reduce_impl,
 )
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
+from magi_attention.comm.primitive.grpcoll._group_collective_hier import (
+    HierGroupCastMetaSolver,
+    HierGroupReduceMetaSolver,
+    init_hier_group_cast_meta_solver,
+    init_hier_group_reduce_meta_solver,
+)
 from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollInterHandle,
@@ -39,12 +45,19 @@ from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollSymmHandle,
 )
 from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
-from magi_attention.comm.primitive.grpcoll._symm_buffer import GrpCollSymmCastResult
+from magi_attention.comm.primitive.grpcoll._symm_buffer import (
+    GrpCollSymmCastResult,
+    SymmGrpCollBuffer,
+)
 from magi_attention.comm.primitive.grpcoll.utils import (
     sanity_check_for_group_cast_meta_args_per_rank,
     sanity_check_for_group_reduce_meta_args_per_rank,
 )
-from magi_attention.common.enum import GroupReduceOp, GrpCollBufferName
+from magi_attention.common.enum import (
+    GroupReduceOp,
+    GrpCollBufferName,
+    NativeGrpCollImpl,
+)
 from magi_attention.magi_attn_ext import KernelBarrier
 from magi_attention.testing import parameterize
 from magi_attention.testing.dist_common import (
@@ -143,6 +156,8 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
             )
 
     def destroy_pg(self) -> None:
+        if getattr(self, "intra_group", None) is not None:
+            grpcoll_buffer_mgr.release_group(self.intra_group)
         grpcoll_buffer_mgr.release_group(self.process_group)
         super().destroy_pg()
 
@@ -600,7 +615,7 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
         if self.world_size != test_case["world_size"]:
             return
 
-        if test_kernel_barrier and not use_native_grpcoll:
+        if test_kernel_barrier and (not use_native_grpcoll or use_hier_comm):
             return
 
         if test_kernel_barrier:
@@ -610,14 +625,15 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
 
         # skip when enabling hier comm
         if use_hier_comm:
-            # TODO: support hier comm as a sync op
-            if not async_op:
+            if native_grpcoll_mode == "1":
                 return
-            # TODO: support hier comm with native grpcoll
-            if use_native_grpcoll:
+            if not async_op and native_grpcoll_mode == "0":
                 return
-            # TODO: support hier comm with cast_lse
             if cast_lse:
+                return
+            if max_output_seqlen is not None:
+                return
+            if num_groups > 1:
                 return
 
         # skip when max_output_seqlen is given
@@ -790,7 +806,7 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
 
         # prepare for native grpcoll
         native_grpcoll_handle_dict: dict[str, GrpCollHandle | None]
-        if use_native_grpcoll:
+        if use_native_grpcoll and not use_hier_comm:
             native_grpcoll_handle_dict = {"group_cast": None}
         else:
             native_grpcoll_handle_dict = {}
@@ -871,7 +887,7 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
             raise AssertionError("\n".join(err_msg_list))
 
         # check for native grpcoll
-        if use_native_grpcoll:
+        if use_native_grpcoll and not use_hier_comm:
             for handle in native_grpcoll_handle_dict.values():
                 assert handle is not None and isinstance(handle, GrpCollHandle)
                 self._check_native_grpcoll_handle(
@@ -1290,14 +1306,15 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
 
         # skip when enabling hier comm
         if use_hier_comm:
-            # TODO: support hier comm as a sync op
-            if not async_op:
+            if native_grpcoll_mode == "1":
                 return
-            # TODO: support hier comm for other reduce ops
-            if reduce_op != "sum":
+            if not async_op and native_grpcoll_mode == "0":
                 return
-            # TODO: support hier comm with native grpcoll
-            if use_native_grpcoll:
+            if reduce_op != "sum" or not acc_reduce:
+                return
+            if max_input_seqlen is not None:
+                return
+            if num_groups > 1:
                 return
 
         # skip when enabling grpcoll
@@ -1504,7 +1521,7 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
 
         # prepare for native grpcoll
         native_grpcoll_handle_dict: dict[str, GrpCollHandle | None]
-        if use_native_grpcoll:
+        if use_native_grpcoll and not use_hier_comm:
             native_grpcoll_handle_dict = {"group_reduce": None}
         else:
             native_grpcoll_handle_dict = {}
@@ -1583,7 +1600,7 @@ class TestGroupCollective(LoopbackTcpStoreMixin, DistTestBase):
             raise AssertionError("\n".join(err_msg_list))
 
         # check for native grpcoll
-        if use_native_grpcoll:
+        if use_native_grpcoll and not use_hier_comm:
             for handle in native_grpcoll_handle_dict.values():
                 assert handle is not None and isinstance(handle, GrpCollHandle)
                 self._check_native_grpcoll_handle(
@@ -1647,6 +1664,8 @@ class TestSymmGroupCastBase(LoopbackTcpStoreMixin, DistTestBase):
         grpcoll_buffer_mgr.initialize(group=self.process_group, config=GrpCollConfig())
 
     def destroy_pg(self) -> None:
+        if getattr(self, "intra_group", None) is not None:
+            grpcoll_buffer_mgr.release_group(self.intra_group)
         grpcoll_buffer_mgr.release_group(self.process_group)
         super().destroy_pg()
 
@@ -3482,6 +3501,8 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
         grpcoll_buffer_mgr.initialize(group=self.process_group, config=GrpCollConfig())
 
     def destroy_pg(self) -> None:
+        if getattr(self, "intra_group", None) is not None:
+            grpcoll_buffer_mgr.release_group(self.intra_group)
         grpcoll_buffer_mgr.release_group(self.process_group)
         super().destroy_pg()
 
@@ -3678,7 +3699,7 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
         out_splits = route_case.output_split_sizes_per_rank[rank]
         src_lists = route_case.src_indices_per_rank[rank]
         actual_out = sum(out_splits)
-        trailing_shape = tuple(inputs[0].shape[1:])
+        trailing_shapes = [tuple(x_g.shape[1:]) for x_g in inputs]
 
         acc_dtype = (
             torch.float64
@@ -3687,9 +3708,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
         )
         ref_outputs = [
             torch.empty(
-                (actual_out, *trailing_shape), dtype=out_dtype, device=self.device
+                (actual_out, *trailing_shapes[g]), dtype=out_dtype, device=self.device
             )
-            for _ in range(num_groups)
+            for g in range(num_groups)
         ]
         ref_lse: torch.Tensor | None = None
         if reduce_op == "lse":
@@ -3732,7 +3753,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                         acc = init_outputs[g][s:e].to(acc_dtype)
                     else:
                         acc = torch.zeros(
-                            (sz, *trailing_shape), dtype=acc_dtype, device=self.device
+                            (sz, *trailing_shapes[g]),
+                            dtype=acc_dtype,
+                            device=self.device,
                         )
                     for src_rank in sorted_srcs:
                         tok_off = src_tok_cursors[src_rank]
@@ -3767,9 +3790,11 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                     )
                     cur_outs = [
                         torch.zeros(
-                            (sz, *trailing_shape), dtype=acc_dtype, device=self.device
+                            (sz, *trailing_shapes[g]),
+                            dtype=acc_dtype,
+                            device=self.device,
                         )
-                        for _ in range(num_groups)
+                        for g in range(num_groups)
                     ]
 
                 for src_rank in sorted_srcs:
@@ -5484,7 +5509,8 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
             native_grpcoll_handle_dict=hdict,
         ).wait_post_process()
 
-        # 1. Unequal group shapes / tb must raise RuntimeError.
+        # 1. Unequal group shapes fail when reduce_op="lse", when input dtypes differ,
+        #    or when preallocated output group trailing shape mismatches its input group.
         x_narrow = self._make_seeded_tensor(
             (in_tok, 4, 16), torch.float32, seed=806000 + rank
         )
@@ -5497,7 +5523,37 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 dst_index=dst_idx,
                 src_indices=src_idxs,
                 group=self.process_group,
+                reduce_op="lse",
                 acc_reduce=False,
+                input_lse=torch.zeros(
+                    (in_tok, 4), dtype=torch.float32, device=self.device
+                ),
+                native_grpcoll_handle_dict=hdict,
+            )
+        with self.assertRaisesRegex(RuntimeError, "identical.*dtype"):
+            group_reduce(
+                input=[x, x_narrow.to(torch.bfloat16)],
+                output=None,
+                input_split_sizes=in_splits,
+                output_split_sizes=out_splits,
+                dst_index=dst_idx,
+                src_indices=src_idxs,
+                group=self.process_group,
+                reduce_op="sum",
+                acc_reduce=False,
+                native_grpcoll_handle_dict=hdict,
+            )
+        with self.assertRaisesRegex(RuntimeError, "trailing shape"):
+            group_reduce(
+                input=[x, x_narrow],
+                output=[out.clone(), out.clone()],
+                input_split_sizes=in_splits,
+                output_split_sizes=out_splits,
+                dst_index=dst_idx,
+                src_indices=src_idxs,
+                group=self.process_group,
+                reduce_op="sum",
+                acc_reduce=True,
                 native_grpcoll_handle_dict=hdict,
             )
 
@@ -7645,6 +7701,400 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
         finally:
             gr_buf.clear_symm_tensors()
 
+    def _run_unequal_width_multigroup_reduce_matrix(
+        self,
+        mixed_case: SymmReduceRouteCase,
+        alt_case: SymmReduceRouteCase,
+    ) -> None:
+        ws = self.world_size
+        rank = self.rank
+        if rank == 0:
+            print(
+                f"[RUNNING] symm_group_reduce unequal_width_multigroup_matrix ws={ws}",
+                flush=True,
+            )
+
+        gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
+            self.process_group, GrpCollBufferName.GroupReduceDefault
+        )
+        shape_specs: list[tuple[str, tuple[tuple[int, ...], ...]]] = [
+            ("mla_2g", ((4, 192), (4, 128))),
+            ("hetero_3g", ((2, 160), (4, 48), (1, 128))),
+        ]
+
+        # 1. 2-hop TMA reduce_owner & cast_tma_send across sum/avg, acc=False/True,
+        #    deterministic=False/True, fp64 bitwise, fp32 -> bf16 cast, and defer_epilogue.
+        for spec_idx, (spec_tag, trailing_shapes) in enumerate(shape_specs):
+            for rc_idx, rc in enumerate((mixed_case, alt_case)):
+                in_splits = rc.input_split_sizes_per_rank[rank]
+                out_splits = rc.output_split_sizes_per_rank[rank]
+                dst_idx = rc.dst_index_per_rank[rank]
+                src_idxs = rc.src_indices_per_rank[rank]
+                in_tok = sum(in_splits)
+                out_tok = sum(out_splits)
+                hdict: dict[str, GrpCollHandle | None] = {}
+
+                for in_dt, comm_dt, out_dt, bitwise, tol in (
+                    (torch.float64, None, torch.float64, True, 1e-11),
+                    (torch.float32, torch.bfloat16, torch.bfloat16, False, 5e-2),
+                    (torch.bfloat16, torch.float32, torch.bfloat16, False, 5e-2),
+                ):
+                    inputs = [
+                        self._make_seeded_tensor(
+                            (in_tok, *sh),
+                            in_dt,
+                            seed=1100000
+                            + spec_idx * 1000
+                            + rc_idx * 100
+                            + rank * 7
+                            + g,
+                        )
+                        for g, sh in enumerate(trailing_shapes)
+                    ]
+                    init_outs = [
+                        self._make_seeded_tensor(
+                            (out_tok, *sh),
+                            out_dt,
+                            seed=1110000
+                            + spec_idx * 1000
+                            + rc_idx * 100
+                            + rank * 7
+                            + g,
+                        )
+                        for g, sh in enumerate(trailing_shapes)
+                    ]
+                    eff_comm_dt = in_dt if comm_dt is None else comm_dt
+
+                    for reduce_op in ("sum", "avg"):
+                        for acc_reduce in (False, True):
+                            ref_outs, _ = self._run_exact_reduce_reference(
+                                inputs=inputs,
+                                init_outputs=(
+                                    init_outs
+                                    if (acc_reduce or out_dt != in_dt)
+                                    else None
+                                ),
+                                input_lse=None,
+                                init_output_lse=None,
+                                reduce_op=reduce_op,
+                                acc_reduce=acc_reduce,
+                                comm_dtype=eff_comm_dt,
+                                route_case=rc,
+                            )
+                            modes: list[tuple[bool, bool, bool | None]] = [
+                                (True, False, None),
+                                (True, True, False),
+                                (True, True, True),
+                                (False, True, False),
+                                (False, True, True),
+                            ]
+                            for det_flag, async_flag, defer_flag in modes:
+                                chk_bitwise = bitwise and det_flag
+                                out_arg: list[torch.Tensor] | None = (
+                                    [o.clone() for o in init_outs]
+                                    if acc_reduce
+                                    else None
+                                )
+                                kw: dict[str, Any] = {}
+                                if defer_flag is not None:
+                                    kw["defer_epilogue"] = defer_flag
+                                # Exercise output=None auto-allocation when acc_reduce=False and out_dt == in_dt,
+                                # or explicit preallocated output buffers when out_dt != in_dt.
+                                if (not acc_reduce) and out_dt != in_dt:
+                                    out_arg = [torch.empty_like(o) for o in init_outs]
+                                got = group_reduce(
+                                    input=inputs,
+                                    output=out_arg,
+                                    input_split_sizes=in_splits,
+                                    output_split_sizes=out_splits,
+                                    dst_index=dst_idx,
+                                    src_indices=src_idxs,
+                                    group=self.process_group,
+                                    async_op=async_flag,
+                                    reduce_op=reduce_op,
+                                    acc_reduce=acc_reduce,
+                                    comm_dtype=comm_dt,
+                                    deterministic=det_flag,
+                                    native_grpcoll_handle_dict=hdict,
+                                    **kw,
+                                ).wait_post_process()
+                                self._assert_reduce_match(
+                                    got,
+                                    None,
+                                    ref_outs,
+                                    None,
+                                    out_tok,
+                                    f"unequal_{spec_tag}/{rc.name}/{reduce_op}"
+                                    f"/in={in_dt}/comm={eff_comm_dt}/out={out_dt}"
+                                    f"/acc={acc_reduce}/det={det_flag}/defer={defer_flag}",
+                                    bitwise=chk_bitwise,
+                                    atol=tol,
+                                    rtol=tol,
+                                )
+
+        # 2. 2-hop Copy Engine + reduce_owner on bulk unequal MLA tensors (>= 8 MiB/peer).
+        if ws >= 2:
+            ring_dst = (rank + 1) % ws
+            ring_src = (rank - 1 + ws) % ws
+            ce_tok = 9000  # 9000 * 4 * 192 * 2B = 13.8 MiB, 9000 * 4 * 128 * 2B = 9.2 MiB (> 8 MiB CE)
+            ce_rc = SymmReduceRouteCase(
+                name="unequal_mla_bulk_ce_ring",
+                world_size=ws,
+                input_split_sizes_per_rank=[[ce_tok] for _ in range(ws)],
+                output_split_sizes_per_rank=[[ce_tok] for _ in range(ws)],
+                dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
+                src_indices_per_rank=[[[(r - 1 + ws) % ws]] for r in range(ws)],
+            )
+            ce_shapes = ((4, 192), (4, 128))
+            ce_inputs = [
+                self._make_seeded_tensor(
+                    (ce_tok, *sh), torch.bfloat16, seed=1120000 + rank * 3 + g
+                )
+                for g, sh in enumerate(ce_shapes)
+            ]
+            ce_init = [
+                self._make_seeded_tensor(
+                    (ce_tok, *sh), torch.bfloat16, seed=1125000 + rank * 3 + g
+                )
+                for g, sh in enumerate(ce_shapes)
+            ]
+            ce_ref, _ = self._run_exact_reduce_reference(
+                inputs=ce_inputs,
+                init_outputs=ce_init,
+                input_lse=None,
+                init_output_lse=None,
+                reduce_op="sum",
+                acc_reduce=True,
+                comm_dtype=torch.bfloat16,
+                route_case=ce_rc,
+            )
+            ce_out = [t.clone() for t in ce_init]
+            ce_got = group_reduce(
+                input=ce_inputs,
+                output=ce_out,
+                input_split_sizes=[ce_tok],
+                output_split_sizes=[ce_tok],
+                dst_index=[ring_dst],
+                src_indices=[[ring_src]],
+                group=self.process_group,
+                async_op=True,
+                reduce_op="sum",
+                acc_reduce=True,
+                defer_epilogue=True,
+                deterministic=True,
+            ).wait_post_process()
+            self._assert_reduce_match(
+                ce_got,
+                None,
+                ce_ref,
+                None,
+                ce_tok,
+                "unequal_mla_bulk_ce_ring",
+                bitwise=True,
+            )
+
+        # 3. 1-hop NVSwitch multimem on odd straddling split counts and unequal group widths.
+        if ws >= 2:
+            odd_splits = [1, 3, 5, 17]
+            odd_out = [odd_splits for _ in range(ws)]
+            odd_src = [[list(range(ws)) for _ in odd_splits] for _ in range(ws)]
+            odd_in = [odd_splits * ws for _ in range(ws)]
+            odd_dst = [
+                [dst for dst in range(ws) for _ in odd_splits] for _ in range(ws)
+            ]
+            odd_rc = SymmReduceRouteCase(
+                name="unequal_mm_odd_straddling",
+                world_size=ws,
+                input_split_sizes_per_rank=odd_in,
+                output_split_sizes_per_rank=odd_out,
+                dst_index_per_rank=odd_dst,
+                src_indices_per_rank=odd_src,
+            )
+            odd_in_tok = sum(odd_in[rank])
+            odd_out_tok = sum(odd_splits)
+            mm_shape_sets = (
+                ((1, 24), (1, 16), (1, 8)),
+                ((4, 192), (4, 128)),
+            )
+            odd_hdict: dict[str, GrpCollHandle | None] = {}
+            for s_idx, mm_shapes in enumerate(mm_shape_sets):
+                for in_dt, comm_dt, out_dt, tol in (
+                    (torch.bfloat16, torch.bfloat16, torch.bfloat16, 6e-2),
+                    (torch.float32, torch.bfloat16, torch.float32, 6e-2),
+                    (torch.float32, torch.float32, torch.float32, 1e-4),
+                ):
+                    mm_inputs = [
+                        self._make_seeded_tensor(
+                            (odd_in_tok, *sh),
+                            in_dt,
+                            seed=1130000 + s_idx * 100 + rank * 5 + g,
+                        )
+                        for g, sh in enumerate(mm_shapes)
+                    ]
+                    mm_inits = [
+                        self._make_seeded_tensor(
+                            (odd_out_tok, *sh),
+                            out_dt,
+                            seed=1135000 + s_idx * 100 + rank * 5 + g,
+                        )
+                        for g, sh in enumerate(mm_shapes)
+                    ]
+                    for acc_mm in (False, True):
+                        mm_ref, _ = self._run_exact_reduce_reference(
+                            inputs=mm_inputs,
+                            init_outputs=mm_inits if acc_mm else None,
+                            input_lse=None,
+                            init_output_lse=None,
+                            reduce_op="sum",
+                            acc_reduce=acc_mm,
+                            comm_dtype=comm_dt,
+                            route_case=odd_rc,
+                        )
+                        for async_mm, defer_mm in (
+                            (False, None),
+                            (True, False),
+                            (True, True),
+                        ):
+                            kw_mm: dict[str, Any] = {}
+                            if defer_mm is not None:
+                                kw_mm["defer_epilogue"] = defer_mm
+                            mm_out_arg = (
+                                [t.clone() for t in mm_inits] if acc_mm else None
+                            )
+                            mm_got = group_reduce(
+                                input=mm_inputs,
+                                output=mm_out_arg,
+                                input_split_sizes=odd_in[rank],
+                                output_split_sizes=odd_splits,
+                                dst_index=odd_dst[rank],
+                                src_indices=odd_src[rank],
+                                group=self.process_group,
+                                async_op=async_mm,
+                                reduce_op="sum",
+                                acc_reduce=acc_mm,
+                                comm_dtype=comm_dt,
+                                deterministic=False,
+                                native_grpcoll_handle_dict=odd_hdict,
+                                **kw_mm,
+                            ).wait_post_process()
+                            self._assert_reduce_match(
+                                mm_got,
+                                None,
+                                mm_ref,
+                                None,
+                                odd_out_tok,
+                                f"unequal_mm_s{s_idx}/{in_dt}->{comm_dt}/acc={acc_mm}/async={async_mm}/defer={defer_mm}",
+                                bitwise=False,
+                                atol=tol,
+                                rtol=tol,
+                            )
+
+        # 4. 1-hop use_direct_symm_out with allocate_symm_tensor of unequal MLA shapes.
+        dir_in = mixed_case.input_split_sizes_per_rank[rank]
+        dir_out = mixed_case.output_split_sizes_per_rank[rank]
+        dir_dst = mixed_case.dst_index_per_rank[rank]
+        dir_srcs = mixed_case.src_indices_per_rank[rank]
+        dir_in_tok = sum(dir_in)
+        dir_out_tok = sum(dir_out)
+        max_dir_out = max(
+            sum(mixed_case.output_split_sizes_per_rank[r]) for r in range(ws)
+        )
+        stride_per_rank = max_dir_out + 12
+        total_rows = stride_per_rank * ws + 12
+        rank_off = rank * stride_per_rank + 2
+        mla_shapes = ((4, 192), (4, 128))
+        dir_hdict: dict[str, GrpCollHandle | None] = {}
+        try:
+            for d_idx, (in_dt, out_dt, tol) in enumerate(
+                (
+                    (torch.bfloat16, torch.bfloat16, 4e-2),
+                    (torch.float32, torch.bfloat16, 4e-2),
+                    (torch.float32, torch.float32, 1e-4),
+                )
+            ):
+                symm_pools = [
+                    gr_buf.allocate_symm_tensor((total_rows, *sh), dtype=out_dt)
+                    for sh in mla_shapes
+                ]
+                dir_inputs = [
+                    self._make_seeded_tensor(
+                        (dir_in_tok, *sh),
+                        in_dt,
+                        seed=1140000 + d_idx * 50 + rank * 5 + g,
+                    )
+                    for g, sh in enumerate(mla_shapes)
+                ]
+                dir_inits = [
+                    self._make_seeded_tensor(
+                        (dir_out_tok, *sh),
+                        out_dt,
+                        seed=1145000 + d_idx * 50 + rank * 5 + g,
+                    )
+                    for g, sh in enumerate(mla_shapes)
+                ]
+                dir_ref, _ = self._run_exact_reduce_reference(
+                    inputs=dir_inputs,
+                    init_outputs=dir_inits,
+                    input_lse=None,
+                    init_output_lse=None,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    comm_dtype=out_dt,
+                    route_case=mixed_case,
+                )
+                for async_d, defer_d in ((False, None), (True, False), (True, True)):
+                    views = []
+                    for g in range(2):
+                        symm_pools[g].fill_(-6.25)
+                        v_g = symm_pools[g][rank_off : rank_off + dir_out_tok]
+                        v_g.copy_(dir_inits[g])
+                        views.append(v_g)
+                    kw_d: dict[str, Any] = {}
+                    if defer_d is not None:
+                        kw_d["defer_epilogue"] = defer_d
+                    got_d = group_reduce(
+                        input=dir_inputs,
+                        output=views,
+                        input_split_sizes=dir_in,
+                        output_split_sizes=dir_out,
+                        dst_index=dir_dst,
+                        src_indices=dir_srcs,
+                        group=self.process_group,
+                        async_op=async_d,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        comm_dtype=out_dt,
+                        deterministic=False,
+                        native_grpcoll_handle_dict=dir_hdict,
+                        **kw_d,
+                    ).wait_post_process()
+                    self._assert_reduce_match(
+                        got_d,
+                        None,
+                        dir_ref,
+                        None,
+                        dir_out_tok,
+                        f"unequal_direct_symm/{in_dt}->{out_dt}/async={async_d}/defer={defer_d}",
+                        bitwise=False,
+                        atol=tol,
+                        rtol=tol,
+                    )
+                    for g in range(2):
+                        self.assertTrue(
+                            bool(torch.all(symm_pools[g][:rank_off] == -6.25).item())
+                        )
+                        self.assertTrue(
+                            bool(
+                                torch.all(
+                                    symm_pools[g][rank_off + dir_out_tok :] == -6.25
+                                ).item()
+                            )
+                        )
+                del symm_pools
+                gr_buf.clear_symm_tensors()
+        finally:
+            gr_buf.clear_symm_tensors()
+
     def _execute_full_symm_reduce_suite(self) -> None:
         ws = self.world_size
         if self.rank == 0:
@@ -7678,6 +8128,9 @@ class TestSymmGroupReduceBase(LoopbackTcpStoreMixin, DistTestBase):
                 reduce_cases[2], reduce_cases[3]
             )
             self._run_direct_symm_output_and_tma_bulk_optimizations(reduce_cases[2])
+            self._run_unequal_width_multigroup_reduce_matrix(
+                reduce_cases[2], reduce_cases[3]
+            )
 
         dist.barrier(device_ids=[torch.cuda.current_device()])
         if self.rank == 0:
@@ -7781,6 +8234,781 @@ class TestSymmGroupReduceWs8(TestSymmGroupReduceBase):
     @with_comms
     def test_symm_group_reduce_ws8(self) -> None:
         self._execute_full_symm_reduce_suite()
+
+
+@unittest.skipUnless(SYMM_GRPCOLL_AVAILABLE, "magi_attn_comm_symm not available")
+class TestHierSymmGroupCollectiveBase(LoopbackTcpStoreMixin, DistTestBase):
+    """Hierarchical communication with intra-node grpcoll_symm across 2D meshes."""
+
+    timeout: int = 600
+
+    def init_pg(self) -> None:
+        super().init_pg()
+        mesh_shape = {
+            2: (1, 2),
+            4: (2, 2),
+            6: (3, 2),
+            8: (2, 4),
+        }[self.world_size]
+        device_mesh = init_device_mesh(
+            device_type="cuda",
+            mesh_shape=mesh_shape,
+            mesh_dim_names=("inter", "intra"),
+        )
+        self.inter_group = device_mesh.get_group("inter")
+        self.intra_group = device_mesh.get_group("intra")
+        grpcoll_buffer_mgr.initialize(
+            group=self.intra_group,
+            config=GrpCollConfig(),
+        )
+
+    def destroy_pg(self) -> None:
+        if getattr(self, "intra_group", None) is not None:
+            grpcoll_buffer_mgr.release_group(self.intra_group)
+        super().destroy_pg()
+
+    @property
+    def device(self) -> torch.device:
+        return torch.device("cuda", torch.cuda.current_device())
+
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    def _make_seeded_tensor(
+        self, shape: tuple[int, ...], dtype: torch.dtype, seed: int
+    ) -> torch.Tensor:
+        if shape[0] == 0:
+            return torch.empty(shape, dtype=dtype, device=self.device)
+        gen = torch.Generator(device=self.device)
+        gen.manual_seed(seed)
+        return torch.randn(shape, dtype=dtype, device=self.device, generator=gen)
+
+    def _assert_intra_slots_idle(self) -> None:
+        for buf_name in (
+            GrpCollBufferName.GroupCastDefault,
+            GrpCollBufferName.GroupCastQO,
+            GrpCollBufferName.GroupReduceDefault,
+            GrpCollBufferName.GroupReduceQO,
+        ):
+            key = (self.intra_group, NativeGrpCollImpl.SYMM, buf_name.value)
+            symm_buf = grpcoll_buffer_mgr._buffers.get(key)
+            if isinstance(symm_buf, SymmGrpCollBuffer):
+                for slot_idx in range(symm_buf.num_slots):
+                    self.assertFalse(symm_buf.native_buffer.is_slot_in_use(slot_idx))
+
+    def _execute_hier_symm_suite(self) -> None:
+        ws = self.world_size
+        rank = self.rank
+        cast_cases = generate_symm_cast_route_cases(ws)
+        self.assertTrue(
+            any(ws in s for s in cast_cases[-1].src_index_per_rank),
+            msg="Expected right-padded (0, world_size) case in cast_cases",
+        )
+
+        with (
+            switch_env("MAGI_ATTENTION_HIERARCHICAL_COMM", "1"),
+            switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", "symm"),
+            switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "8"),
+        ):
+            for rc_idx, rc in enumerate(cast_cases):
+                in_splits = rc.input_split_sizes_per_rank[rank]
+                out_splits = rc.output_split_sizes_per_rank[rank]
+                dst_idxs = rc.dst_indices_per_rank[rank]
+                src_idx = rc.src_index_per_rank[rank]
+                in_tokens = sum(in_splits)
+                out_tokens = sum(out_splits)
+                ref_out_splits, ref_src_idx = strip_right_padded_output_splits(
+                    out_splits, src_idx, ws
+                )
+
+                cast_solver = init_hier_group_cast_meta_solver(
+                    input_split_sizes=in_splits,
+                    output_split_sizes=out_splits,
+                    dst_indices=dst_idxs,
+                    src_index=src_idx,
+                    rank=rank,
+                    world_size=ws,
+                    intra_group=self.intra_group,
+                    inter_group=self.inter_group,
+                    use_a2av_impl=False,
+                )
+                reduce_solver_det = (
+                    HierGroupReduceMetaSolver.make_from_sym_hier_group_cast_meta_solver(
+                        sym_hier_group_cast_meta_solver=cast_solver,
+                        deterministic=True,
+                    )
+                )
+                reduce_solver_nondet = init_hier_group_reduce_meta_solver(
+                    input_split_sizes=out_splits,
+                    output_split_sizes=in_splits,
+                    dst_index=src_idx,
+                    src_indices=dst_idxs,
+                    rank=rank,
+                    world_size=ws,
+                    intra_group=self.intra_group,
+                    inter_group=self.inter_group,
+                    use_a2av_impl=False,
+                    deterministic=False,
+                )
+
+                for dtype in (torch.bfloat16, torch.float32, torch.float64):
+                    x = self._make_seeded_tensor(
+                        (in_tokens, 4, 64), dtype, 1000 + rc_idx * 17 + rank
+                    )
+                    ref_out = torch.empty(
+                        (out_tokens, 4, 64), dtype=dtype, device=self.device
+                    )
+                    with switch_env(
+                        "MAGI_ATTENTION_HIERARCHICAL_COMM", "0"
+                    ), switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", "0"):
+                        ref_work = a2av_group_cast_impl(
+                            input=x,
+                            output=ref_out,
+                            input_split_sizes=in_splits,
+                            output_split_sizes=ref_out_splits,
+                            dst_indices=dst_idxs,
+                            src_index=ref_src_idx,
+                            group=self.process_group,
+                            async_op=False,
+                        )
+                        ref_out = ref_work.wait_post_process(ref_out)
+
+                    for async_op in (True, False):
+                        # Warmup first call + steady-state cached handle with zero all_gather_object.
+                        for step in range(2):
+                            out_buf = torch.empty(
+                                (out_tokens, 4, 64), dtype=dtype, device=self.device
+                            )
+                            orig_ag = dist.all_gather_object
+                            ag_count = 0
+
+                            def _count_ag(*args: Any, **kwargs: Any) -> Any:
+                                nonlocal ag_count
+                                ag_count += 1
+                                return orig_ag(*args, **kwargs)
+
+                            if step == 1:
+                                dist.all_gather_object = _count_ag  # type: ignore[assignment]
+                            try:
+                                w = group_cast(
+                                    input=x,
+                                    output=out_buf,
+                                    input_split_sizes=in_splits,
+                                    output_split_sizes=out_splits,
+                                    dst_indices=dst_idxs,
+                                    src_index=src_idx,
+                                    group=self.process_group,
+                                    async_op=async_op,
+                                    intra_group=self.intra_group,
+                                    inter_group=self.inter_group,
+                                    hier_group_cast_meta_solver=cast_solver,
+                                )
+                                got = w.wait_post_process(out_buf)
+                            finally:
+                                dist.all_gather_object = orig_ag  # type: ignore[assignment]
+                            if step == 1:
+                                self.assertEqual(ag_count, 0)
+                            assert_close(
+                                got,
+                                ref_out,
+                                atol=1e-12 if dtype == torch.float64 else 1e-8,
+                                rtol=1e-12 if dtype == torch.float64 else 1e-6,
+                                test_case=f"hier_symm_cast/ws{ws}/{rc.name}/{dtype}/{async_op=}",
+                            )
+                            self._assert_intra_slots_idle()
+
+                # Group reduce across dtypes, comm_dtype, and deterministic mode
+                for in_dtype, comm_dt in (
+                    (torch.bfloat16, None),
+                    (torch.float32, torch.float32),
+                    (torch.float32, torch.bfloat16),
+                    (torch.bfloat16, torch.float32),
+                    (torch.float64, None),
+                ):
+                    grad_in = self._make_seeded_tensor(
+                        (out_tokens, 4, 64), in_dtype, 2000 + rc_idx * 19 + rank
+                    )
+                    init_out = self._make_seeded_tensor(
+                        (in_tokens, 4, 64), in_dtype, 3000 + rc_idx * 23 + rank
+                    )
+
+                    ref_red = init_out.clone()
+                    ref_in_cast = (
+                        grad_in.to(comm_dt).to(in_dtype)
+                        if comm_dt is not None
+                        else grad_in
+                    )
+                    with switch_env(
+                        "MAGI_ATTENTION_HIERARCHICAL_COMM", "0"
+                    ), switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", "0"):
+                        ref_w = a2av_group_reduce_impl(
+                            input=ref_in_cast,
+                            output=ref_red,
+                            input_split_sizes=ref_out_splits,
+                            output_split_sizes=in_splits,
+                            dst_index=ref_src_idx,
+                            src_indices=dst_idxs,
+                            group=self.process_group,
+                            async_op=False,
+                            acc_reduce=True,
+                            deterministic=True,
+                        )
+                        ref_red = ref_w.wait_post_process(ref_red)
+
+                    for det in (False, True):
+                        solver = reduce_solver_det if det else reduce_solver_nondet
+                        prev_det_out: torch.Tensor | None = None
+                        for step in range(2):
+                            actual_out = init_out.clone()
+                            orig_ag = dist.all_gather_object
+                            ag_count = 0
+
+                            def _count_ag_red(*args: Any, **kwargs: Any) -> Any:
+                                nonlocal ag_count
+                                ag_count += 1
+                                return orig_ag(*args, **kwargs)
+
+                            if step == 1:
+                                dist.all_gather_object = _count_ag_red  # type: ignore[assignment]
+                            try:
+                                w_red = group_reduce(
+                                    input=grad_in,
+                                    output=actual_out,
+                                    input_split_sizes=out_splits,
+                                    output_split_sizes=in_splits,
+                                    dst_index=src_idx,
+                                    src_indices=dst_idxs,
+                                    group=self.process_group,
+                                    async_op=True,
+                                    reduce_op="sum",
+                                    acc_reduce=True,
+                                    comm_dtype=comm_dt,
+                                    deterministic=det,
+                                    intra_group=self.intra_group,
+                                    inter_group=self.inter_group,
+                                    hier_group_reduce_meta_solver=solver,
+                                )
+                                actual_out = w_red.wait_post_process(actual_out)
+                            finally:
+                                dist.all_gather_object = orig_ag  # type: ignore[assignment]
+                            if step == 1:
+                                self.assertEqual(ag_count, 0)
+                            is_lowp = (
+                                in_dtype == torch.bfloat16 or comm_dt == torch.bfloat16
+                            )
+                            assert_close(
+                                actual_out,
+                                ref_red,
+                                atol=1e-12
+                                if in_dtype == torch.float64
+                                else (5e-2 if is_lowp else 1e-4),
+                                rtol=1e-12
+                                if in_dtype == torch.float64
+                                else (5e-2 if is_lowp else 1e-4),
+                                test_case=f"hier_symm_reduce/ws{ws}/{rc.name}/{in_dtype}/{comm_dt}/{det=}",
+                            )
+                            if det:
+                                if prev_det_out is None:
+                                    prev_det_out = actual_out.clone()
+                                else:
+                                    self.assertTrue(
+                                        torch.equal(prev_det_out, actual_out)
+                                    )
+                            self._assert_intra_slots_idle()
+
+            # Multi-stage back-to-back accumulation into the same output buffer
+            rc_multi = cast_cases[1 if len(cast_cases) > 1 else 0]
+            in_sp = rc_multi.input_split_sizes_per_rank[rank]
+            out_sp = rc_multi.output_split_sizes_per_rank[rank]
+            dst_i = rc_multi.dst_indices_per_rank[rank]
+            src_i = rc_multi.src_index_per_rank[rank]
+            red_solver = init_hier_group_reduce_meta_solver(
+                input_split_sizes=out_sp,
+                output_split_sizes=in_sp,
+                dst_index=src_i,
+                src_indices=dst_i,
+                rank=rank,
+                world_size=ws,
+                intra_group=self.intra_group,
+                inter_group=self.inter_group,
+                use_a2av_impl=False,
+                deterministic=True,
+            )
+            g0 = self._make_seeded_tensor(
+                (sum(out_sp), 4, 64), torch.float32, 4100 + rank
+            )
+            g1 = self._make_seeded_tensor(
+                (sum(out_sp), 4, 64), torch.float32, 4200 + rank
+            )
+            base_acc = self._make_seeded_tensor(
+                (sum(in_sp), 4, 64), torch.float32, 4300 + rank
+            )
+
+            ref_seq = base_acc.clone()
+            with switch_env("MAGI_ATTENTION_HIERARCHICAL_COMM", "0"), switch_env(
+                "MAGI_ATTENTION_NATIVE_GRPCOLL", "0"
+            ):
+                for g in (g0, g1):
+                    rw = a2av_group_reduce_impl(
+                        input=g,
+                        output=ref_seq,
+                        input_split_sizes=out_sp,
+                        output_split_sizes=in_sp,
+                        dst_index=src_i,
+                        src_indices=dst_i,
+                        group=self.process_group,
+                        async_op=False,
+                        acc_reduce=True,
+                        deterministic=True,
+                    )
+                    ref_seq = rw.wait_post_process(ref_seq)
+
+            # 1) DistAttnRuntime protocol: wait all _wait_work() then sequential wait_post_process
+            acc_batch = base_acc.clone()
+            works = [
+                group_reduce(
+                    input=g,
+                    output=acc_batch,
+                    input_split_sizes=out_sp,
+                    output_split_sizes=in_sp,
+                    dst_index=src_i,
+                    src_indices=dst_i,
+                    group=self.process_group,
+                    async_op=True,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    deterministic=True,
+                    intra_group=self.intra_group,
+                    inter_group=self.inter_group,
+                    hier_group_reduce_meta_solver=red_solver,
+                )
+                for g in (g0, g1)
+            ]
+            for wk in works:
+                wk._wait_work()
+            for wk in works:
+                acc_batch = wk.wait_post_process(acc_batch)
+            assert_close(
+                acc_batch,
+                ref_seq,
+                atol=1e-4,
+                rtol=1e-4,
+                test_case=f"hier_symm_multi_wait_first/ws{ws}",
+            )
+
+            # 2) Direct sequential wait_post_process after back-to-back async issues
+            acc_interleaved = base_acc.clone()
+            works2 = [
+                group_reduce(
+                    input=g,
+                    output=acc_interleaved,
+                    input_split_sizes=out_sp,
+                    output_split_sizes=in_sp,
+                    dst_index=src_i,
+                    src_indices=dst_i,
+                    group=self.process_group,
+                    async_op=True,
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    deterministic=True,
+                    intra_group=self.intra_group,
+                    inter_group=self.inter_group,
+                    hier_group_reduce_meta_solver=red_solver,
+                )
+                for g in (g0, g1)
+            ]
+            for wk in works2:
+                acc_interleaved = wk.wait_post_process(acc_interleaved)
+            assert_close(
+                acc_interleaved,
+                ref_seq,
+                atol=1e-4,
+                rtol=1e-4,
+                test_case=f"hier_symm_multi_interleaved/ws{ws}",
+            )
+            self._assert_intra_slots_idle()
+
+            # A2.13: Explicit invalid non-zero sentinel with rank == world_size fails fast.
+            with self.assertRaisesRegex(ValueError, "requires output_split_size=0"):
+                HierGroupCastMetaSolver(
+                    input_split_size_list=[],
+                    output_split_size_list=[2],
+                    dst_indices_list=[],
+                    src_index_list=[ws],
+                    rank=rank,
+                    world_size=ws,
+                    intra_group=self.intra_group,
+                    inter_group=self.inter_group,
+                    use_a2av_impl=False,
+                )
+            with self.assertRaisesRegex(ValueError, "requires input_split_size=0"):
+                HierGroupReduceMetaSolver(
+                    input_split_size_list=[2],
+                    output_split_size_list=[],
+                    dst_index_list=[ws],
+                    src_indices_list=[],
+                    rank=rank,
+                    world_size=ws,
+                    intra_group=self.intra_group,
+                    inter_group=self.inter_group,
+                    use_a2av_impl=False,
+                )
+
+            # A2.13: Explicit (split_size == 0, rank == world_size) padding in both cast and reduce.
+            in_sp_pad = [2] if rank == 0 else []
+            dst_i_pad = [[ws - 1]] if rank == 0 else []
+            out_sp_pad = [2, 0] if rank == ws - 1 else [0]
+            src_i_pad = [0, ws] if rank == ws - 1 else [ws]
+            pad_in = self._make_seeded_tensor(
+                (sum(in_sp_pad), 4, 64), torch.bfloat16, 5100 + rank
+            )
+            pad_out = torch.empty(
+                (sum(out_sp_pad), 4, 64), dtype=torch.bfloat16, device=self.device
+            )
+            w_pad_cast = group_cast(
+                input=pad_in,
+                output=pad_out,
+                input_split_sizes=in_sp_pad,
+                output_split_sizes=out_sp_pad,
+                dst_indices=dst_i_pad,
+                src_index=src_i_pad,
+                group=self.process_group,
+                async_op=True,
+                intra_group=self.intra_group,
+                inter_group=self.inter_group,
+            )
+            pad_out = w_pad_cast.wait_post_process(pad_out)
+            if rank == ws - 1:
+                exp_pad_cast = self._make_seeded_tensor(
+                    (2, 4, 64), torch.bfloat16, 5100
+                )
+                assert_close(pad_out, exp_pad_cast, atol=1e-8, rtol=1e-6)
+            pad_red_in = self._make_seeded_tensor(
+                (sum(out_sp_pad), 4, 64), torch.float32, 5200 + rank
+            )
+            pad_red_out = torch.zeros(
+                (sum(in_sp_pad), 4, 64), dtype=torch.float32, device=self.device
+            )
+            w_pad_red = group_reduce(
+                input=pad_red_in,
+                output=pad_red_out,
+                input_split_sizes=out_sp_pad,
+                output_split_sizes=in_sp_pad,
+                dst_index=src_i_pad,
+                src_indices=dst_i_pad,
+                group=self.process_group,
+                async_op=True,
+                reduce_op="sum",
+                acc_reduce=True,
+                intra_group=self.intra_group,
+                inter_group=self.inter_group,
+            )
+            pad_red_out = w_pad_red.wait_post_process(pad_red_out)
+            if rank == 0:
+                exp_pad_red = self._make_seeded_tensor(
+                    (2, 4, 64), torch.float32, 5200 + (ws - 1)
+                )
+                assert_close(pad_red_out, exp_pad_red, atol=1e-6, rtol=1e-6)
+            self._assert_intra_slots_idle()
+
+            # A2.4: Async launch on stream_a, wait_post_process on stream_b with stream_a memory churn.
+            rc_cs = cast_cases[2]
+            in_cs = rc_cs.input_split_sizes_per_rank[rank]
+            out_cs = rc_cs.output_split_sizes_per_rank[rank]
+            dst_cs = rc_cs.dst_indices_per_rank[rank]
+            src_cs = rc_cs.src_index_per_rank[rank]
+            stream_a = torch.cuda.Stream(device=self.device)
+            stream_b = torch.cuda.Stream(device=self.device)
+            cs_solver = init_hier_group_reduce_meta_solver(
+                input_split_sizes=out_cs,
+                output_split_sizes=in_cs,
+                dst_index=src_cs,
+                src_indices=dst_cs,
+                rank=rank,
+                world_size=ws,
+                intra_group=self.intra_group,
+                inter_group=self.inter_group,
+                use_a2av_impl=False,
+                deterministic=True,
+            )
+            for cs_in_dt, cs_comm_dt in (
+                (torch.bfloat16, None),
+                (torch.float16, torch.float32),
+            ):
+                cs_grad = self._make_seeded_tensor(
+                    (sum(out_cs), 4, 64), cs_in_dt, 5400 + rank
+                )
+                cs_init = self._make_seeded_tensor(
+                    (sum(in_cs), 4, 64), cs_in_dt, 5500 + rank
+                )
+                cs_ref = cs_init.clone()
+                with switch_env("MAGI_ATTENTION_HIERARCHICAL_COMM", "0"), switch_env(
+                    "MAGI_ATTENTION_NATIVE_GRPCOLL", "0"
+                ):
+                    rw_cs = a2av_group_reduce_impl(
+                        input=cs_grad,
+                        output=cs_ref,
+                        input_split_sizes=out_cs,
+                        output_split_sizes=in_cs,
+                        dst_index=src_cs,
+                        src_indices=dst_cs,
+                        group=self.process_group,
+                        async_op=False,
+                        acc_reduce=True,
+                        deterministic=True,
+                    )
+                    cs_ref = rw_cs.wait_post_process(cs_ref)
+
+                torch.cuda.synchronize()
+                with torch.cuda.stream(stream_a):
+                    cs_out = cs_init.clone()
+                    w_cs = group_reduce(
+                        input=cs_grad,
+                        output=cs_out,
+                        input_split_sizes=out_cs,
+                        output_split_sizes=in_cs,
+                        dst_index=src_cs,
+                        src_indices=dst_cs,
+                        group=self.process_group,
+                        async_op=True,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        comm_dtype=cs_comm_dt,
+                        deterministic=True,
+                        intra_group=self.intra_group,
+                        inter_group=self.inter_group,
+                        hier_group_reduce_meta_solver=cs_solver,
+                    )
+                    _ = torch.empty(
+                        (max(1, sum(out_cs)), 4, 64),
+                        dtype=torch.float32,
+                        device=self.device,
+                    ).zero_()
+                with torch.cuda.stream(stream_b):
+                    cs_out = w_cs.wait_post_process(cs_out)
+                torch.cuda.current_stream(self.device).wait_stream(stream_a)
+                torch.cuda.current_stream(self.device).wait_stream(stream_b)
+                torch.cuda.synchronize()
+                tol_cs = 5e-2 if cs_in_dt == torch.bfloat16 else 1e-2
+                assert_close(
+                    cs_out,
+                    cs_ref,
+                    atol=tol_cs,
+                    rtol=tol_cs,
+                    test_case=f"hier_symm_cross_stream/ws{ws}/{cs_in_dt}/{cs_comm_dt}",
+                )
+                self._assert_intra_slots_idle()
+
+            # A2.12: Reusing a cached deterministic=False solver under deterministic=True or
+            # MAGI_ATTENTION_DETERMINISTIC_MODE=1 rebuilds reduction determinism without mutating cache.
+            rc_det = cast_cases[2]
+            in_d = rc_det.input_split_sizes_per_rank[rank]
+            out_d = rc_det.output_split_sizes_per_rank[rank]
+            dst_d = rc_det.dst_indices_per_rank[rank]
+            src_d = rc_det.src_index_per_rank[rank]
+            cached_nondet = init_hier_group_reduce_meta_solver(
+                input_split_sizes=out_d,
+                output_split_sizes=in_d,
+                dst_index=src_d,
+                src_indices=dst_d,
+                rank=rank,
+                world_size=ws,
+                intra_group=self.intra_group,
+                inter_group=self.inter_group,
+                use_a2av_impl=False,
+                deterministic=False,
+            )
+            self.assertFalse(cached_nondet.deterministic)
+            self.assertFalse(cached_nondet.range_reduce_kwargs_inter["deterministic"])
+
+            rebuilt_det = init_hier_group_reduce_meta_solver(
+                input_split_sizes=out_d,
+                output_split_sizes=in_d,
+                dst_index=src_d,
+                src_indices=dst_d,
+                rank=rank,
+                world_size=ws,
+                intra_group=self.intra_group,
+                inter_group=self.inter_group,
+                use_a2av_impl=False,
+                deterministic=True,
+                hier_group_reduce_meta_solver=cached_nondet,
+            )
+            self.assertIsNot(rebuilt_det, cached_nondet)
+            self.assertTrue(rebuilt_det.deterministic)
+            self.assertTrue(rebuilt_det.range_reduce_kwargs_inter["deterministic"])
+            self.assertFalse(cached_nondet.deterministic)
+            self.assertFalse(cached_nondet.range_reduce_kwargs_inter["deterministic"])
+
+            g_det = self._make_seeded_tensor(
+                (sum(out_d), 4, 64), torch.float32, 5700 + rank
+            )
+            b_det = self._make_seeded_tensor(
+                (sum(in_d), 4, 64), torch.float32, 5800 + rank
+            )
+            for env_det in (False, True):
+                prev_d: torch.Tensor | None = None
+                ctx_env = (
+                    switch_env("MAGI_ATTENTION_DETERMINISTIC_MODE", "1")
+                    if env_det
+                    else contextlib.nullcontext()
+                )
+                with ctx_env:
+                    for _ in range(2):
+                        cur_d = b_det.clone()
+                        wd = group_reduce(
+                            input=g_det,
+                            output=cur_d,
+                            input_split_sizes=out_d,
+                            output_split_sizes=in_d,
+                            dst_index=src_d,
+                            src_indices=dst_d,
+                            group=self.process_group,
+                            async_op=True,
+                            reduce_op="sum",
+                            acc_reduce=True,
+                            deterministic=not env_det,
+                            intra_group=self.intra_group,
+                            inter_group=self.inter_group,
+                            hier_group_reduce_meta_solver=cached_nondet,
+                        )
+                        cur_d = wd.wait_post_process(cur_d)
+                        if prev_d is None:
+                            prev_d = cur_d.clone()
+                        else:
+                            self.assertTrue(torch.equal(prev_d, cur_d))
+                        self._assert_intra_slots_idle()
+
+            if ws >= 4:
+                # A2.3: fp16 output initialized to -65504.0 with comm_dtype=fp32 and two
+                # inter-node contributors each adding +32768.0 stays finite at 32.0 (no fp16 inf).
+                intra_ws = dist.get_world_size(self.intra_group)
+                c0, c1 = intra_ws, intra_ws + 1
+                in_ov = [4] if rank in (c0, c1) else []
+                dst_ov = [0] if rank in (c0, c1) else []
+                out_ov = [4] if rank == 0 else []
+                src_ov = [[c0, c1]] if rank == 0 else []
+                grad_ov = (
+                    torch.full(
+                        (4, 4, 64), 32768.0, dtype=torch.float16, device=self.device
+                    )
+                    if rank in (c0, c1)
+                    else torch.empty(
+                        (0, 4, 64), dtype=torch.float16, device=self.device
+                    )
+                )
+                for det_ov in (False, True):
+                    out_ov_buf = (
+                        torch.full(
+                            (4, 4, 64),
+                            -65504.0,
+                            dtype=torch.float16,
+                            device=self.device,
+                        )
+                        if rank == 0
+                        else torch.empty(
+                            (0, 4, 64), dtype=torch.float16, device=self.device
+                        )
+                    )
+                    w_ov = group_reduce(
+                        input=grad_ov,
+                        output=out_ov_buf,
+                        input_split_sizes=in_ov,
+                        output_split_sizes=out_ov,
+                        dst_index=dst_ov,
+                        src_indices=src_ov,
+                        group=self.process_group,
+                        async_op=True,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        comm_dtype=torch.float32,
+                        deterministic=det_ov,
+                        intra_group=self.intra_group,
+                        inter_group=self.inter_group,
+                    )
+                    out_ov_buf = w_ov.wait_post_process(out_ov_buf)
+                    if rank == 0:
+                        self.assertTrue(
+                            bool(torch.all(torch.isfinite(out_ov_buf)).item())
+                        )
+                        self.assertTrue(
+                            torch.equal(out_ov_buf, torch.full_like(out_ov_buf, 32.0))
+                        )
+                    self._assert_intra_slots_idle()
+
+                # A2.11: Swapped (intra_group, inter_group) fails fast before any collective.
+                wrong_intra_ws = dist.get_world_size(self.inter_group)
+                mismatch = (
+                    rank % wrong_intra_ws != dist.get_rank(self.inter_group)
+                ) or (rank // wrong_intra_ws != dist.get_rank(self.intra_group))
+                all_mismatches: list[Any] = [None] * ws
+                dist.all_gather_object(
+                    all_mismatches, mismatch, group=self.process_group
+                )
+                self.assertTrue(any(all_mismatches))
+                if mismatch:
+                    with self.assertRaisesRegex(AssertionError, "row-major 2D"):
+                        HierGroupCastMetaSolver(
+                            input_split_size_list=[],
+                            output_split_size_list=[],
+                            dst_indices_list=[],
+                            src_index_list=[],
+                            rank=rank,
+                            world_size=ws,
+                            intra_group=self.inter_group,
+                            inter_group=self.intra_group,
+                            use_a2av_impl=False,
+                        )
+                dist.barrier(self.process_group, device_ids=[self.device.index])
+
+
+class TestHierSymmGroupCollectiveWs2(TestHierSymmGroupCollectiveBase):
+    @property
+    def world_size(self) -> int:
+        return 2
+
+    @skip_if_lt_x_gpu(2)
+    @skip_if_world_size_filtered
+    @with_comms
+    def test_hier_symm_group_collective_ws2(self) -> None:
+        self._execute_hier_symm_suite()
+
+
+class TestHierSymmGroupCollectiveWs4(TestHierSymmGroupCollectiveBase):
+    @property
+    def world_size(self) -> int:
+        return 4
+
+    @skip_if_lt_x_gpu(4)
+    @skip_if_world_size_filtered
+    @with_comms
+    def test_hier_symm_group_collective_ws4(self) -> None:
+        self._execute_hier_symm_suite()
+
+
+class TestHierSymmGroupCollectiveWs6(TestHierSymmGroupCollectiveBase):
+    @property
+    def world_size(self) -> int:
+        return 6
+
+    @skip_if_lt_x_gpu(6)
+    @skip_if_world_size_filtered
+    @with_comms
+    def test_hier_symm_group_collective_ws6(self) -> None:
+        self._execute_hier_symm_suite()
+
+
+class TestHierSymmGroupCollectiveWs8(TestHierSymmGroupCollectiveBase):
+    @property
+    def world_size(self) -> int:
+        return 8
+
+    @skip_if_lt_x_gpu(8)
+    @skip_if_world_size_filtered
+    @with_comms
+    def test_hier_symm_group_collective_ws8(self) -> None:
+        self._execute_hier_symm_suite()
 
 
 if __name__ == "__main__":

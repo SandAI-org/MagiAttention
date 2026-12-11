@@ -14,18 +14,26 @@
 
 from functools import partial
 from itertools import chain
-from typing import Callable, overload
+from typing import Any, Callable, overload
 
 import torch
 import torch.distributed as dist
 
 from magi_attention import env
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
-from magi_attention.common.enum import GroupReduceOp
+from magi_attention.common.enum import (
+    GroupReduceOp,
+    GrpCollBufferName,
+    NativeGrpCollImpl,
+)
 from magi_attention.kernel.triton.range_ops import range_gather, range_reduce
 from magi_attention.utils import is_list_type_all, nvtx
+from magi_attention.utils.dtype import max_fp_dtype
 
 from .._all2all_v import all2all_v
+from ._handle import GrpCollHandle, GrpCollSymmHandle
+from ._mgr import grpcoll_buffer_mgr
+from ._symm_grpcoll_impl import symm_group_cast_impl, symm_group_reduce_impl
 from .utils import (
     _calc_group_cast_a2a_input_meta_args,
     _calc_group_cast_a2a_output_meta_args,
@@ -38,10 +46,39 @@ from .utils import (
 
 __all__ = [
     "init_hier_group_cast_meta_solver",
+    "hier_group_cast_impl",
     "hier_group_cast_impl_with_a2av",
     "init_hier_group_reduce_meta_solver",
+    "hier_group_reduce_impl",
     "hier_group_reduce_impl_with_a2av",
 ]
+
+_MAX_SYMM_INTRA_RANKS = 8
+
+
+def _normalize_split_rank_pairs(
+    split_sizes: list[int],
+    rank_indices: list[int],
+    world_size: int,
+    split_name: str,
+    rank_name: str,
+) -> tuple[list[int], list[int]]:
+    """Filter documented zero-size sentinel padding where rank_idx == world_size."""
+    norm_splits: list[int] = []
+    norm_ranks: list[int] = []
+    for sz, rank_idx in zip(split_sizes, rank_indices):
+        if rank_idx == world_size:
+            if sz != 0:
+                raise ValueError(
+                    f"Sentinel {rank_name}={world_size} requires {split_name}=0, got {sz}"
+                )
+            continue
+        if not (0 <= rank_idx < world_size):
+            raise ValueError(f"{rank_name}={rank_idx} out of range [0, {world_size})")
+        norm_splits.append(sz)
+        norm_ranks.append(rank_idx)
+    return norm_splits, norm_ranks
+
 
 # ------------------        hierarchical a2av group cast       ------------------ #
 
@@ -60,10 +97,28 @@ class HierGroupCastMetaSolver:
         use_a2av_impl: bool = True,
     ):
         self.use_a2av_impl = use_a2av_impl
+        self.use_symm_intra = not use_a2av_impl
 
         # --------   prepare env info  -------- #
 
         self._prepare_env_info(rank, world_size, intra_group, inter_group)
+        assert len(output_split_size_list) == len(src_index_list), (
+            f"output_split_size_list ({len(output_split_size_list)}) must match "
+            f"src_index_list ({len(src_index_list)})"
+        )
+        output_split_size_list, src_index_list = _normalize_split_rank_pairs(
+            split_sizes=output_split_size_list,
+            rank_indices=src_index_list,
+            world_size=self.world_size,
+            split_name="output_split_size",
+            rank_name="src_index",
+        )
+        if self.use_symm_intra:
+            assert 1 <= self.world_size_intra_node <= _MAX_SYMM_INTRA_RANKS, (
+                "Hierarchical comm with MAGI_ATTENTION_NATIVE_GRPCOLL=symm requires "
+                f"1 <= world_size_intra_node <= {_MAX_SYMM_INTRA_RANKS}, "
+                f"got {self.world_size_intra_node}"
+            )
 
         # ----   build group-cast meta for pre-intra  ---- #
 
@@ -90,8 +145,7 @@ class HierGroupCastMetaSolver:
 
         # ----   build a2a meta for inter  ---- #
 
-        if self.use_a2av_impl:
-            self._build_group_cast_a2a_meta_args_inter()
+        self._build_group_cast_a2a_meta_args_inter()
 
         # ----   build group-cast meta for post-intra  ---- #
 
@@ -99,18 +153,23 @@ class HierGroupCastMetaSolver:
             return_local_rank=True,
         )
 
-        # ----   build a2a meta for post-intra  ---- #
+        # ----   build a2a meta / side stream for post-intra  ---- #
 
+        self.a2a_post_intra_side_stream = torch.cuda.Stream()
         if self.use_a2av_impl:
             self._build_group_cast_a2a_meta_args_post_intra()
 
         # ----   build hier group-cast a2a post-process fn ---- #
 
-        if self.use_a2av_impl:
-            self._build_group_cast_a2a_post_process_fn(
-                output_split_size_list=output_split_size_list,
-                src_index_list=src_index_list,
-            )
+        self._build_group_cast_a2a_post_process_fn(
+            output_split_size_list=output_split_size_list,
+            src_index_list=src_index_list,
+        )
+
+        # ----   build symm handles for intra-node stages ---- #
+
+        if self.use_symm_intra:
+            self._build_group_cast_symm_handles_intra()
 
     def get_group_cast_meta_pre_intra(self):
         return (
@@ -180,6 +239,18 @@ class HierGroupCastMetaSolver:
 
         self.local_rank_intra_node = self._to_local_rank_intra_node(self.rank)
         self.local_rank_inter_node = self._to_local_rank_inter_node(self.rank)
+        intra_group_rank = dist.get_rank(intra_group)
+        inter_group_rank = dist.get_rank(inter_group)
+        assert intra_group_rank == self.local_rank_intra_node, (
+            f"Expected dist.get_rank(intra_group) == {self.local_rank_intra_node} "
+            f"for row-major 2D (inter, intra) mesh at {self.rank=}, "
+            f"got {intra_group_rank}"
+        )
+        assert inter_group_rank == self.local_rank_inter_node, (
+            f"Expected dist.get_rank(inter_group) == {self.local_rank_inter_node} "
+            f"for row-major 2D (inter, intra) mesh at {self.rank=}, "
+            f"got {inter_group_rank}"
+        )
 
         self.first_rank_this_intra_node = (
             self.local_rank_inter_node * self.world_size_intra_node
@@ -255,6 +326,18 @@ class HierGroupCastMetaSolver:
         self.dst_indices_list_pre_intra = dst_indices_list_pre_intra
         self.output_split_size_list_pre_intra = output_split_size_list_pre_intra
         self.src_index_list_pre_intra = src_index_list_pre_intra
+
+        # Group pre-intra output splits stably by local intra-node source rank so
+        # symm_group_cast_impl emits the exact same layout as all2all_v without
+        # requiring changes to unperm_after_a2a_kwargs_hier or pre_process_fn_hier.
+        sorted_pre_intra_pairs = sorted(
+            zip(src_index_list_pre_intra, output_split_size_list_pre_intra),
+            key=lambda pair: pair[0],
+        )
+        self.symm_cast_src_index_list_pre_intra = [p[0] for p in sorted_pre_intra_pairs]
+        self.symm_cast_output_split_size_list_pre_intra = [
+            p[1] for p in sorted_pre_intra_pairs
+        ]
 
     def _build_group_cast_a2a_meta_args_pre_intra(self):
         (
@@ -487,15 +570,58 @@ class HierGroupCastMetaSolver:
         self.a2a_output_split_size_post_intra = a2a_output_split_size_post_intra
         self.perm_range_gather_kwargs_post_intra = perm_range_gather_kwargs_post_intra
 
-        # HACK: this is a helper side stream
-        # to apply async intermediate range-gather before post-intra a2a for hierarchical group-cast
-        # NOTE: we need to allocate each comm for corr. stage a separate stream
-        # to avoid the side stream being blocked by other comms for later stages
-        # since we probably set `CUDA_DEVICE_MAX_CONNECTIONS > 1`
-        # when all the comms are issued in advance of all the calcs
-        # however, this will introduce cuda-malloc ops when applying range-gather for each comm
-        # TODO: use the nccl stream to synchronize directly with magi nccl backend
-        self.a2a_post_intra_side_stream = torch.cuda.Stream()
+    def _build_symm_handle_on_intra_group(
+        self,
+        in_splits: list[int],
+        out_splits: list[int],
+        dst_indices: list[list[int]],
+        src_index: list[int],
+    ) -> GrpCollSymmHandle:
+        in_tokens = sum(in_splits)
+        out_tokens = sum(out_splits)
+        local_meta = (
+            list(in_splits),
+            list(out_splits),
+            [list(dsts) for dsts in dst_indices],
+            list(src_index),
+        )
+        ws = self.world_size_intra_node
+        if ws == 1:
+            gathered: list[Any] = [local_meta]
+        else:
+            gathered = [None] * ws
+            dist.all_gather_object(gathered, local_meta, group=self.intra_group)
+        return GrpCollSymmHandle(
+            num_tokens=in_tokens,
+            num_recv_tokens=out_tokens,
+            input_split_sizes_per_rank=[item[0] for item in gathered],
+            output_split_sizes_per_rank=[item[1] for item in gathered],
+            dst_indices_per_rank=[item[2] for item in gathered],
+            src_index_per_rank=[item[3] for item in gathered],
+        )
+
+    def _build_group_cast_symm_handles_intra(self) -> None:
+        self.symm_handle_pre_intra = self._build_symm_handle_on_intra_group(
+            in_splits=self.input_split_size_list_pre_intra,
+            out_splits=self.symm_cast_output_split_size_list_pre_intra,
+            dst_indices=self.dst_indices_list_pre_intra,
+            src_index=self.symm_cast_src_index_list_pre_intra,
+        )
+        self.symm_handle_dict_pre_intra: dict[str, GrpCollHandle | None] = {
+            "group_cast": self.symm_handle_pre_intra,
+            "group_reduce": self.symm_handle_pre_intra,
+        }
+
+        self.symm_handle_post_intra = self._build_symm_handle_on_intra_group(
+            in_splits=self.input_split_size_list_post_intra,
+            out_splits=self.output_split_size_list_post_intra,
+            dst_indices=self.dst_indices_list_post_intra,
+            src_index=self.src_index_list_post_intra,
+        )
+        self.symm_handle_dict_post_intra: dict[str, GrpCollHandle | None] = {
+            "group_cast": self.symm_handle_post_intra,
+            "group_reduce": self.symm_handle_post_intra,
+        }
 
     def _build_group_cast_a2a_post_process_fn(
         self,
@@ -569,7 +695,7 @@ def init_hier_group_cast_meta_solver(
 
 # Host meta interface
 @overload
-def hier_group_cast_impl_with_a2av(
+def hier_group_cast_impl(
     input_tensor: torch.Tensor,
     output_tensor: torch.Tensor | None,
     input_split_sizes: list[int],
@@ -588,7 +714,7 @@ def hier_group_cast_impl_with_a2av(
 
 # Device meta interface
 @overload
-def hier_group_cast_impl_with_a2av(
+def hier_group_cast_impl(
     input_tensor: torch.Tensor,
     output_tensor: torch.Tensor | None,
     input_split_sizes: torch.Tensor,
@@ -606,7 +732,7 @@ def hier_group_cast_impl_with_a2av(
 
 
 @nvtx.instrument
-def hier_group_cast_impl_with_a2av(
+def hier_group_cast_impl(
     input_tensor: torch.Tensor,
     output_tensor: torch.Tensor | None,
     input_split_sizes: list[int] | torch.Tensor,
@@ -620,24 +746,36 @@ def hier_group_cast_impl_with_a2av(
     output_lse: torch.Tensor | None = None,
     **kwargs,
 ) -> WorkWithPostProcessFn:
-    """Hierarchical group-cast implementation based on all2all_v"""
-    # ----    check     ---- #
-
-    # check functionalities
+    """Hierarchical group-cast implementation using all2all_v inter-node and
+    either all2all_v or grpcoll_symm intra-node."""
+    native_impl = env.comm.native_grpcoll_impl()
     assert (
-        not env.comm.is_native_grpcoll_enable()
-    ), "A2A-based hierarchical group-cast is not compatible with native grpcoll implementation"
-    assert async_op, "A2A-based hierarchical group-cast only supports async_op"
+        native_impl != NativeGrpCollImpl.V1
+    ), "Hierarchical group-cast is not compatible with native grpcoll V1 implementation"
+    use_symm_intra = native_impl == NativeGrpCollImpl.SYMM
+
+    if not use_symm_intra:
+        assert async_op, "A2A-based hierarchical group-cast only supports async_op"
     assert (
         output_tensor is not None
-    ), "A2A-based hierarchical group-cast only supports output is given"
+    ), "Hierarchical group-cast only supports output is given"
     assert is_list_type_all(
         [input_split_sizes, output_split_sizes, dst_indices, src_index], list
     ), (
-        "A2A-based hierarchical group-cast only supports host meta interface, "
+        "Hierarchical group-cast only supports host meta interface, "
         "thus the input_split_sizes, output_split_sizes, dst_indices, src_index should all be list type"
     )
-    assert not cast_lse, "A2A-based hierarchical group-cast does not support lse cast"
+    assert not cast_lse, "Hierarchical group-cast does not support lse cast"
+    assert (
+        input_lse is None and output_lse is None
+    ), "Hierarchical group-cast does not support lse tensors"
+
+    kernel_barrier = kwargs.pop("kernel_barrier", None)
+    assert (
+        kernel_barrier is None
+    ), "Hierarchical group-cast does not support kernel_barrier"
+    kwargs.pop("buffer_name", None)
+    kwargs.pop("native_grpcoll_handle_dict", None)
 
     # check shapes
     assert len(input_split_sizes) == len(dst_indices), (
@@ -675,9 +813,22 @@ def hier_group_cast_impl_with_a2av(
         world_size=world_size,
         intra_group=intra_group,
         inter_group=inter_group,
-        use_a2av_impl=True,  # for now, only support a2av impl
+        use_a2av_impl=not use_symm_intra,
         **kwargs,
     )
+    assert (
+        meta_solver.use_symm_intra == use_symm_intra
+    ), "Mismatched cached HierGroupCastMetaSolver intra backend"
+
+    if use_symm_intra:
+        if not input_tensor.is_contiguous():
+            input_tensor = input_tensor.contiguous()
+        assert (
+            output_tensor.is_contiguous()
+        ), "Hierarchical group-cast with symm intra requires contiguous output_tensor"
+        grpcoll_buffer_mgr.ensure_derived_group_initialized(
+            parent_group=group, derived_group=intra_group
+        )
 
     # ----    prepare a2a output buffer for inter     ---- #
 
@@ -706,9 +857,9 @@ def hier_group_cast_impl_with_a2av(
         async_op=async_op,
     )
 
-    # ----    prepare a2a output buffer for pre-/post-intra      ---- #
+    # ----    prepare output buffers for pre-/post-intra      ---- #
 
-    a2a_output_pre_intra, a2a_output_post_intra = torch.split(
+    out_pre_intra, out_post_intra = torch.split(
         output_tensor,
         [
             meta_solver.a2a_output_seqlen_pre_intra,
@@ -717,75 +868,105 @@ def hier_group_cast_impl_with_a2av(
         dim=0,
     )
 
-    # ----    prepare a2a input buffer for pre-intra      ---- #
-
-    a2a_input_pre_intra = range_gather(
-        input=input_tensor,
-        **meta_solver.perm_range_gather_kwargs_pre_intra,
-    )
-
-    # ----    apply a2a for pre-intra     ---- #
-
-    work_pre_intra = all2all_v(
-        input=a2a_input_pre_intra,
-        output=a2a_output_pre_intra,
-        input_split_size_list=meta_solver.a2a_input_split_size_pre_intra,
-        output_split_size_list=meta_solver.a2a_output_split_size_pre_intra,
-        group=intra_group,
-        async_op=async_op,
-    )
-
-    # ----    allocate a2a input buffer for post-intra      ---- #
-
-    a2a_input_post_intra = torch.empty(
-        size=[meta_solver.a2a_input_seqlen_post_intra, *output_other_shape],
-        dtype=input_tensor.dtype,
-        device=input_tensor.device,
-    )
-
     side_stream = meta_solver.a2a_post_intra_side_stream
-    side_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side_stream):
-        # ----    prepare a2a input buffer for post-intra     ---- #
 
-        work_inter.wait()
-        range_gather(
-            input=a2a_output_inter,
-            output=a2a_input_post_intra,
-            **meta_solver.perm_range_gather_kwargs_post_intra,
+    if use_symm_intra:
+        symm_cast_pre_intra = symm_group_cast_impl(
+            input=input_tensor,
+            output=out_pre_intra,
+            input_split_sizes=meta_solver.input_split_size_list_pre_intra,
+            output_split_sizes=meta_solver.symm_cast_output_split_size_list_pre_intra,
+            dst_indices=meta_solver.dst_indices_list_pre_intra,
+            src_index=meta_solver.symm_cast_src_index_list_pre_intra,
+            group=intra_group,
+            async_op=async_op,
+            cast_lse=False,
+            zero_copy=False,
+            buffer_name=GrpCollBufferName.GroupCastDefault,
+            native_grpcoll_handle_dict=meta_solver.symm_handle_dict_pre_intra,
+        )
+        work_pre_intra = symm_cast_pre_intra.work
+        symm_cast_pre_intra.work = None
+        symm_cast_pre_intra.post_process_fn = lambda *args, **kwargs: None
+
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream):
+            work_inter.wait()
+            symm_cast_post_intra = symm_group_cast_impl(
+                input=a2a_output_inter,
+                output=out_post_intra,
+                input_split_sizes=meta_solver.input_split_size_list_post_intra,
+                output_split_sizes=meta_solver.output_split_size_list_post_intra,
+                dst_indices=meta_solver.dst_indices_list_post_intra,
+                src_index=meta_solver.src_index_list_post_intra,
+                group=intra_group,
+                async_op=async_op,
+                cast_lse=False,
+                zero_copy=False,
+                buffer_name=GrpCollBufferName.GroupCastQO,
+                native_grpcoll_handle_dict=meta_solver.symm_handle_dict_post_intra,
+            )
+            symm_cast_post_intra._wait_work()
+            a2a_output_inter.record_stream(side_stream)
+            output_tensor.record_stream(side_stream)
+
+        stashed_tensors = [a2a_input_inter, a2a_output_inter]
+    else:
+        a2a_input_pre_intra = range_gather(
+            input=input_tensor,
+            **meta_solver.perm_range_gather_kwargs_pre_intra,
         )
 
-        # ----    apply a2a for post-intra     ---- #
-
-        work_post_intra = all2all_v(
-            input=a2a_input_post_intra,
-            output=a2a_output_post_intra,
-            input_split_size_list=meta_solver.a2a_input_split_size_post_intra,
-            output_split_size_list=meta_solver.a2a_output_split_size_post_intra,
+        work_pre_intra = all2all_v(
+            input=a2a_input_pre_intra,
+            output=out_pre_intra,
+            input_split_size_list=meta_solver.a2a_input_split_size_pre_intra,
+            output_split_size_list=meta_solver.a2a_output_split_size_pre_intra,
             group=intra_group,
             async_op=async_op,
         )
-        work_post_intra.wait()
+
+        a2a_input_post_intra = torch.empty(
+            size=[meta_solver.a2a_input_seqlen_post_intra, *output_other_shape],
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream):
+            work_inter.wait()
+            range_gather(
+                input=a2a_output_inter,
+                output=a2a_input_post_intra,
+                **meta_solver.perm_range_gather_kwargs_post_intra,
+            )
+
+            work_post_intra = all2all_v(
+                input=a2a_input_post_intra,
+                output=out_post_intra,
+                input_split_size_list=meta_solver.a2a_input_split_size_post_intra,
+                output_split_size_list=meta_solver.a2a_output_split_size_post_intra,
+                group=intra_group,
+                async_op=async_op,
+            )
+            work_post_intra.wait()
+
+        stashed_tensors = [
+            a2a_input_pre_intra,
+            a2a_input_inter,
+            a2a_output_inter,
+            a2a_input_post_intra,
+        ]
 
     # ----    prepare work with hier group-cast post-process fn    ---- #
 
     post_process_fn_hier = meta_solver.make_group_cast_a2a_post_process_fn(
-        stashed_tensors=[
-            # pre-intra
-            a2a_input_pre_intra,
-            # a2a_output_pre_intra,
-            # inter
-            a2a_input_inter,
-            a2a_output_inter,
-            # post-intra
-            a2a_input_post_intra,
-            # a2a_output_post_intra,
-        ],
+        stashed_tensors=stashed_tensors,
     )
 
-    # side_stream waits for pre and post to finish. Still must wait
-    # work_pre_intra: without Work.wait() PGNCCL will not unstash, so the
-    # comm buffer is not released in time (watchdog only defers it).
+    # side_stream waits for post-intra (and inter). Still must wait
+    # work_pre_intra: for a2av PGNCCL needs Work.wait() to unstash, and for
+    # symm_intra GeneralWork waits SymmEventWork onto caller_stream.
     work_with_post_process_fn = WorkWithPostProcessFn(
         work=GeneralWork([work_pre_intra, side_stream]),
         post_process_fn=post_process_fn_hier,
@@ -793,6 +974,9 @@ def hier_group_cast_impl_with_a2av(
     )
 
     return work_with_post_process_fn
+
+
+hier_group_cast_impl_with_a2av = hier_group_cast_impl
 
 
 # ------------------        hierarchical a2av group reduce       ------------------ #
@@ -812,6 +996,18 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
         use_a2av_impl: bool = True,
         deterministic: bool = False,
     ):
+        assert len(input_split_size_list) == len(dst_index_list), (
+            f"input_split_size_list ({len(input_split_size_list)}) must match "
+            f"dst_index_list ({len(dst_index_list)})"
+        )
+        input_split_size_list, dst_index_list = _normalize_split_rank_pairs(
+            split_sizes=input_split_size_list,
+            rank_indices=dst_index_list,
+            world_size=world_size,
+            split_name="input_split_size",
+            rank_name="dst_index",
+        )
+
         # --------   init the symmetric hier group-cast meta solver  -------- #
 
         super().__init__(
@@ -834,10 +1030,50 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
         sym_hier_group_cast_meta_solver: HierGroupCastMetaSolver,
         deterministic: bool = False,
     ) -> "HierGroupReduceMetaSolver":
+        if isinstance(sym_hier_group_cast_meta_solver, cls):
+            if sym_hier_group_cast_meta_solver.deterministic == deterministic:
+                return sym_hier_group_cast_meta_solver
+            instance = cls.__new__(cls)
+            instance.__dict__.update(sym_hier_group_cast_meta_solver.__dict__)
+            instance._rebuild_deterministic(deterministic)
+            return instance
         instance = cls.__new__(cls)
         instance.__dict__.update(sym_hier_group_cast_meta_solver.__dict__)
         instance._build(deterministic)
         return instance
+
+    def _rebuild_deterministic(self, deterministic: bool) -> None:
+        # Avoid re-running _build on an already-constructed HierGroupReduceMetaSolver
+        # because _build swaps pre/post/inter input and output split lists in place.
+        self.deterministic = deterministic
+        if self.use_a2av_impl:
+            (
+                _,
+                self.range_reduce_kwargs_pre_intra,
+            ) = _calc_group_reduce_a2a_output_meta_args(
+                output_split_size_list=self.output_split_size_list_pre_intra,
+                src_indices_list=self.src_indices_list_pre_intra,
+                world_size=self.world_size_intra_node,
+                device=self.device,
+                deterministic=self.deterministic,
+            )
+            (
+                _,
+                self.range_reduce_kwargs_post_intra,
+            ) = _calc_group_reduce_a2a_output_meta_args(
+                output_split_size_list=self.output_split_size_list_post_intra,
+                src_indices_list=self.src_indices_list_post_intra,
+                world_size=self.world_size_intra_node,
+                device=self.device,
+                deterministic=self.deterministic,
+            )
+        _, self.range_reduce_kwargs_inter = _calc_group_reduce_a2a_output_meta_args(
+            output_split_size_list=self.output_split_size_list_inter,
+            src_indices_list=self.src_indices_list_inter,
+            world_size=self.world_size_inter_node,
+            device=self.device,
+            deterministic=self.deterministic,
+        )
 
     def get_group_reduce_meta_pre_intra(self):
         return (
@@ -865,27 +1101,59 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
 
     def make_group_reduce_a2a_post_process_fn(
         self,
-        a2a_output_pre_intra: torch.Tensor,
+        a2a_output_pre_intra: torch.Tensor | None,
         a2a_output_inter: torch.Tensor,
         stashed_tensors: list[torch.Tensor] | None = None,
+        acc_output: torch.Tensor | None = None,
     ) -> Callable[[torch.Tensor], torch.Tensor]:
-        post_process_fn_pre_intra = partial(
-            sum_reduce_output,  # TODO: support other reduce ops
-            a2a_output=a2a_output_pre_intra,
-            range_reduce_kwargs=self.range_reduce_kwargs_pre_intra,
+        post_process_fn_pre_intra = (
+            partial(
+                sum_reduce_output,  # TODO: support other reduce ops
+                a2a_output=a2a_output_pre_intra,
+                range_reduce_kwargs=self.range_reduce_kwargs_pre_intra,
+            )
+            if a2a_output_pre_intra is not None
+            else None
         )
 
-        post_process_fn_inter = partial(
-            sum_reduce_output,  # TODO: support other reduce ops
-            a2a_output=a2a_output_inter,
-            range_reduce_kwargs=self.range_reduce_kwargs_inter,
-        )
+        def post_process_fn_inter(target_tensor: torch.Tensor) -> torch.Tensor:
+            eff_inter_out = (
+                a2a_output_inter.to(target_tensor.dtype)
+                if a2a_output_inter.dtype != target_tensor.dtype
+                else a2a_output_inter
+            )
+            return sum_reduce_output(
+                target_tensor,
+                a2a_output=eff_inter_out,
+                range_reduce_kwargs=self.range_reduce_kwargs_inter,
+            )
 
         def post_process_fn_hier(output_tensor: torch.Tensor) -> torch.Tensor:
             try:
-                post_process_fn_pre_intra(output_tensor)
-                post_process_fn_inter(output_tensor)
+                if acc_output is None:
+                    if post_process_fn_pre_intra is not None:
+                        post_process_fn_pre_intra(output_tensor)
+                    post_process_fn_inter(output_tensor)
+                else:
+                    if post_process_fn_pre_intra is not None:
+                        post_process_fn_pre_intra(acc_output)
+                    post_process_fn_inter(acc_output)
+                    merge_dtype = max_fp_dtype(output_tensor.dtype, acc_output.dtype)
+                    if merge_dtype == output_tensor.dtype:
+                        output_tensor.add_(acc_output.to(output_tensor.dtype))
+                    else:
+                        output_tensor.copy_(
+                            output_tensor.to(merge_dtype).add_(
+                                acc_output.to(merge_dtype)
+                            )
+                        )
             finally:
+                # Record caller stream usage before dropping stashed references so
+                # CUDACachingAllocator cannot recycle buffers read on a different wait stream.
+                cur_stream = torch.cuda.current_stream()
+                for t in (a2a_output_inter, a2a_output_pre_intra, acc_output):
+                    if t is not None and t is not output_tensor and t.is_cuda:
+                        t.record_stream(cur_stream)
                 nonlocal stashed_tensors  # noqa: F824
                 if stashed_tensors is not None:
                     stashed_tensors.clear()
@@ -901,33 +1169,55 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
 
         self._build_group_reduce_meta_args_pre_intra()
 
-        # ----   build a2a meta for pre-intra  ---- #
+        # ----   build a2a or symm meta for pre-intra  ---- #
 
         if self.use_a2av_impl:
             self._build_group_reduce_a2a_meta_args_pre_intra()
+        else:
+            self._build_group_reduce_symm_meta_args_pre_intra()
 
         # ----   build group-reduce meta for post-intra  ---- #
 
         self._build_group_reduce_meta_args_post_intra()
 
-        # ----   build a2a meta for post-intra  ---- #
+        # ----   build a2a or symm meta for post-intra  ---- #
 
         if self.use_a2av_impl:
             self._build_group_reduce_a2a_meta_args_post_intra()
+        else:
+            self._build_group_reduce_symm_meta_args_post_intra()
 
         # ----   build group-reduce meta for inter  ---- #
 
         self._build_group_reduce_meta_args_inter()
 
-        # ----   build a2a meta for inter  ---- #
+        # ----   build a2a meta and side stream for inter  ---- #
 
-        if self.use_a2av_impl:
-            self._build_group_reduce_a2a_meta_args_inter()
+        self._build_group_reduce_a2a_meta_args_inter()
+        self.a2a_inter_side_stream = torch.cuda.Stream()
 
         # ----   build hier group-reduce a2a pre-process fn ---- #
 
-        if self.use_a2av_impl:
-            self._build_group_reduce_a2a_pre_process_fn()
+        self._build_group_reduce_a2a_pre_process_fn()
+
+    def _build_group_reduce_symm_meta_args_pre_intra(self) -> None:
+        self.symm_reduce_input_split_size_list_pre_intra = (
+            self.symm_cast_output_split_size_list_pre_intra
+        )
+        self.symm_reduce_dst_index_list_pre_intra = (
+            self.symm_cast_src_index_list_pre_intra
+        )
+        self.symm_reduce_output_split_size_list_pre_intra = (
+            self.output_split_size_list_pre_intra
+        )
+        self.symm_reduce_src_indices_list_pre_intra = self.src_indices_list_pre_intra
+
+        self.a2a_input_seqlen_pre_intra = self.a2a_output_seqlen_pre_intra
+        self.a2a_output_seqlen_pre_intra = sum(self.output_split_size_list_pre_intra)
+
+    def _build_group_reduce_symm_meta_args_post_intra(self) -> None:
+        self.a2a_input_seqlen_post_intra = self.a2a_output_seqlen_post_intra
+        self.a2a_output_seqlen_post_intra = sum(self.output_split_size_list_post_intra)
 
     def _build_group_reduce_meta_args_pre_intra(self):
         # build from symmetric group-cast pre-intra meta args
@@ -1063,16 +1353,6 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
         # reset the inter a2a output seqlen
         self.a2a_output_seqlen_inter = sum(self.a2a_output_split_size_inter)
 
-        # HACK: this is a helper side stream
-        # to apply async intermediate range-reduce before inter a2a for hierarchical group-reduce
-        # NOTE: we need to allocate each comm for corr. stage a separate stream
-        # to avoid the side stream being blocked by other comms for later stages
-        # since we probably set `CUDA_DEVICE_MAX_CONNECTIONS > 1`
-        # when all the comms are issued in advance of all the calcs
-        # however, this will introduce cuda-malloc ops when applying range-gather for each comm
-        # TODO: use the nccl stream to synchronize directly with magi nccl backend
-        self.a2a_inter_side_stream = torch.cuda.Stream()
-
     def _build_group_reduce_a2a_pre_process_fn(self):
         self.perm_split_size_list_hier = [
             self.unperm_split_size_list_hier[idx] for idx in self.unperm_index_list_hier
@@ -1102,9 +1382,15 @@ def init_hier_group_reduce_meta_solver(
     use_a2av_impl: bool = True,
     **kwargs,
 ) -> HierGroupReduceMetaSolver:
+    deterministic = bool(kwargs.pop("deterministic", False))
     if "hier_group_reduce_meta_solver" in kwargs:
-        # if pre-calculated, directly return
-        return kwargs.pop("hier_group_reduce_meta_solver")
+        cached_solver = kwargs.pop("hier_group_reduce_meta_solver")
+        if cached_solver.deterministic == deterministic:
+            return cached_solver
+        return HierGroupReduceMetaSolver.make_from_sym_hier_group_cast_meta_solver(
+            sym_hier_group_cast_meta_solver=cached_solver,
+            deterministic=deterministic,
+        )
 
     if "sym_hier_group_cast_meta_solver" in kwargs:
         # if the symmetric hier group-cast meta solver exists
@@ -1113,7 +1399,7 @@ def init_hier_group_reduce_meta_solver(
             sym_hier_group_cast_meta_solver=kwargs.pop(
                 "sym_hier_group_cast_meta_solver"
             ),
-            deterministic=kwargs.pop("deterministic", False),
+            deterministic=deterministic,
         )
 
     return HierGroupReduceMetaSolver(
@@ -1126,13 +1412,13 @@ def init_hier_group_reduce_meta_solver(
         intra_group=intra_group,
         inter_group=inter_group,
         use_a2av_impl=use_a2av_impl,
-        deterministic=kwargs.pop("deterministic", False),
+        deterministic=deterministic,
     )
 
 
 # Host meta interface
 @overload
-def hier_group_reduce_impl_with_a2av(
+def hier_group_reduce_impl(
     input_tensor: torch.Tensor,
     output_tensor: torch.Tensor | None,
     input_split_sizes: list[int],
@@ -1146,6 +1432,8 @@ def hier_group_reduce_impl_with_a2av(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    deterministic: bool = False,
     **kwargs,
 ) -> WorkWithPostProcessFn:
     ...
@@ -1153,7 +1441,7 @@ def hier_group_reduce_impl_with_a2av(
 
 # Device meta interface
 @overload
-def hier_group_reduce_impl_with_a2av(
+def hier_group_reduce_impl(
     input_tensor: torch.Tensor,
     output_tensor: torch.Tensor | None,
     input_split_sizes: torch.Tensor,
@@ -1167,13 +1455,15 @@ def hier_group_reduce_impl_with_a2av(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    deterministic: bool = False,
     **kwargs,
 ) -> WorkWithPostProcessFn:
     ...
 
 
 @nvtx.instrument
-def hier_group_reduce_impl_with_a2av(
+def hier_group_reduce_impl(
     input_tensor: torch.Tensor,
     output_tensor: torch.Tensor | None,
     input_split_sizes: list[int] | torch.Tensor,
@@ -1187,31 +1477,43 @@ def hier_group_reduce_impl_with_a2av(
     comm_dtype: torch.dtype | None = None,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    deterministic: bool = False,
     **kwargs,
 ) -> WorkWithPostProcessFn:
-    """Hierarchical group-reduce implementation based on all2all_v"""
-    # ----    check     ---- #
-
-    # check functionalities
+    """Hierarchical group-reduce implementation using all2all_v inter-node and
+    either all2all_v or grpcoll_symm intra-node."""
+    native_impl = env.comm.native_grpcoll_impl()
     assert (
-        not env.comm.is_native_grpcoll_enable()
-    ), "A2A-based hierarchical group-reduce is not compatible with native grpcoll implementation"
+        native_impl != NativeGrpCollImpl.V1
+    ), "Hierarchical group-reduce is not compatible with native grpcoll V1 implementation"
+    use_symm_intra = native_impl == NativeGrpCollImpl.SYMM
+
     assert (
         acc_reduce and output_tensor is not None
-    ), "A2A-based hierarchical group-reduce only supports acc_reduce=True and output is given"
-    assert async_op, "A2A-based hierarchical group-reduce only supports async_op"
+    ), "Hierarchical group-reduce only supports acc_reduce=True and output is given"
+    if not use_symm_intra:
+        assert async_op, "A2A-based hierarchical group-reduce only supports async_op"
+        assert (
+            comm_dtype is None or comm_dtype == input_tensor.dtype
+        ), "A2A-based hierarchical group-reduce does not support comm_dtype different from input.dtype"
+    assert reduce_op == "sum", "Hierarchical group-reduce only supports sum reduction"
     assert (
-        reduce_op == "sum"
-    ), "A2A-based hierarchical group-reduce only supports sum reduction"
-    assert (
-        comm_dtype is None or comm_dtype == input_tensor.dtype
-    ), "A2A-based hierarchical group-reduce does not support comm_dtype different from input.dtype"
+        input_lse is None and output_lse is None
+    ), "Hierarchical group-reduce does not support lse tensors"
     assert is_list_type_all(
         [input_split_sizes, output_split_sizes, dst_index, src_indices], list
     ), (
-        "A2A-based hierarchical group-reduce only supports host meta interface, "
-        "thus the input_split_sizes, output_split_sizes, dst_index, src_indice should all be list type"
+        "Hierarchical group-reduce only supports host meta interface, "
+        "thus the input_split_sizes, output_split_sizes, dst_index, src_indices should all be list type"
     )
+
+    kernel_barrier = kwargs.pop("kernel_barrier", None)
+    assert (
+        kernel_barrier is None
+    ), "Hierarchical group-reduce does not support kernel_barrier"
+    kwargs.pop("buffer_name", None)
+    kwargs.pop("native_grpcoll_handle_dict", None)
 
     # check shape
     assert len(input_split_sizes) == len(dst_index), (
@@ -1238,6 +1540,12 @@ def hier_group_reduce_impl_with_a2av(
     inter_group = kwargs.pop("inter_group", None)
     assert intra_group is not None and inter_group is not None
 
+    eff_deterministic = (
+        bool(deterministic)
+        or torch.are_deterministic_algorithms_enabled()
+        or env.general.is_deterministic_mode_enable()
+    )
+
     # ----    get hier group-reduce meta solver     ---- #
 
     meta_solver: HierGroupReduceMetaSolver = init_hier_group_reduce_meta_solver(
@@ -1249,17 +1557,30 @@ def hier_group_reduce_impl_with_a2av(
         world_size=world_size,
         intra_group=intra_group,
         inter_group=inter_group,
-        use_a2av_impl=True,  # for now, only support a2av impl
+        use_a2av_impl=not use_symm_intra,
+        deterministic=eff_deterministic,
         **kwargs,
     )
+    assert (
+        meta_solver.use_symm_intra == use_symm_intra
+    ), "Mismatched cached HierGroupReduceMetaSolver intra backend"
 
-    # ----    hier group-reduce a2a pre-process    ---- #
+    eff_comm_dtype = input_tensor.dtype if comm_dtype is None else comm_dtype
+    if use_symm_intra:
+        assert (
+            output_tensor.is_contiguous()
+        ), "Hierarchical group-reduce with symm intra requires contiguous output_tensor"
+        grpcoll_buffer_mgr.ensure_derived_group_initialized(
+            parent_group=group, derived_group=intra_group
+        )
+
+    # ----    hier group-reduce pre-process    ---- #
 
     perm_input_tensor = meta_solver.pre_process_fn_hier(input_tensor)
 
-    # ----    prepare a2a input buffer for pre-/post-intra    ---- #
+    # ----    prepare input buffer for pre-/post-intra    ---- #
 
-    a2a_input_pre_intra, a2a_input_post_intra = torch.split(
+    in_pre_intra, in_post_intra = torch.split(
         perm_input_tensor,
         [
             meta_solver.a2a_input_seqlen_pre_intra,
@@ -1268,108 +1589,163 @@ def hier_group_reduce_impl_with_a2av(
         dim=0,
     )
 
-    # ----    allocate a2a output buffer for post-intra    ---- #
-
     output_other_shape = output_tensor.shape[1:]
-    a2a_output_post_intra = torch.empty(
-        size=[meta_solver.a2a_output_seqlen_post_intra, *output_other_shape],
-        dtype=input_tensor.dtype,
-        device=input_tensor.device,
-    )
-
-    # ----    apply a2a for post-intra     ---- #
-
-    work_post_intra = all2all_v(
-        input=a2a_input_post_intra,
-        output=a2a_output_post_intra,
-        input_split_size_list=meta_solver.a2a_input_split_size_post_intra,
-        output_split_size_list=meta_solver.a2a_output_split_size_post_intra,
-        group=intra_group,
-        async_op=async_op,
-    )
-
-    # ----    allocate a2a output buffer for inter    ---- #
-
     a2a_output_inter = torch.empty(
         size=[meta_solver.a2a_output_seqlen_inter, *output_other_shape],
-        dtype=input_tensor.dtype,
+        dtype=eff_comm_dtype,
         device=input_tensor.device,
     )
-
-    # ----    allocate a2a input buffer for inter    ---- #
-
-    # NOTE: since it needs to be reduced, we need a zero buffer
-    a2a_input_inter = torch.zeros(
-        size=[meta_solver.a2a_input_seqlen_inter, *output_other_shape],
-        dtype=input_tensor.dtype,
-        device=input_tensor.device,
-    )
-
     side_stream = meta_solver.a2a_inter_side_stream
-    side_stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(side_stream):
-        # ----    prepare a2a input buffer for inter    ---- #
 
-        work_post_intra.wait()
-        range_reduce(
-            input=a2a_output_post_intra,
-            output=a2a_input_inter,
-            **meta_solver.range_reduce_kwargs_post_intra,
+    if use_symm_intra:
+        a2a_input_inter = torch.empty(
+            size=[meta_solver.a2a_input_seqlen_inter, *output_other_shape],
+            dtype=eff_comm_dtype,
+            device=input_tensor.device,
         )
 
-        # ----    apply a2a for inter     ---- #
+        symm_reduce_post_intra = symm_group_reduce_impl(
+            input=in_post_intra,
+            output=a2a_input_inter,
+            input_split_sizes=meta_solver.input_split_size_list_post_intra,
+            output_split_sizes=meta_solver.output_split_size_list_post_intra,
+            dst_index=meta_solver.dst_index_list_post_intra,
+            src_indices=meta_solver.src_indices_list_post_intra,
+            group=intra_group,
+            async_op=async_op,
+            reduce_op="sum",
+            acc_reduce=False,
+            comm_dtype=eff_comm_dtype,
+            buffer_name=GrpCollBufferName.GroupReduceQO,
+            deterministic=eff_deterministic,
+            native_grpcoll_handle_dict=meta_solver.symm_handle_dict_post_intra,
+        )
 
-        work_inter = all2all_v(
-            input=a2a_input_inter,
-            output=a2a_output_inter,
-            input_split_size_list=meta_solver.a2a_input_split_size_inter,
-            output_split_size_list=meta_solver.a2a_output_split_size_inter,
-            group=inter_group,
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream):
+            symm_reduce_post_intra._wait_work()
+            in_post_intra.record_stream(side_stream)
+            a2a_input_inter.record_stream(side_stream)
+
+            work_inter = all2all_v(
+                input=a2a_input_inter,
+                output=a2a_output_inter,
+                input_split_size_list=meta_solver.a2a_input_split_size_inter,
+                output_split_size_list=meta_solver.a2a_output_split_size_inter,
+                group=inter_group,
+                async_op=async_op,
+            )
+            work_inter.wait()
+            a2a_output_inter.record_stream(side_stream)
+
+        # Isolate this call's pre_intra + inter delta in eff_comm_dtype whenever it differs
+        # from output_tensor.dtype so low-precision intermediates do not overflow and
+        # multi-stage overlap reductions do not overwrite earlier stages.
+        acc_output = (
+            torch.zeros_like(output_tensor, dtype=eff_comm_dtype)
+            if eff_comm_dtype != output_tensor.dtype
+            else None
+        )
+        symm_reduce_pre_intra = symm_group_reduce_impl(
+            input=in_pre_intra,
+            output=output_tensor if acc_output is None else acc_output,
+            input_split_sizes=meta_solver.symm_reduce_input_split_size_list_pre_intra,
+            output_split_sizes=meta_solver.symm_reduce_output_split_size_list_pre_intra,
+            dst_index=meta_solver.symm_reduce_dst_index_list_pre_intra,
+            src_indices=meta_solver.symm_reduce_src_indices_list_pre_intra,
+            group=intra_group,
+            async_op=async_op,
+            reduce_op="sum",
+            acc_reduce=(acc_output is None),
+            comm_dtype=eff_comm_dtype,
+            buffer_name=GrpCollBufferName.GroupReduceDefault,
+            deterministic=eff_deterministic,
+            native_grpcoll_handle_dict=meta_solver.symm_handle_dict_pre_intra,
+        )
+        work_pre_intra = symm_reduce_pre_intra.work
+        symm_reduce_pre_intra.work = None
+        symm_reduce_pre_intra.post_process_fn = lambda *args, **kwargs: None
+
+        stashed_tensors = [
+            perm_input_tensor,
+            a2a_input_inter,
+            a2a_output_inter,
+        ]
+        if acc_output is not None:
+            stashed_tensors.append(acc_output)
+        post_process_fn_hier = meta_solver.make_group_reduce_a2a_post_process_fn(
+            a2a_output_pre_intra=None,
+            a2a_output_inter=a2a_output_inter,
+            stashed_tensors=stashed_tensors,
+            acc_output=acc_output,
+        )
+    else:
+        a2a_output_post_intra = torch.empty(
+            size=[meta_solver.a2a_output_seqlen_post_intra, *output_other_shape],
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
+
+        work_post_intra = all2all_v(
+            input=in_post_intra,
+            output=a2a_output_post_intra,
+            input_split_size_list=meta_solver.a2a_input_split_size_post_intra,
+            output_split_size_list=meta_solver.a2a_output_split_size_post_intra,
+            group=intra_group,
             async_op=async_op,
         )
-        work_inter.wait()
 
-    # ----    allocate a2a output buffer for pre-intra    ---- #
+        # NOTE: since it needs to be reduced, we need a zero buffer
+        a2a_input_inter = torch.zeros(
+            size=[meta_solver.a2a_input_seqlen_inter, *output_other_shape],
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
 
-    a2a_output_pre_intra = torch.empty(
-        size=[meta_solver.a2a_output_seqlen_pre_intra, *output_other_shape],
-        dtype=input_tensor.dtype,
-        device=input_tensor.device,
-    )
+        side_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side_stream):
+            work_post_intra.wait()
+            range_reduce(
+                input=a2a_output_post_intra,
+                output=a2a_input_inter,
+                **meta_solver.range_reduce_kwargs_post_intra,
+            )
 
-    # ----    apply a2a for pre-intra     ---- #
+            work_inter = all2all_v(
+                input=a2a_input_inter,
+                output=a2a_output_inter,
+                input_split_size_list=meta_solver.a2a_input_split_size_inter,
+                output_split_size_list=meta_solver.a2a_output_split_size_inter,
+                group=inter_group,
+                async_op=async_op,
+            )
+            work_inter.wait()
 
-    work_pre_intra = all2all_v(
-        input=a2a_input_pre_intra,
-        output=a2a_output_pre_intra,
-        input_split_size_list=meta_solver.a2a_input_split_size_pre_intra,
-        output_split_size_list=meta_solver.a2a_output_split_size_pre_intra,
-        group=intra_group,
-        async_op=async_op,
-    )
+        a2a_output_pre_intra = torch.empty(
+            size=[meta_solver.a2a_output_seqlen_pre_intra, *output_other_shape],
+            dtype=input_tensor.dtype,
+            device=input_tensor.device,
+        )
 
-    # ----    prepare work with hier group-reduce post-process fn    ---- #
+        work_pre_intra = all2all_v(
+            input=in_pre_intra,
+            output=a2a_output_pre_intra,
+            input_split_size_list=meta_solver.a2a_input_split_size_pre_intra,
+            output_split_size_list=meta_solver.a2a_output_split_size_pre_intra,
+            group=intra_group,
+            async_op=async_op,
+        )
 
-    post_process_fn_hier = meta_solver.make_group_reduce_a2a_post_process_fn(
-        a2a_output_pre_intra=a2a_output_pre_intra,
-        a2a_output_inter=a2a_output_inter,
-        stashed_tensors=[
-            # pre-intra
-            # a2a_input_pre_intra,
-            # a2a_output_pre_intra,
-            # inter
-            a2a_input_inter,
-            # a2a_output_inter,
-            # post-intra
-            # a2a_input_post_intra,
-            a2a_output_post_intra,
-        ],
-    )
+        post_process_fn_hier = meta_solver.make_group_reduce_a2a_post_process_fn(
+            a2a_output_pre_intra=a2a_output_pre_intra,
+            a2a_output_inter=a2a_output_inter,
+            stashed_tensors=[
+                a2a_input_inter,
+                a2a_output_post_intra,
+            ],
+        )
 
-    # NOTE: different from hier group-cast,
-    # we have to wait for work_pre_intra explicitly here
-    # since waiting for side_stream only guarantees
-    # work_post_intra and work_inter is done
+    # NOTE: wait both pre_intra and side_stream (post_intra + inter).
     work_with_post_process_fn = WorkWithPostProcessFn(
         work=GeneralWork([work_pre_intra, side_stream]),
         post_process_fn=post_process_fn_hier,
@@ -1377,3 +1753,6 @@ def hier_group_reduce_impl_with_a2av(
     )
 
     return work_with_post_process_fn
+
+
+hier_group_reduce_impl_with_a2av = hier_group_reduce_impl
