@@ -231,7 +231,8 @@ class SymmBuffer {
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
-      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt);
+      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt,
+      cudaEvent_t input_ready_event = nullptr);
 
   // Executes pipelined dual-stream or deferred-epilogue symmetric group_reduce, returning
   // (outputs, output_lse, done_event). When defer_epilogue is true (requires async_op=true),

@@ -250,8 +250,8 @@ struct alignas(kSlotAlignBytes) SymmWorkspace {
 
 SYMM_STATIC_ASSERT(alignof(SymmWorkspace) == kSlotAlignBytes, "SymmWorkspace must be 4096-byte aligned");
 SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) % kSlotAlignBytes == 0, "SymmWorkspace size must be a multiple of 4096 bytes");
-SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) == 414 * kSlotAlignBytes, "SymmWorkspace must occupy 1695744 bytes");
-SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) <= kWinAlignBytes, "SymmWorkspace must fit within a single 2 MiB symmetric allocation page");
+SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) == 1102 * kSlotAlignBytes, "SymmWorkspace must occupy 4513792 bytes");
+SYMM_STATIC_ASSERT(sizeof(SymmWorkspace) <= 3 * kWinAlignBytes, "SymmWorkspace must fit within three 2 MiB symmetric allocation pages");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<SymmWorkspace>, "SymmWorkspace must have standard layout");
 SYMM_STATIC_ASSERT(std::is_trivially_copyable_v<SymmWorkspace>, "SymmWorkspace must be trivially copyable");
 

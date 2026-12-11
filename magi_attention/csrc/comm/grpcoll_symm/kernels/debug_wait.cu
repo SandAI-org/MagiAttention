@@ -63,4 +63,37 @@ void launch_debug_wait(
   CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void launch_signal_wait_gate(
+    cudaStream_t stream,
+    const uint64_t* const* addrs,
+    const int* peer_ranks,
+    int count,
+    int self_rank,
+    int buf_idx,
+    int slot_idx,
+    const char* phase_name,
+    uint64_t target_epoch,
+    uint64_t timeout_ms) {
+  SYMM_HOST_ASSERT(count >= 0 && count <= kMaxLsaRanks, "launch_signal_wait_gate requires count in [0, kMaxLsaRanks]");
+  if (count == 0) {
+    return;
+  }
+  if (timeout_ms > 0) {
+    launch_debug_wait(stream, addrs, peer_ranks, count, self_rank, buf_idx, slot_idx, phase_name, target_epoch, timeout_ms);
+    return;
+  }
+  SYMM_HOST_ASSERT(addrs != nullptr, "launch_signal_wait_gate requires non-null addrs when count > 0");
+
+  SignalWaitGateArgs gate_args{};
+  gate_args.target_epoch = target_epoch;
+  gate_args.count = count;
+  for (int i = 0; i < count; ++i) {
+    SYMM_HOST_ASSERT(addrs[i] != nullptr, "launch_signal_wait_gate requires non-null signal address");
+    gate_args.addrs[i] = addrs[i];
+  }
+
+  signal_wait_gate_kernel<<<1, kDebugWaitThreads, 0, stream>>>(gate_args);
+  CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 } // namespace magi_attn_comm::grpcoll_symm

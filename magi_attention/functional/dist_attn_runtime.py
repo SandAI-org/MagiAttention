@@ -324,6 +324,14 @@ class DistAttnRuntime:
                 local_kv=local_kv,
             )
             local_kv = self._maybe_concat(*local_kv, need_concat=self.concat_kv)
+            if (
+                self.use_symm_grpcoll
+                and not self.skip_comm
+                and not self.is_asymmetric_kv
+            ):
+                ev = torch.cuda.Event()
+                ev.record()
+                self._fwd_input_ready_event = ev
             curr_q, curr_kv = local_q, local_kv
         else:
             curr_remote_stage = self.get_curr_remote_stage(overlap_stage)
@@ -356,6 +364,7 @@ class DistAttnRuntime:
                 buffer_name=GrpCollBufferName.GroupCastQO,
                 kernel_barrier=kernel_barrier,
                 zero_copy=next_stage_zero_copy,
+                input_ready_event=self._fwd_input_ready_event,
             )
             (
                 self.remote_kv_work_with_buffer_per_stage[next_stage]
@@ -365,6 +374,7 @@ class DistAttnRuntime:
                 buffer_name=GrpCollBufferName.GroupCastDefault,
                 kernel_barrier=kernel_barrier,
                 zero_copy=next_stage_zero_copy,
+                input_ready_event=self._fwd_input_ready_event,
             )
         elif is_host_stage:
             # when not using stage-by-stage prefetch,
@@ -377,6 +387,7 @@ class DistAttnRuntime:
                     overlap_stage=ith_stage,
                     buffer_name=GrpCollBufferName.GroupCastQO,
                     kernel_barrier=kernel_barrier,
+                    input_ready_event=self._fwd_input_ready_event,
                 )
                 for ith_stage in range(self.overlap_degree)
             ]
@@ -386,6 +397,7 @@ class DistAttnRuntime:
                     overlap_stage=ith_stage,
                     buffer_name=GrpCollBufferName.GroupCastDefault,
                     kernel_barrier=kernel_barrier,
+                    input_ready_event=self._fwd_input_ready_event,
                 )
                 for ith_stage in range(self.overlap_degree)
             ]
@@ -694,6 +706,14 @@ class DistAttnRuntime:
             local_qo_do = self._maybe_concat(
                 *local_qo_do, need_concat=self.concat_qo_do
             )
+            if (
+                self.use_symm_grpcoll
+                and not self.skip_comm
+                and not self.is_asymmetric_kv
+            ):
+                ev = torch.cuda.Event()
+                ev.record()
+                self._bwd_input_ready_event = ev
             curr_qo_do, curr_kv, curr_lse = local_qo_do, local_kv, local_lse
         else:
             curr_remote_stage = self.get_curr_remote_stage(overlap_stage)
@@ -727,6 +747,7 @@ class DistAttnRuntime:
                 buffer_name=GrpCollBufferName.GroupCastDefault,
                 kernel_barrier=kernel_barrier,
                 zero_copy=self.use_symm_grpcoll,
+                input_ready_event=self._bwd_input_ready_event,
             )
             (
                 self.remote_qo_do_lse_work_with_buffer_per_stage[next_stage]
@@ -737,6 +758,7 @@ class DistAttnRuntime:
                 buffer_name=GrpCollBufferName.GroupCastQO,
                 kernel_barrier=kernel_barrier,
                 zero_copy=self.use_symm_grpcoll,
+                input_ready_event=self._bwd_input_ready_event,
             )
         elif is_host_stage:
             # NOTE: if not using stage-by-stage prefetch,
@@ -750,7 +772,11 @@ class DistAttnRuntime:
                 num_prefetch_degree = self.overlap_degree
 
             self.remote_kv_work_with_buffer_per_stage = [
-                self._fetch_remote_kv(local_kv=local_kv, overlap_stage=ith_stage)
+                self._fetch_remote_kv(
+                    local_kv=local_kv,
+                    overlap_stage=ith_stage,
+                    input_ready_event=self._bwd_input_ready_event,
+                )
                 for ith_stage in range(num_prefetch_degree)
             ]
             self.remote_qo_do_lse_work_with_buffer_per_stage = [
@@ -758,6 +784,7 @@ class DistAttnRuntime:
                     local_qo_do=local_qo_do,
                     local_lse=local_lse,
                     overlap_stage=ith_stage,
+                    input_ready_event=self._bwd_input_ready_event,
                 )
                 for ith_stage in range(num_prefetch_degree)
             ]
@@ -1774,6 +1801,7 @@ class DistAttnRuntime:
         buffer_name: GrpCollBufferName | None = None,
         kernel_barrier: "KernelBarrier | None" = None,
         zero_copy: bool = False,
+        input_ready_event: torch.cuda.Event | None = None,
     ) -> WorkWithBuffer:
         """
         Fetch remote kv buffer from other ranks to local for the given overlap stage,
@@ -1872,6 +1900,9 @@ class DistAttnRuntime:
             zero_copy=zero_copy,
             buffer_name=buffer_name,
             kernel_barrier=kernel_barrier,
+            input_ready_event=input_ready_event
+            if (self.use_symm_grpcoll and not asymmetric_kv)
+            else None,
         )
         nvtx.stop()
 
@@ -1906,6 +1937,7 @@ class DistAttnRuntime:
         buffer_name: GrpCollBufferName | None = None,
         kernel_barrier: "KernelBarrier | None" = None,
         zero_copy: bool = False,
+        input_ready_event: torch.cuda.Event | None = None,
     ) -> WorkWithBuffer:
         """
         Fetch remote q buffer from other ranks to local for the given overlap stage,
@@ -1970,6 +2002,7 @@ class DistAttnRuntime:
             zero_copy=zero_copy,
             buffer_name=buffer_name,
             kernel_barrier=kernel_barrier,
+            input_ready_event=input_ready_event if self.use_symm_grpcoll else None,
         )
         nvtx.stop()
 
@@ -1984,6 +2017,7 @@ class DistAttnRuntime:
         buffer_name: GrpCollBufferName | None = None,
         kernel_barrier: "KernelBarrier | None" = None,
         zero_copy: bool = False,
+        input_ready_event: torch.cuda.Event | None = None,
     ) -> WorkWithBuffer:
         """
         Fetch remote q, o, do, lse buffer from other ranks to local for the given overlap stage,
@@ -2101,6 +2135,7 @@ class DistAttnRuntime:
                 zero_copy=zero_copy,
                 buffer_name=buffer_name,
                 kernel_barrier=kernel_barrier,
+                input_ready_event=input_ready_event if self.use_symm_grpcoll else None,
             )
             nvtx.stop()
 
@@ -2823,11 +2858,15 @@ class DistAttnRuntime:
             f"but got {self.overlap_degree=}"
         )
 
-        kernel_barrier_fetch = create_kernel_barrier(
-            self.bwd_kernel_barrier_fetch_target
-        )
+        kernel_barrier_fetch_list = [
+            create_kernel_barrier(self.bwd_kernel_barrier_fetch_target)
+            for _ in range(max(0, self.overlap_degree - 1))
+        ]
         kernel_barrier_reduce = create_kernel_barrier(
             self.bwd_kernel_barrier_reduce_target
+        )
+        host_kb_fetch = (
+            kernel_barrier_fetch_list[0] if kernel_barrier_fetch_list else None
         )
 
         # get local qo_do,kv,lse and pre-fetch qo_do,kv,lse for remote stage(s)
@@ -2840,12 +2879,12 @@ class DistAttnRuntime:
             local_kv=local_kv,
             local_lse=local_lse,
             overlap_stage=None,
-            kernel_barrier=kernel_barrier_fetch,
+            kernel_barrier=host_kb_fetch,
         )
 
-        if not self.is_penultimate_stage(None):
+        if host_kb_fetch is not None:
             # When there are only two stages, there is no prefetch here.
-            kernel_barrier_fetch.synchronize()
+            host_kb_fetch.synchronize()
         kernel_barrier_reduce.reset()
 
         # apply bwd partial attn with last qo_do,kv,lse
@@ -2884,7 +2923,11 @@ class DistAttnRuntime:
 
         # loop into remote stages
         for ith_overlap_stage in range(num_of_degree):
-            kernel_barrier_fetch.reset()
+            next_kb_fetch = (
+                None
+                if self.is_penultimate_stage(ith_overlap_stage)
+                else kernel_barrier_fetch_list[ith_overlap_stage + 1]
+            )
 
             # wait for ith remote qo_do,kv,lse prepared
             # and pre-fetch (i+1)th remote qo_do,kv,lse
@@ -2897,10 +2940,10 @@ class DistAttnRuntime:
                 local_kv=local_kv,
                 local_lse=local_lse,
                 overlap_stage=ith_overlap_stage,
-                kernel_barrier=kernel_barrier_fetch,
+                kernel_barrier=next_kb_fetch,
             )
-            if not self.is_penultimate_stage(ith_overlap_stage):
-                kernel_barrier_fetch.synchronize()
+            if next_kb_fetch is not None:
+                next_kb_fetch.synchronize()
 
             kernel_barrier_reduce.synchronize()
             kernel_barrier_reduce.reset()
@@ -3349,6 +3392,8 @@ class DistAttnRuntime:
         # call, shared across all overlap stages so reductions accumulate
         # into the same tensor).
         self._asym_fused_local_dkv = None
+        self._fwd_input_ready_event: torch.cuda.Event | None = None
+        self._bwd_input_ready_event: torch.cuda.Event | None = None
 
     def __eq__(self, other: Any) -> bool:
         if not isinstance(other, DistAttnRuntime):

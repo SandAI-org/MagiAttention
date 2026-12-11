@@ -1067,6 +1067,8 @@ TransferPlan compile_group_reduce_plan(
     std::vector<size_t> mm_owner_tokens(ws, 0);
     std::vector<size_t> mm_owner_contrib_tokens(ws, 0);
     std::vector<size_t> unicast_tokens_per_rank(ws, 0);
+    std::vector<uint64_t> mm_uni_remote_send_tokens(ws, 0);
+    std::vector<uint64_t> mm_uni_remote_recv_tokens(ws, 0);
 
     for (int owner = 0; owner < world_size; ++owner) {
       for (const auto& rsp : raw_splits_per_rank[owner]) {
@@ -1078,6 +1080,11 @@ TransferPlan compile_group_reduce_plan(
           mm_owner_contrib_tokens[owner] += static_cast<size_t>(num_srcs) * rsp.num_tokens;
         } else if (num_srcs == 1u) {
           unicast_tokens_per_rank[owner] += rsp.num_tokens;
+          const int only_src = std::countr_zero(rsp.seen_mask);
+          if (only_src != owner) {
+            mm_uni_remote_send_tokens[static_cast<size_t>(only_src)] += static_cast<uint64_t>(rsp.num_tokens);
+            mm_uni_remote_recv_tokens[static_cast<size_t>(owner)] += static_cast<uint64_t>(rsp.num_tokens);
+          }
         }
       }
     }
@@ -1132,6 +1139,26 @@ TransferPlan compile_group_reduce_plan(
         const size_t max_det_staging_tokens = *std::max_element(staging_tokens_per_rank.begin(), staging_tokens_per_rank.end());
         const uint64_t max_det_staging_bytes = static_cast<uint64_t>(max_det_staging_tokens) * bytes_per_staging_tok;
         plan.mm_defer_prefer_unicast_ce = plan.all_senders_prefer_bulk_ce && (total_mm_bytes * 3ULL > max_det_staging_bytes);
+
+        uint64_t max_direct_rank_tokens = 0;
+        uint64_t max_mm_rank_tokens = 0;
+        for (int r = 0; r < world_size; ++r) {
+          uint64_t direct_send_r = 0;
+          uint64_t direct_recv_r = 0;
+          for (int peer = 0; peer < world_size; ++peer) {
+            if (peer == r) {
+              continue;
+            }
+            direct_send_r += static_cast<uint64_t>(recv_tokens_from_src[static_cast<size_t>(peer)][static_cast<size_t>(r)]);
+            direct_recv_r += static_cast<uint64_t>(recv_tokens_from_src[static_cast<size_t>(r)][static_cast<size_t>(peer)]);
+          }
+          max_direct_rank_tokens = std::max(max_direct_rank_tokens, direct_send_r + direct_recv_r);
+
+          const uint64_t mm_rank_r = static_cast<uint64_t>(total_mm_tokens) + static_cast<uint64_t>(mm_owner_tokens[static_cast<size_t>(r)]) +
+              mm_uni_remote_send_tokens[static_cast<size_t>(r)] + mm_uni_remote_recv_tokens[static_cast<size_t>(r)];
+          max_mm_rank_tokens = std::max(max_mm_rank_tokens, mm_rank_r);
+        }
+        plan.mm_prefer_direct_symm_out = (max_direct_rank_tokens <= max_mm_rank_tokens);
 
         struct ExpectedOwnerRecv {
           bool is_mm = false;

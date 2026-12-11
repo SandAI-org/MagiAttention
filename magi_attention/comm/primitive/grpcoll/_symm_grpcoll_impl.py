@@ -49,6 +49,8 @@ def symm_group_cast_impl(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    input_ready_event: torch.cuda.Event | None = None,
     **kwargs: Any,
 ) -> GrpCollSymmCastResult:
     ...
@@ -67,6 +69,8 @@ def symm_group_cast_impl(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    input_ready_event: torch.cuda.Event | None = None,
     **kwargs: Any,
 ) -> GrpCollSymmCastResult:
     ...
@@ -85,6 +89,8 @@ def symm_group_cast_impl(
     cast_lse: bool = False,
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
+    *,
+    input_ready_event: torch.cuda.Event | None = None,
     **kwargs: Any,
 ) -> GrpCollSymmCastResult:
     """Intra-node NCCL symmetric-memory ``group_cast`` implementation."""
@@ -261,6 +267,7 @@ def symm_group_cast_impl(
         async_op=async_op,
         force_sm_send=force_sm_send,
         kernel_barrier=kernel_barrier,
+        input_ready_event=input_ready_event,
     )
 
     if symm_handle.num_recv_tokens != num_recv_tokens:

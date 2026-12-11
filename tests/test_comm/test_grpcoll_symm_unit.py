@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from unittest import TestCase
 
-from magi_attention.comm.primitive.grpcoll import group_reduce
+from magi_attention.comm.primitive.grpcoll import group_cast, group_reduce
 from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollSymmHandle,
@@ -629,6 +629,7 @@ class TestGrpCollSymmUnit(TestCase):
             self.assertTrue(p.can_use_multimem, msg=f"rank={r}")
             self.assertTrue(p.mm_can_use_ce, msg=f"rank={r}")
             self.assertTrue(p.mm_defer_prefer_unicast_ce, msg=f"rank={r}")
+            self.assertFalse(p.mm_prefer_direct_symm_out, msg=f"rank={r}")
             self.assertEqual(p.total_mm_tokens, ws * toks_64m)
 
         skew_in = [[] if r == 0 else [toks_64m] for r in range(ws)]
@@ -650,6 +651,7 @@ class TestGrpCollSymmUnit(TestCase):
         for r, p in enumerate(skew_plans):
             self.assertTrue(p.can_use_multimem, msg=f"rank={r}")
             self.assertFalse(p.mm_defer_prefer_unicast_ce, msg=f"rank={r}")
+            self.assertFalse(p.mm_prefer_direct_symm_out, msg=f"rank={r}")
             self.assertEqual(p.total_mm_tokens, toks_64m)
 
         # 4. Mixed 0 + 1 + K-source splits and large sparse K=2 density guard on ws=8.
@@ -687,6 +689,71 @@ class TestGrpCollSymmUnit(TestCase):
                 input_tb=[4096],
             )
             self.assertFalse(p_sp.can_use_multimem)
+
+        # 5. Unbalanced 4-segment block_causal backward on ws=8:
+        #    every active multi-source segment has fan-in <= 2 and idle ranks, so rank-uniform
+        #    traffic cost model selects point-to-point direct_symm_out across all 4 segments.
+        seg_toks = 2048
+        num_segs = 4
+        chunks_per_seg = ws // num_segs
+        for seg in range(num_segs):
+            c_lo = max(1, seg * chunks_per_seg)
+            c_hi = (seg + 1) * chunks_per_seg
+            bc_out: list[list[int]] = []
+            bc_src: list[list[list[int]]] = []
+            for owner in range(ws):
+                srcs = [
+                    src
+                    for src in range(ws)
+                    if src > owner and c_lo <= ((src - owner) % ws) < c_hi
+                ]
+                if srcs:
+                    bc_out.append([seg_toks])
+                    bc_src.append([srcs])
+                else:
+                    bc_out.append([])
+                    bc_src.append([])
+            bc_in, bc_dst = _build_reduce_sender_from_owner_splits(ws, bc_out, bc_src)
+            seg_plans = [
+                magi_attn_comm_symm.compile_group_reduce_plan(
+                    rank=r,
+                    world_size=ws,
+                    input_split_sizes_per_rank=bc_in,
+                    output_split_sizes_per_rank=bc_out,
+                    dst_index_per_rank=bc_dst,
+                    src_indices_per_rank=bc_src,
+                    input_tb=[4096],
+                )
+                for r in range(ws)
+            ]
+            for r, p_bc in enumerate(seg_plans):
+                if p_bc.can_use_multimem:
+                    self.assertTrue(
+                        p_bc.mm_prefer_direct_symm_out,
+                        msg=f"seg={seg} rank={r}",
+                    )
+
+    def test_group_cast_input_ready_event_rejects_non_symm_backends(self) -> None:
+        import torch
+
+        dummy = torch.empty((4, 16))
+        fake_ev = torch.cuda.Event()
+        for env_val in ("0", "1"):
+            with switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", env_val):
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm",
+                ):
+                    group_cast(
+                        input=dummy,
+                        output=None,
+                        input_split_sizes=[4],
+                        output_split_sizes=[4],
+                        dst_indices=[[0]],
+                        src_index=[0],
+                        group=None,  # type: ignore[arg-type]
+                        input_ready_event=fake_ev,
+                    )
 
     def test_compile_group_reduce_plan_direct_chunk_tasks(self) -> None:
         ws = 4

@@ -103,11 +103,15 @@ class DistAttnFunc(torch.autograd.Function):
             )
 
         # init kernel barrier for native grpcoll to ensure comm kernel is always preceded by compute kernel
-        kernel_barrier_fetch = create_kernel_barrier(
-            dist_attn_runtime.fwd_kernel_barrier_fetch_target
-        )
+        kernel_barrier_fetch_list = [
+            create_kernel_barrier(dist_attn_runtime.fwd_kernel_barrier_fetch_target)
+            for _ in range(dist_attn_runtime.overlap_degree)
+        ]
         kernel_barrier_reduce = create_kernel_barrier(
             dist_attn_runtime.fwd_kernel_barrier_reduce_target
+        )
+        host_kb_fetch = (
+            kernel_barrier_fetch_list[0] if kernel_barrier_fetch_list else None
         )
 
         # get local qkv and pre-fetch qkv for remote stage(s)
@@ -115,10 +119,11 @@ class DistAttnFunc(torch.autograd.Function):
             local_q=local_q,
             local_kv=(local_k, local_v),
             overlap_stage=None,
-            kernel_barrier=kernel_barrier_fetch,
+            kernel_barrier=host_kb_fetch,
         )
 
-        kernel_barrier_fetch.synchronize()
+        if host_kb_fetch is not None:
+            host_kb_fetch.synchronize()
         (
             partial_local_out,
             partial_local_meta,
@@ -138,13 +143,19 @@ class DistAttnFunc(torch.autograd.Function):
         # loop into remote stages
         for ith_overlap_stage in range(dist_attn_runtime.overlap_degree):
             if logger.isEnabledFor(logging.DEBUG):
+                curr_kb_val = kernel_barrier_fetch_list[ith_overlap_stage].get_value()
                 logger.debug(  # NOTE: this debug info will introduce GPU-CPU sync
                     f"DistAttnFunc.forward: {dist_attn_runtime.overlap_degree=} {ith_overlap_stage=} "
-                    f"{kernel_barrier_fetch.get_value()=} {kernel_barrier_reduce.get_value()=}"
+                    f"kernel_barrier_fetch.get_value()={curr_kb_val} {kernel_barrier_reduce.get_value()=}"
                 )
 
-            # reset kernel barrier for next stage
-            kernel_barrier_fetch.reset()
+            next_kb_fetch = (
+                None
+                if dist_attn_runtime.is_last_remote_stage(
+                    overlap_stage=ith_overlap_stage
+                )
+                else kernel_barrier_fetch_list[ith_overlap_stage + 1]
+            )
 
             # wait for ith remote qkv prepared and pre-fetch (i+1)th remote qkv
             (
@@ -154,13 +165,11 @@ class DistAttnFunc(torch.autograd.Function):
                 local_q=local_q,
                 local_kv=local_kv,
                 overlap_stage=ith_overlap_stage,
-                kernel_barrier=kernel_barrier_fetch,
+                kernel_barrier=next_kb_fetch,
             )
 
-            if not dist_attn_runtime.is_last_remote_stage(
-                overlap_stage=ith_overlap_stage
-            ):
-                kernel_barrier_fetch.synchronize()
+            if next_kb_fetch is not None:
+                next_kb_fetch.synchronize()
 
             if not dist_attn_runtime.is_first_remote_stage(
                 overlap_stage=ith_overlap_stage
@@ -550,11 +559,15 @@ class DistAttnFunc(torch.autograd.Function):
         softmax_scale: float | None = ctx.softmax_scale
         softcap: float = ctx.softcap
 
-        kernel_barrier_fetch = create_kernel_barrier(
-            dist_attn_runtime.bwd_kernel_barrier_fetch_target
-        )
+        kernel_barrier_fetch_list = [
+            create_kernel_barrier(dist_attn_runtime.bwd_kernel_barrier_fetch_target)
+            for _ in range(dist_attn_runtime.overlap_degree)
+        ]
         kernel_barrier_reduce = create_kernel_barrier(
             dist_attn_runtime.bwd_kernel_barrier_reduce_target
+        )
+        host_kb_fetch = (
+            kernel_barrier_fetch_list[0] if kernel_barrier_fetch_list else None
         )
 
         # get local qo_do,kv,lse and pre-fetch qo_do,kv,lse for remote stage(s)
@@ -567,10 +580,11 @@ class DistAttnFunc(torch.autograd.Function):
             local_kv=local_kv,
             local_lse=local_lse,
             overlap_stage=None,
-            kernel_barrier=kernel_barrier_fetch,
+            kernel_barrier=host_kb_fetch,
         )
 
-        kernel_barrier_fetch.synchronize()
+        if host_kb_fetch is not None:
+            host_kb_fetch.synchronize()
 
         # apply bwd partial attn with local qo_do,kv,lse
         # overlapped with 0th pre-fetch
@@ -597,7 +611,13 @@ class DistAttnFunc(torch.autograd.Function):
 
         # loop into remote stages
         for ith_overlap_stage in range(dist_attn_runtime.overlap_degree):
-            kernel_barrier_fetch.reset()
+            next_kb_fetch = (
+                None
+                if dist_attn_runtime.is_last_remote_stage(
+                    overlap_stage=ith_overlap_stage
+                )
+                else kernel_barrier_fetch_list[ith_overlap_stage + 1]
+            )
 
             # wait for ith remote qo_do,kv,lse prepared
             # and pre-fetch (i+1)th remote qo_do,kv,lse
@@ -610,13 +630,11 @@ class DistAttnFunc(torch.autograd.Function):
                 local_kv=local_kv,
                 local_lse=local_lse,
                 overlap_stage=ith_overlap_stage,
-                kernel_barrier=kernel_barrier_fetch,
+                kernel_barrier=next_kb_fetch,
             )
 
-            if not dist_attn_runtime.is_last_remote_stage(
-                overlap_stage=ith_overlap_stage
-            ):
-                kernel_barrier_fetch.synchronize()
+            if next_kb_fetch is not None:
+                next_kb_fetch.synchronize()
 
             if not dist_attn_runtime.is_first_remote_stage(
                 overlap_stage=ith_overlap_stage

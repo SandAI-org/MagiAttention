@@ -52,6 +52,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("can_use_multimem", &TransferPlan::can_use_multimem)
       .def_readonly("mm_can_use_ce", &TransferPlan::mm_can_use_ce)
       .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
+      .def_readonly("mm_prefer_direct_symm_out", &TransferPlan::mm_prefer_direct_symm_out)
       .def_readonly("total_mm_tokens", &TransferPlan::total_mm_tokens)
       .def_property_readonly("num_chunk_tasks", [](const TransferPlan& p) { return p.chunk_tasks.size(); })
       .def_property_readonly("num_direct_chunk_tasks", [](const TransferPlan& p) { return p.direct_chunk_tasks.size(); });
@@ -173,7 +174,33 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("upload_plan_descriptors", &SymmBuffer::upload_plan_descriptors, py::arg("plan"))
       .def(
           "group_cast",
-          &SymmBuffer::group_cast,
+          [](SymmBuffer& self,
+             const std::vector<at::Tensor>& inputs,
+             const TransferPlan& plan,
+             const std::optional<std::vector<at::Tensor>>& outputs,
+             const std::optional<at::Tensor>& input_lse,
+             const std::optional<at::Tensor>& output_lse,
+             bool zero_copy,
+             bool async_op,
+             bool force_sm_send,
+             std::optional<magi_attn_ext::KernelBarrier> kernel_barrier,
+             int64_t debug_wait_timeout_ms,
+             const std::optional<PreStagedDescriptors>& pre_staged_descriptors,
+             uintptr_t input_ready_event) {
+            return self.group_cast(
+                inputs,
+                plan,
+                outputs,
+                input_lse,
+                output_lse,
+                zero_copy,
+                async_op,
+                force_sm_send,
+                std::move(kernel_barrier),
+                debug_wait_timeout_ms,
+                pre_staged_descriptors,
+                reinterpret_cast<cudaEvent_t>(input_ready_event));
+          },
           py::arg("inputs"),
           py::arg("plan"),
           py::arg("outputs") = py::none(),
@@ -184,7 +211,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
-          py::arg("pre_staged_descriptors") = py::none())
+          py::arg("pre_staged_descriptors") = py::none(),
+          py::arg("input_ready_event") = 0)
       .def(
           "group_reduce",
           &SymmBuffer::group_reduce,

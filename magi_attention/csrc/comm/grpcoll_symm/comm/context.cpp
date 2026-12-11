@@ -900,7 +900,8 @@ bool SymmContext::resolve_symm_tensor(const void* ptr, size_t min_bytes, LsaPeer
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(user_win->local_ptr());
     const size_t win_sz = user_win->size();
-    if (p >= base && (p - base) <= win_sz) {
+    const bool in_window = (min_bytes == 0) ? (p >= base && (p - base) <= win_sz) : (p >= base && (p - base) < win_sz);
+    if (in_window) {
       const size_t byte_off = static_cast<size_t>(p - base);
       if (min_bytes > win_sz - byte_off) {
         return false;

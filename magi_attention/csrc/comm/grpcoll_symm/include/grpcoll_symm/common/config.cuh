@@ -68,7 +68,7 @@ constexpr int kWarpSize = 32;
 constexpr int kNumBuffers = 4;
 
 // Maximum concurrent pipeline slots per named buffer.
-constexpr int kMaxSlots = 3;
+constexpr int kMaxSlots = 8;
 
 // Maximum intra-node LSA peer count (supports world_size = 1..8).
 constexpr int kMaxLsaRanks = 8;
@@ -110,6 +110,10 @@ constexpr uint64_t kMaxPairReduceMacroChunkBytes = 16ULL * 1024ULL * 1024ULL;
 // execute send and full-SM owner reduction back-to-back on caller_stream without cross-stream events
 // or per-chunk TMA drains.
 constexpr uint64_t kSyncSingleStreamReduceMaxBytes = 32ULL * 1024ULL * 1024ULL;
+
+// Minimum total multimem payload size above which non-symmetric 2-hop point-to-point reduction
+// overrides NVSwitch multimem when per-rank bottleneck traffic favors point-to-point routing.
+constexpr uint64_t kMinNonSymmDirectCostBytes = 256ULL * 1024ULL;
 
 // Slot base alignment matches NCCL symmetric window alignment (4096 B).
 constexpr size_t kSlotAlignBytes = 4096;

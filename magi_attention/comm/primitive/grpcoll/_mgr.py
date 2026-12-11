@@ -35,26 +35,26 @@ if TYPE_CHECKING:
 __all__ = ["grpcoll_buffer_mgr"]
 
 _SYMM_BUFFER_SPECS: dict[str, tuple[str, int, int]] = {
-    "default": (GrpCollBufferName.GroupCastDefault.value, 0, 3),
+    "default": (GrpCollBufferName.GroupCastDefault.value, 0, 4),
     GrpCollBufferName.GroupCastDefault.value: (
         GrpCollBufferName.GroupCastDefault.value,
         0,
-        3,
+        4,
     ),
     GrpCollBufferName.GroupReduceDefault.value: (
         GrpCollBufferName.GroupReduceDefault.value,
         1,
-        2,
+        4,
     ),
     GrpCollBufferName.GroupCastQO.value: (
         GrpCollBufferName.GroupCastQO.value,
         2,
-        3,
+        4,
     ),
     GrpCollBufferName.GroupReduceQO.value: (
         GrpCollBufferName.GroupReduceQO.value,
         3,
-        2,
+        4,
     ),
 }
 

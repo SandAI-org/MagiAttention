@@ -102,6 +102,7 @@ struct TransferPlan {
   bool can_use_multimem = false;
   bool mm_can_use_ce = false;
   bool mm_defer_prefer_unicast_ce = false;
+  bool mm_prefer_direct_symm_out = false;
   size_t total_mm_tokens = 0;
   uint64_t total_mm_bytes = 0;
   uint32_t mm_group_stride_units = 0;
