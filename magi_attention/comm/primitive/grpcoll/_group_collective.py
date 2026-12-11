@@ -29,10 +29,7 @@ from magi_attention.common.enum import (
 from magi_attention.utils import nvtx
 
 from ._a2av_grpcoll_impl import a2av_group_cast_impl, a2av_group_reduce_impl
-from ._group_collective_hier import (
-    hier_group_cast_impl_with_a2av,
-    hier_group_reduce_impl_with_a2av,
-)
+from ._group_collective_hier import hier_group_cast_impl, hier_group_reduce_impl
 from ._native_grpcoll_impl import native_group_cast_impl, native_group_reduce_impl
 from ._symm_grpcoll_impl import symm_group_cast_impl, symm_group_reduce_impl
 
@@ -51,8 +48,8 @@ __all__ = [
 # Host meta interface
 @overload
 def group_cast(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int],
     output_split_sizes: list[int],
     dst_indices: list[list[int]],
@@ -75,8 +72,8 @@ def group_cast(
 # Device meta interface
 @overload
 def group_cast(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: torch.Tensor,
     output_split_sizes: torch.Tensor,
     dst_indices: torch.Tensor,
@@ -99,8 +96,8 @@ def group_cast(
 @torch.no_grad
 @nvtx.instrument
 def group_cast(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int] | torch.Tensor,
     output_split_sizes: list[int] | torch.Tensor,
     dst_indices: list[list[int]] | torch.Tensor,
@@ -120,8 +117,10 @@ def group_cast(
     """Group cast interface
 
     Args:
-        input (torch.Tensor): input tensor with shape [input_seqlen, ...]
-        output (torch.Tensor | None): output tensor buffer with shape [output_seqlen, ...]
+        input (torch.Tensor | list[torch.Tensor]): input tensor (or list of 1..3 tensors
+            sharing ``input_seqlen`` on native backends) with shape [input_seqlen, ...]
+        output (torch.Tensor | list[torch.Tensor] | None): output tensor buffer (or list of
+            matching buffers) with shape [output_seqlen, ...],
             or None to let the function allocate the output buffer itself
 
         input_split_sizes (list[int] | torch.Tensor):
@@ -189,11 +188,13 @@ def group_cast(
             Defaults to ``None``.
         kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
             communication launch. Defaults to ``None``.
-        deterministic (bool): when ``True``, enforces rank-ordered bitwise-deterministic accumulation.
-            When ``False`` (and neither ``torch.are_deterministic_algorithms_enabled()`` nor
-            ``MAGI_ATTENTION_DETERMINISTIC_MODE=1`` is active), backends may use non-deterministic
-            in-fabric or atomic hardware reduction such as NVSwitch ``multimem.ld_reduce`` for
-            ``reduce_op="sum"``. Defaults to ``False``.
+        input_ready_event (torch.cuda.Event | None): optional pre-recorded CUDA event signaling that
+            input tensors are ready for consumption (supported exclusively when
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and hierarchical comm is disabled). When provided,
+            ``comm_stream`` waits on this pre-recorded CUDA event instead of recording a fresh
+            per-call ``slot_ev_in_`` fence on ``caller_stream`` in ``zero_copy=True`` mode
+            (while non-zero-copy calls still fence ``caller_stream`` to protect ``CUDACachingAllocator``
+            output buffers). Defaults to ``None``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -204,16 +205,19 @@ def group_cast(
     """
 
     if env.comm.is_hierarchical_comm_enable():
+        if isinstance(input, list) or isinstance(output, list):
+            raise NotImplementedError(
+                "Multi-tensor list input/output is not supported with hierarchical group_cast"
+            )
         if zero_copy:
             raise ValueError(
-                "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+                "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm and hierarchical comm is disabled"
             )
         if input_ready_event is not None:
             raise ValueError(
-                "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+                "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm and hierarchical comm is disabled"
             )
-        # NOTE: a workaround to reduce inter-comm overhead by hierarchical group-cast
-        return hier_group_cast_impl_with_a2av(
+        return hier_group_cast_impl(
             input_tensor=input,
             output_tensor=output,
             input_split_sizes=input_split_sizes,
@@ -294,6 +298,10 @@ def group_cast(
         raise ValueError(
             "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
         )
+    if isinstance(input, list) or isinstance(output, list):
+        raise NotImplementedError(
+            "Multi-tensor list input/output is not supported by the all2all_v group_cast fallback"
+        )
 
     # fall back to the a2a-v implementation
     return a2av_group_cast_impl(
@@ -320,8 +328,8 @@ def group_cast(
 # Host meta interface
 @overload
 def group_reduce(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int],
     output_split_sizes: list[int],
     dst_index: list[int],
@@ -346,8 +354,8 @@ def group_reduce(
 # Device meta interface
 @overload
 def group_reduce(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: torch.Tensor,
     output_split_sizes: torch.Tensor,
     dst_index: torch.Tensor,
@@ -372,8 +380,8 @@ def group_reduce(
 @torch.no_grad
 @nvtx.instrument
 def group_reduce(
-    input: torch.Tensor,
-    output: torch.Tensor | None,
+    input: torch.Tensor | list[torch.Tensor],
+    output: torch.Tensor | list[torch.Tensor] | None,
     input_split_sizes: list[int] | torch.Tensor,
     output_split_sizes: list[int] | torch.Tensor,
     dst_index: list[int] | torch.Tensor,
@@ -395,8 +403,10 @@ def group_reduce(
     """Group reduce interface
 
     Args:
-        input (torch.Tensor): input tensor with shape [input_seqlen, ...]
-        output (torch.Tensor | None): output tensor buffer with shape [output_seqlen, ...]
+        input (torch.Tensor | list[torch.Tensor]): input tensor (or list of tensors
+            sharing ``input_seqlen`` on native backends) with shape [input_seqlen, ...]
+        output (torch.Tensor | list[torch.Tensor] | None): output tensor buffer (or list of
+            matching buffers) with shape [output_seqlen, ...],
             or None to let the function allocate the output buffer itself
 
         input_split_sizes (list[int] | torch.Tensor):
@@ -484,11 +494,13 @@ def group_reduce(
             Defaults to ``None``.
         kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
             communication launch. Defaults to ``None``.
-        deterministic (bool): when ``True``, enforces rank-ordered bitwise-deterministic accumulation.
-            When ``False`` (and neither ``torch.are_deterministic_algorithms_enabled()`` nor
-            ``MAGI_ATTENTION_DETERMINISTIC_MODE=1`` is active), backends may use non-deterministic
-            in-fabric or atomic hardware reduction such as NVSwitch ``multimem.ld_reduce`` for
-            ``reduce_op="sum"``. Defaults to ``False``.
+        input_ready_event (torch.cuda.Event | None): optional pre-recorded CUDA event signaling that
+            input tensors are ready for consumption (supported exclusively when
+            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and hierarchical comm is disabled). When provided,
+            ``comm_stream`` waits on this pre-recorded CUDA event instead of recording a fresh
+            per-call ``slot_ev_in_`` fence on ``caller_stream`` in ``zero_copy=True`` mode
+            (while non-zero-copy calls still fence ``caller_stream`` to protect ``CUDACachingAllocator``
+            output buffers). Defaults to ``None``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -502,9 +514,11 @@ def group_reduce(
         raise ValueError("zero_copy=True is not supported by group_reduce")
 
     if env.comm.is_hierarchical_comm_enable():
-        # NOTE: a workaround to reduce inter-comm overhead by hierarchical group collective
-        # which might be deprecated when the native hierarchical group collective is ready
-        return hier_group_reduce_impl_with_a2av(
+        if isinstance(input, list) or isinstance(output, list):
+            raise NotImplementedError(
+                "Multi-tensor list input/output is not supported with hierarchical group_reduce"
+            )
+        return hier_group_reduce_impl(
             input_tensor=input,
             output_tensor=output,
             input_split_sizes=input_split_sizes,
@@ -574,6 +588,11 @@ def group_reduce(
             )
         case None:
             pass
+
+    if isinstance(input, list) or isinstance(output, list):
+        raise NotImplementedError(
+            "Multi-tensor list input/output is not supported by the all2all_v group_reduce fallback"
+        )
 
     # fall back to the original a2a-v implementation
     return a2av_group_reduce_impl(
