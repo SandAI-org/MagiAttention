@@ -240,6 +240,37 @@ class TestTopKIndexer(unittest.TestCase):
         assert_equal(values, scores.gather(-1, expected_ids))
 
     @parameterize("backend", ["auto", "triton"])
+    @parameterize(
+        "case",
+        [
+            ((17, 35), (516, 1936), (40, 128)),
+            ((32, 64), (4093, 32768), (100, 328)),
+            ((71,), (131073,), (1337,)),
+        ],
+    )
+    def test_no_exclusions_matches_empty_window(self, case, backend):
+        rows, keys, widths = case
+        device = torch.device("cuda")
+        plan = VarlenTopKLayout.build(rows, keys, widths, device)
+        generator = torch.Generator(device=device).manual_seed(631)
+        query = torch.randint(
+            -2, 3, (sum(rows), 128), generator=generator, device=device
+        ).float()
+        query[::31].zero_()
+        key = torch.randint(
+            -2, 3, (plan.key_starts[-1], 128), generator=generator, device=device
+        ).float()
+        empty_window = torch.zeros(plan.bitmap_words, device=device, dtype=torch.int32)
+        expected_ids, expected_scores = varlen_fused_score_topk(
+            query, key, empty_window, plan, backend=backend
+        )
+        actual_ids, actual_scores = varlen_fused_score_topk(
+            query, key, None, plan, backend=backend
+        )
+        assert_equal(actual_ids, expected_ids)
+        assert_equal(actual_scores, expected_scores)
+
+    @parameterize("backend", ["auto", "triton"])
     @parameterize("tied", [False, True])
     def test_fp16_packed_selection_matches_exact_scores(self, tied, backend):
         rows, keys, topk = 257, 32775, 512

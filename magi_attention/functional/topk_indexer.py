@@ -593,7 +593,7 @@ def fused_score_topk(
 def _select_wide_pools(
     query: torch.Tensor,
     key: torch.Tensor,
-    bitmap: torch.Tensor,
+    bitmap: torch.Tensor | None,
     plan: VarlenTopKLayout,
     ids: torch.Tensor,
     scores: torch.Tensor | None,
@@ -638,7 +638,7 @@ def supports_varlen_fused_score_topk(device: torch.device) -> bool:
 def _score_varlen_rows(
     query: torch.Tensor,
     key: torch.Tensor,
-    bitmap: torch.Tensor,
+    bitmap: torch.Tensor | None,
     plan: VarlenTopKLayout,
     output: torch.Tensor,
     *,
@@ -682,7 +682,7 @@ def _score_varlen_rows(
 def varlen_fused_score_topk(
     query: torch.Tensor,
     key: torch.Tensor,
-    bitmap: torch.Tensor,
+    bitmap: torch.Tensor | None,
     plan: VarlenTopKLayout,
     *,
     return_scores: bool = True,
@@ -693,7 +693,7 @@ def varlen_fused_score_topk(
     Args:
         query: Feature rows concatenated in group order.
         key: Features arranged in the padded key panels of the plan.
-        bitmap: Packed per-query key exclusions for the plan.
+        bitmap: Packed per-query key exclusions, or None if all candidates are eligible.
         plan: Query and key group layout and flat output offsets.
         return_scores: Also return one FP32 score per selected index.
         backend: Auto uses the native Blackwell filter or the Triton filter on Hopper.
@@ -703,7 +703,9 @@ def varlen_fused_score_topk(
         Use the plan's offsets to recover the selections for each query.
     """
     fp16 = query.dtype == torch.float16
-    if query.device != key.device or query.device != bitmap.device:
+    if query.device != key.device or (
+        bitmap is not None and query.device != bitmap.device
+    ):
         raise ValueError("Query, key, and exclusion bitmap must be on the same device")
     if not supports_varlen_fused_score_topk(query.device):
         raise ValueError("Varlen fused score top-k requires Hopper or Blackwell")
@@ -846,7 +848,7 @@ def varlen_fused_score_topk(
                 candidates,
                 counts[:n],
                 cap,
-                bitmap.view(r, -1)[rows],
+                bitmap.view(r, -1)[rows] if bitmap is not None else None,
             )
         else:
             fused_score_topk_sm100(
