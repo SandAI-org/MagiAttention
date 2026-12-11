@@ -41,6 +41,11 @@ void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, si
 // Enqueues a single CU_STREAM_MEM_OP_WRITE_VALUE_64 (CU_STREAM_WRITE_VALUE_DEFAULT) on stream.
 void stream_write_value64(CUstream stream, uint64_t* local_addr, uint64_t value);
 
+// Enqueues a leading CU_STREAM_MEM_OP_BARRIER (CU_STREAM_MEMORY_BARRIER_TYPE_SYS) followed by
+// batched CU_STREAM_MEM_OP_WRITE_VALUE_64 (CU_STREAM_WRITE_VALUE_DEFAULT) operations to 8B-aligned
+// local or LSA-mapped peer addresses without consuming SM slots. No-op when count == 0.
+void stream_write_value64_batch(CUstream stream, uint64_t* const* addrs, size_t count, uint64_t value);
+
 // Returns the cached hardware SM count (CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) for device_ordinal.
 int get_device_sm_count(int device_ordinal);
 

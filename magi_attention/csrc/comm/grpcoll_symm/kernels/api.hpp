@@ -154,6 +154,18 @@ void launch_reduce_multimem(
     uint64_t timeout_ms = 0,
     int max_ctas = kDefaultReduceMultimemMaxCtas);
 
+void launch_signal_wait_gate(
+    cudaStream_t stream,
+    const uint64_t* const* addrs,
+    const int* peer_ranks,
+    int count,
+    int self_rank,
+    int buf_idx,
+    int slot_idx,
+    const char* phase_name,
+    uint64_t target_epoch,
+    uint64_t timeout_ms = 0);
+
 void launch_debug_wait(
     cudaStream_t stream,
     const uint64_t* const* addrs,

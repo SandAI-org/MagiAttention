@@ -181,6 +181,85 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 ]
                 _verify_ring_cast(bufs[3], 3, tag=1)
                 _verify_ring_reduce(bufs[3], 3, tag=2)
+
+                # Regression check: back-to-back user symmetric window allocations (potentially
+                # contiguous in virtual address space) both resolve cleanly for 2-group direct
+                # symmetric-output group_reduce, and explicit input_ready_event fences cross-stream producers.
+                adj_t0 = ctx.allocate_symm_tensor([4, 32], torch.float32)
+                adj_t1 = ctx.allocate_symm_tensor([4, 32], torch.float32)
+                adj_t0.fill_(10.0)
+                adj_t1.fill_(20.0)
+                reduce_2g_plan = symm.compile_group_reduce_plan(
+                    rank=rank,
+                    world_size=ws,
+                    input_split_sizes_per_rank=[[4]] * ws,
+                    output_split_sizes_per_rank=[[4]] * ws,
+                    dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
+                    src_indices_per_rank=[[[(r - 1) % ws]] for r in range(ws)],
+                    input_tb=[128, 128],
+                )
+                in_g0 = torch.full(
+                    (4, 32), float(rank + 1), dtype=torch.float32, device=dev
+                )
+                in_g1 = torch.full(
+                    (4, 32), float((rank + 1) * 3), dtype=torch.float32, device=dev
+                )
+                bufs[3].group_reduce(
+                    inputs=[in_g0, in_g1],
+                    plan=reduce_2g_plan,
+                    outputs=[adj_t0, adj_t1],
+                    reduce_op="sum",
+                    acc_reduce=True,
+                    async_op=False,
+                )[2].release()
+                prev_rank_1 = float(((rank - 1) % ws) + 1)
+                self.assertTrue(
+                    torch.equal(
+                        adj_t0,
+                        torch.full(
+                            (4, 32), 10.0 + prev_rank_1, dtype=torch.float32, device=dev
+                        ),
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        adj_t1,
+                        torch.full(
+                            (4, 32),
+                            20.0 + prev_rank_1 * 3.0,
+                            dtype=torch.float32,
+                            device=dev,
+                        ),
+                    )
+                )
+                ctx.clear_symm_tensors()
+
+                prod_stream = torch.cuda.Stream(device=dev)
+                ev_in = torch.cuda.Event()
+                staged_in = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                torch.cuda.synchronize(dev)
+                with torch.cuda.stream(prod_stream):
+                    staged_in.fill_(float((rank + 1) * 77))
+                    ev_in.record(prod_stream)
+                ev_cast_outs, _, _, _, ev_done = bufs[0].group_cast(
+                    inputs=[staged_in],
+                    plan=cast_plan,
+                    zero_copy=False,
+                    async_op=True,
+                    input_ready_event=int(ev_in.cuda_event),
+                )
+                ev_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
+                ev_done.release()
+                exp_ev_val = float((((rank - 1) % ws) + 1) * 77)
+                self.assertTrue(
+                    torch.equal(
+                        ev_cast_outs[0],
+                        torch.full(
+                            (4, 32), exp_ev_val, dtype=torch.float32, device=dev
+                        ),
+                    )
+                )
+
                 torch.cuda.synchronize(dev)
                 dist.barrier(self.process_group, device_ids=[dev])
             finally:

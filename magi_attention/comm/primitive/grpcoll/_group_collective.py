@@ -66,6 +66,7 @@ def group_cast(
     zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
+    input_ready_event: torch.cuda.Event | None = None,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
@@ -89,6 +90,7 @@ def group_cast(
     zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
+    input_ready_event: torch.cuda.Event | None = None,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     ...
@@ -112,6 +114,7 @@ def group_cast(
     zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
+    input_ready_event: torch.cuda.Event | None = None,
     **kwargs: Any,
 ) -> WorkWithPostProcessFn:
     """Group cast interface
@@ -205,6 +208,10 @@ def group_cast(
             raise ValueError(
                 "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
             )
+        if input_ready_event is not None:
+            raise ValueError(
+                "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+            )
         # NOTE: a workaround to reduce inter-comm overhead by hierarchical group-cast
         return hier_group_cast_impl_with_a2av(
             input_tensor=input,
@@ -245,12 +252,17 @@ def group_cast(
                 zero_copy=zero_copy,
                 buffer_name=symm_buffer_name,
                 kernel_barrier=kernel_barrier,
+                input_ready_event=input_ready_event,
                 **kwargs,
             )
         case NativeGrpCollImpl.V1:
             if zero_copy:
                 raise ValueError(
                     "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+                )
+            if input_ready_event is not None:
+                raise ValueError(
+                    "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
                 )
             v1_buffer_name: str | GrpCollBufferName = (
                 "default" if buffer_name is None else buffer_name
@@ -277,6 +289,10 @@ def group_cast(
     if zero_copy:
         raise ValueError(
             "zero_copy=True is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
+        )
+    if input_ready_event is not None:
+        raise ValueError(
+            "input_ready_event is only supported when MAGI_ATTENTION_NATIVE_GRPCOLL=symm"
         )
 
     # fall back to the a2a-v implementation

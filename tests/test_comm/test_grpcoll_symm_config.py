@@ -131,7 +131,7 @@ class TestGrpCollSymmConfig(TestCase):
             Path(magi_attention.__file__).resolve().parent,
         )
         self.assertEqual(magi_attn_comm_symm.kNumBuffers, 4)
-        self.assertEqual(magi_attn_comm_symm.kMaxSlots, 3)
+        self.assertEqual(magi_attn_comm_symm.kMaxSlots, 8)
         self.assertEqual(magi_attn_comm_symm.kDataUnitBytes, 16)
         self.assertEqual(magi_attn_comm_symm.kMaxDebugWaitTimeoutMs, 18446744073709)
         self.assertEqual(

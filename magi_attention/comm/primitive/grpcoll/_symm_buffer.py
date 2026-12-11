@@ -438,9 +438,22 @@ class SymmGrpCollBuffer:
         async_op: bool = False,
         force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
+        input_ready_event: torch.cuda.Event | None = None,
     ) -> GrpCollSymmCastResult:
         """Compile or fetch the cached ``TransferPlan`` and run symmetric ``group_cast``."""
         input_tb = self._compute_input_tb(inputs)
+
+        input_ready_event_ptr = 0
+        if input_ready_event is not None:
+            if not isinstance(input_ready_event, torch.cuda.Event):
+                raise TypeError(
+                    f"input_ready_event must be a torch.cuda.Event or None, got {type(input_ready_event)}"
+                )
+            input_ready_event_ptr = int(input_ready_event.cuda_event)
+            if input_ready_event_ptr == 0:
+                raise RuntimeError(
+                    "input_ready_event must be recorded on a CUDA stream before passing to group_cast"
+                )
 
         if cast_lse:
             if input_lse is None:
@@ -479,6 +492,7 @@ class SymmGrpCollBuffer:
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=debug_timeout_ms,
             pre_staged_descriptors=pre_staged_descs,
+            input_ready_event=input_ready_event_ptr,
         )
 
         recv_x: torch.Tensor | list[torch.Tensor] = (

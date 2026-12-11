@@ -16,8 +16,8 @@
 
 #pragma once
 
-// Optional 1-CTA debug watchdog polling kernel launched ahead of stream memop waits
-// when MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS > 0.
+// Low-latency 1-warp LSA signal wait gate kernel (0 stack frame, 0 shared memory)
+// and optional watchdog polling kernel (when MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS > 0).
 // Pure header layer: must not include ATen, pybind11, CUDA driver, or NCCL headers.
 
 #include <cstdint>
@@ -32,6 +32,17 @@ namespace magi_attn_comm::grpcoll_symm {
 
 constexpr int kDebugWaitThreads = 32;
 constexpr size_t kDebugPhaseNameMaxBytes = 32;
+
+struct alignas(16) SignalWaitGateArgs {
+  const uint64_t* addrs[kMaxLsaRanks];
+  uint64_t target_epoch;
+  int count;
+  int pad_;
+};
+
+SYMM_STATIC_ASSERT(
+    std::is_standard_layout_v<SignalWaitGateArgs>&& std::is_trivially_copyable_v<SignalWaitGateArgs>,
+    "SignalWaitGateArgs must be standard-layout and trivially copyable");
 
 struct alignas(16) DebugWaitArgs {
   const uint64_t* addrs[kMaxLsaRanks];
@@ -51,8 +62,31 @@ SYMM_STATIC_ASSERT(
 
 #ifdef __CUDACC__
 
-__global__ __launch_bounds__(kDebugWaitThreads, 1) void debug_wait_kernel(DebugWaitArgs args) {
-  SYMM_DEVICE_ASSERT(args.count >= 0 && args.count <= kMaxLsaRanks, "Invalid debug_wait count=%d", args.count);
+__global__ __launch_bounds__(kDebugWaitThreads) void signal_wait_gate_kernel(const __grid_constant__ SignalWaitGateArgs args) {
+  if (args.count <= 0) {
+    return;
+  }
+
+  const int lane = static_cast<int>(threadIdx.x);
+  const uint64_t* addr = (lane < args.count) ? args.addrs[lane] : nullptr;
+  uint32_t sleep_ns = 64u;
+
+  while (true) {
+    const uint64_t observed = (addr != nullptr) ? ld_acquire_sys_u64(addr) : args.target_epoch;
+    if (__all_sync(0xffffffffu, observed >= args.target_epoch)) {
+      break;
+    }
+    nanosleep_u32(sleep_ns);
+    if (sleep_ns < 256u) {
+      sleep_ns <<= 1;
+    }
+  }
+
+  fence_acq_rel_sys();
+}
+
+__global__ __launch_bounds__(kDebugWaitThreads) void debug_wait_kernel(DebugWaitArgs args) {
+  SYMM_DEVICE_ASSERT(args.count >= 0 && args.count <= kMaxLsaRanks, "Invalid wait gate count=%d", args.count);
   if (args.count == 0) {
     return;
   }
@@ -64,6 +98,7 @@ __global__ __launch_bounds__(kDebugWaitThreads, 1) void debug_wait_kernel(DebugW
 
   const uint64_t start_ns = globaltimer_ns();
   const uint64_t timeout_ns = args.timeout_ms * 1000000ULL;
+  uint32_t sleep_ns = 64u;
 
   while (true) {
     uint64_t observed = args.target_epoch;
@@ -94,8 +129,13 @@ __global__ __launch_bounds__(kDebugWaitThreads, 1) void debug_wait_kernel(DebugW
       trap();
     }
 
-    nanosleep_u32(256u);
+    nanosleep_u32(sleep_ns);
+    if (sleep_ns < 256u) {
+      sleep_ns <<= 1;
+    }
   }
+
+  fence_acq_rel_sys();
 }
 
 #endif // __CUDACC__
