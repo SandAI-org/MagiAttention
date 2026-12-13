@@ -221,13 +221,11 @@ __device__ __forceinline__ void cast_tma_process_task_range(
 }
 
 // Launched with gridDim.x >= 1 even when num_tasks == 0 so CTA 0 thread 0 unconditionally
-// arrives at kernel_barrier_d_val at entry and executes send_epilogue (or cooperative macro-chunk notify).
-template <int kBlockThreads = kCastTmaSendThreads, bool kMacroChunkNotify = false>
+// arrives at kernel_barrier_d_val at entry and executes send_epilogue.
+template <int kBlockThreads = kCastTmaSendThreads>
 __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     const ChunkTask* __restrict__ tasks,
     size_t num_tasks,
-    const SendMacroChunkDesc* __restrict__ macro_chunks,
-    size_t num_macro_chunks,
     const __grid_constant__ CastInputPtrs input_ptrs,
     const void* __restrict__ input_lse_ptr,
     const __grid_constant__ LsaPeerAddrs slot_peer_addrs,
@@ -257,34 +255,7 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     __syncwarp();
 
     uint32_t parity[kCastTmaStages] = {0u, 0u};
-
-    if constexpr (kMacroChunkNotify) {
-      SYMM_DEVICE_ASSERT(macro_chunks != nullptr || num_macro_chunks == 0, "macro_chunks must not be null when num_macro_chunks > 0");
-      SYMM_DEVICE_ASSERT(
-          num_macro_chunks == 0 || (ctrl.macro_chunk_cta_count != nullptr && num_macro_chunks <= kMaxReduceMacroChunks),
-          "Invalid macro_chunk_cta_count or num_macro_chunks=%llu",
-          static_cast<unsigned long long>(num_macro_chunks));
-      for (size_t mc_idx = 0; mc_idx < num_macro_chunks; ++mc_idx) {
-        const SendMacroChunkDesc mc = macro_chunks[mc_idx];
-        cast_tma_process_task_range(
-            tasks,
-            static_cast<size_t>(mc.task_begin),
-            static_cast<size_t>(mc.task_end),
-            input_ptrs,
-            input_lse_ptr,
-            slot_peer_addrs,
-            smem,
-            warp_id,
-            lane_id,
-            is_leader,
-            parity);
-        complete_macro_chunk_and_notify(peer_ws_addrs, &ctrl.macro_chunk_cta_count[mc_idx], ctrl.buf_idx, ctrl.slot_idx, mc.dst_lsa_rank, mc.dst_chunk_idx, ctrl.epoch);
-      }
-    } else {
-      (void)macro_chunks;
-      (void)num_macro_chunks;
-      cast_tma_process_task_range(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs, smem, warp_id, lane_id, is_leader, parity);
-    }
+    cast_tma_process_task_range(tasks, 0, num_tasks, input_ptrs, input_lse_ptr, slot_peer_addrs, smem, warp_id, lane_id, is_leader, parity);
 
     if (is_leader) {
 #pragma unroll
@@ -295,11 +266,7 @@ __global__ __launch_bounds__(kBlockThreads) void cast_tma_send_kernel(
     __syncwarp();
   }
 
-  if constexpr (!kMacroChunkNotify) {
-    send_epilogue(peer_ws_addrs, ctrl);
-  } else {
-    SYMM_DEVICE_ASSERT(ctrl.remote_wait_mask == 0u, "kMacroChunkNotify mode must not request send_epilogue Phase F wait");
-  }
+  send_epilogue(peer_ws_addrs, ctrl);
 }
 
 #endif // __CUDACC__

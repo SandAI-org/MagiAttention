@@ -2592,14 +2592,11 @@ class DistAttnRuntime:
     ) -> dict[str, Any]:
         if not self.use_native_grpcoll:
             return {}
-        kwargs: dict[str, Any] = {
+        return {
             "acc_reduce": True,
             "reduce_op": reduce_op,
             "comm_dtype": comm_dtype,
         }
-        if self.use_symm_grpcoll and not self.no_overlap:
-            kwargs["defer_epilogue"] = True
-        return kwargs
 
     @nvtx.instrument
     def _reduce_partial_out_lse(

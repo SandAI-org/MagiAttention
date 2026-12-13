@@ -88,13 +88,10 @@ struct TransferPlan {
   // Sender transfer descriptors on this rank.
   std::vector<CeSegment> ce_segments;
   std::vector<ChunkTask> chunk_tasks;
-  std::vector<SendMacroChunkDesc> send_macro_chunks;
   std::vector<ChunkTask> direct_chunk_tasks;
 
   // Owner reduction descriptors on this rank (populated when kind == TransferPlanKind::kReduce).
-  bool can_use_sync_single_stream = true;
   bool all_senders_prefer_bulk_ce = false;
-  uint32_t reduce_macro_chunk_tokens = 0;
   std::vector<ReduceSplitDesc> reduce_splits;
   std::vector<ReduceSrcEntry> reduce_src_entries;
 
@@ -103,7 +100,12 @@ struct TransferPlan {
   bool can_use_multimem = false;
   bool mm_can_use_ce = false;
   bool mm_defer_prefer_unicast_ce = false;
+  // True when 1-hop direct remote TMA atomic reduction (all_outputs_symm) has <= per-rank
+  // unidirectional full-duplex NVLink wire bottleneck max(TX, RX) compared to multimem.
   bool mm_prefer_direct_symm_out = false;
+  // True when 2-hop point-to-point staging + local owner reduction (!all_outputs_symm) has <=
+  // per-rank total send+recv traffic compared to multimem.
+  bool mm_prefer_two_hop_pt2pt = false;
   size_t total_mm_tokens = 0;
   uint64_t total_mm_bytes = 0;
   std::array<uint32_t, kMaxDataGroups> mm_group_base_units = {0, 0, 0};

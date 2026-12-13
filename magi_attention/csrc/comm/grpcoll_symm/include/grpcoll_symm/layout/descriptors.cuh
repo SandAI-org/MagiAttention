@@ -67,22 +67,6 @@ struct alignas(16) ChunkTask {
 SYMM_STATIC_ASSERT(sizeof(ChunkTask) == 16 && alignof(ChunkTask) == 16, "ChunkTask must be 16 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<ChunkTask>&& std::is_trivially_copyable_v<ChunkTask>, "ChunkTask must be standard-layout and trivially copyable");
 
-// 16-byte cooperative macro-chunk descriptor for pipelined group_reduce sends.
-// All send CTAs cooperatively process ChunkTasks in [task_begin, task_end), and the last
-// completing CTA publishes reduce_chunk_ready[buf_idx][slot_idx][dst_chunk_idx] = epoch on dst_lsa_rank.
-struct alignas(16) SendMacroChunkDesc {
-  uint32_t task_begin;
-  uint32_t task_end;
-  uint16_t dst_lsa_rank;
-  uint16_t dst_chunk_idx;
-  uint32_t reserved;
-};
-
-SYMM_STATIC_ASSERT(sizeof(SendMacroChunkDesc) == 16 && alignof(SendMacroChunkDesc) == 16, "SendMacroChunkDesc must be 16 bytes and 16-byte aligned");
-SYMM_STATIC_ASSERT(
-    std::is_standard_layout_v<SendMacroChunkDesc>&& std::is_trivially_copyable_v<SendMacroChunkDesc>,
-    "SendMacroChunkDesc must be standard-layout and trivially copyable");
-
 constexpr uint32_t kMaxReduceSrcEntryOffset = 0x0FFFFFFFu;
 
 // 16-byte owner reduction descriptor for one contiguous local output split,
@@ -115,15 +99,12 @@ SYMM_STATIC_ASSERT(
 // 16-byte staged contribution entry within an owner reduction split.
 // Entries for each split are ordered in strictly ascending src_rank order for deterministic reduction.
 // staging_tok_off is the starting token index within each data group's staging region;
-// lse_staging_off4 is in 4-byte units from the owner slot base;
-// src_rel_tok_off and chunk_base_idx map token `tok_in_split` to macro-chunk
-// `chunk_base_idx + (src_rel_tok_off + tok_in_split) / macro_chunk_tokens`.
+// lse_staging_off4 is in 4-byte units from the owner slot base.
 struct alignas(16) ReduceSrcEntry {
   uint32_t staging_tok_off;
   uint32_t lse_staging_off4;
-  uint32_t src_rel_tok_off;
-  uint16_t chunk_base_idx;
-  uint16_t src_rank;
+  uint32_t src_rank;
+  uint32_t reserved;
 
   __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(uint32_t group_base_units, size_t comm_tb_bytes, size_t tok_in_split) const {
     return static_cast<size_t>(group_base_units) * kDataUnitBytes + (static_cast<size_t>(staging_tok_off) + tok_in_split) * comm_tb_bytes;

@@ -31,7 +31,6 @@ void launch_reduce_owner(
     const ReduceSrcEntry* d_entries,
     size_t num_entries,
     const void* local_slot_base,
-    const SymmWorkspace* local_ws,
     const LsaPeerAddrs& peer_ws_addrs,
     uint32_t* reduce_cta_done_counter,
     const std::array<void*, kMaxDataGroups>& output_ptrs,
@@ -42,20 +41,17 @@ void launch_reduce_owner(
     size_t num_heads,
     size_t head_dim,
     const std::array<uint32_t, kMaxDataGroups>& group_base_units,
-    uint32_t macro_chunk_tokens,
     SymmDType output_dtype,
     SymmDType comm_dtype,
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
-    bool wait_per_chunk,
     bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
     uint64_t epoch,
-    uint64_t timeout_ms,
     int max_ctas) {
   using namespace kernel_launch_detail;
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_reduce_owner requires max_ctas >= 1");
@@ -66,8 +62,7 @@ void launch_reduce_owner(
 
   SYMM_HOST_ASSERT(d_splits != nullptr, "d_splits must not be null when num_splits > 0");
   SYMM_HOST_ASSERT(num_entries == 0 || d_entries != nullptr, "d_entries must not be null when num_entries > 0");
-  SYMM_HOST_ASSERT(!wait_per_chunk || num_entries == 0 || macro_chunk_tokens > 0, "macro_chunk_tokens must be > 0 when wait_per_chunk is true");
-  SYMM_HOST_ASSERT(local_slot_base != nullptr && local_ws != nullptr, "local_slot_base and local_ws must not be null");
+  SYMM_HOST_ASSERT(local_slot_base != nullptr, "local_slot_base must not be null");
   SYMM_HOST_ASSERT(world_size <= 1 || reduce_cta_done_counter != nullptr, "reduce_cta_done_counter must not be null when world_size > 1");
 
   const ReduceOutputPtrs dev_output_ptrs = make_reduce_output_ptrs(output_ptrs, num_groups, "Null output_ptr for group in launch_reduce_owner");
@@ -100,46 +95,39 @@ void launch_reduce_owner(
 
         const uint32_t grid_x = compute_grid_x(out_num_tokens * hints.tile_prefix[num_groups]);
         const bool is_avg = (reduce_op == SymmReduceOp::kAvg);
+        constexpr size_t kSmemBytes = sizeof(ReduceOwnerSumAvgSmem<kReduceOwnerWarpsPerBlock>);
+        static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerSumAvgSmem must fit within default 48 KiB dynamic shared memory");
 
-        dispatch_bool(wait_per_chunk, [&](auto wait_tag) {
-          constexpr bool kWait = decltype(wait_tag)::value;
-          constexpr size_t kSmemBytes = sizeof(ReduceOwnerSumAvgSmem<kReduceOwnerWarpsPerBlock, kWait>);
-          static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerSumAvgSmem must fit within default 48 KiB dynamic shared memory");
+        const auto launch_sum_avg = [&](auto atomic_tag) {
+          constexpr bool kAtomic = decltype(atomic_tag)::value;
+          reduce_owner_sum_avg_kernel<OutT, CommT, kAtomic, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
+              d_splits,
+              num_splits,
+              d_entries,
+              slot_base_u8,
+              peer_ws_addrs,
+              reduce_cta_done_counter,
+              dev_output_ptrs,
+              hints,
+              num_groups,
+              out_num_tokens,
+              is_avg,
+              acc_reduce,
+              buf_idx,
+              slot_idx,
+              self_rank,
+              world_size,
+              epoch);
+          CUDA_KERNEL_LAUNCH_CHECK();
+        };
 
-          const auto launch_sum_avg = [&](auto atomic_tag) {
-            constexpr bool kAtomic = decltype(atomic_tag)::value;
-            reduce_owner_sum_avg_kernel<OutT, CommT, kWait, kAtomic, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
-                d_splits,
-                num_splits,
-                d_entries,
-                slot_base_u8,
-                local_ws,
-                peer_ws_addrs,
-                reduce_cta_done_counter,
-                dev_output_ptrs,
-                hints,
-                num_groups,
-                out_num_tokens,
-                macro_chunk_tokens,
-                is_avg,
-                acc_reduce,
-                buf_idx,
-                slot_idx,
-                self_rank,
-                world_size,
-                epoch,
-                timeout_ms);
-            CUDA_KERNEL_LAUNCH_CHECK();
-          };
-
-          if constexpr (std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>) {
-            if (!deterministic && acc_reduce && !is_avg) {
-              launch_sum_avg(std::true_type{});
-              return;
-            }
+        if constexpr (std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>) {
+          if (!deterministic && acc_reduce && !is_avg) {
+            launch_sum_avg(std::true_type{});
+            return;
           }
-          launch_sum_avg(std::false_type{});
-        });
+        }
+        launch_sum_avg(std::false_type{});
         return;
       }
 
@@ -157,37 +145,31 @@ void launch_reduce_owner(
       const uint32_t grid_x = compute_grid_x(out_num_tokens * num_heads);
       dispatch_symm_lse_dtype(lse_dtype, "launch_reduce_owner LSE requires float32 or float64 lse_dtype", [&](auto lse_tag) {
         using LseT = typename decltype(lse_tag)::type;
-        dispatch_bool(wait_per_chunk, [&](auto wait_tag) {
-          constexpr bool kWait = decltype(wait_tag)::value;
-          constexpr size_t kColsPerPass = static_cast<size_t>(kWarpSize * 4);
-          constexpr size_t kSmemBytes = sizeof(ReduceOwnerLseSmem<OutT, kReduceOwnerWarpsPerBlock, kColsPerPass, kWait>);
-          static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerLseSmem must fit within default 48 KiB dynamic shared memory");
+        constexpr size_t kColsPerPass = static_cast<size_t>(kWarpSize * 4);
+        constexpr size_t kSmemBytes = sizeof(ReduceOwnerLseSmem<OutT, kReduceOwnerWarpsPerBlock, kColsPerPass>);
+        static_assert(kSmemBytes <= 48 * 1024, "ReduceOwnerLseSmem must fit within default 48 KiB dynamic shared memory");
 
-          reduce_owner_lse_kernel<OutT, CommT, LseT, kWait, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
-              d_splits,
-              num_splits,
-              d_entries,
-              slot_base_u8,
-              local_ws,
-              peer_ws_addrs,
-              reduce_cta_done_counter,
-              dev_output_ptrs,
-              hints,
-              static_cast<LseT*>(output_lse_ptr),
-              num_groups,
-              out_num_tokens,
-              num_heads,
-              head_dim,
-              macro_chunk_tokens,
-              acc_reduce,
-              buf_idx,
-              slot_idx,
-              self_rank,
-              world_size,
-              epoch,
-              timeout_ms);
-          CUDA_KERNEL_LAUNCH_CHECK();
-        });
+        reduce_owner_lse_kernel<OutT, CommT, LseT, kReduceOwnerThreads><<<grid_x, kReduceOwnerThreads, kSmemBytes, stream>>>(
+            d_splits,
+            num_splits,
+            d_entries,
+            slot_base_u8,
+            peer_ws_addrs,
+            reduce_cta_done_counter,
+            dev_output_ptrs,
+            hints,
+            static_cast<LseT*>(output_lse_ptr),
+            num_groups,
+            out_num_tokens,
+            num_heads,
+            head_dim,
+            acc_reduce,
+            buf_idx,
+            slot_idx,
+            self_rank,
+            world_size,
+            epoch);
+        CUDA_KERNEL_LAUNCH_CHECK();
       });
     });
   });

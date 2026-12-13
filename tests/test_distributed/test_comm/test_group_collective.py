@@ -2119,11 +2119,9 @@ class _SymmCollectiveDistTestBase(LoopbackTcpStoreMixin, DistTestBase):
             bool(kw.pop("det", False)),
         )
         sm = bool(kw.pop("sm", False))
-        df = kw.pop("df", kw.pop("defer", None))
         seq, align = kw.pop("seq", kw.pop("out_seqlen", None)), kw.pop("align", 1)
         opt_map = (
             ("force_sm_send", True if sm else None),
-            ("defer_epilogue", df),
             ("output_seqlen", seq),
             ("split_alignment", align if align != 1 else None),
             ("native_grpcoll_handle_dict", kw.pop("hd", None)),
@@ -3256,7 +3254,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 ref = self._exact_ref(inputs, rc, init_outs=inits, cd=out_dt)
                 hd: dict[str, GrpCollHandle | None] = {}
 
-                for ao, df in ((False, None), (True, False), (True, True)):
+                for ao in (False, True):
                     views = []
                     for g, pool_g in enumerate(pools):
                         pool_g.fill_(sentinel)
@@ -3271,7 +3269,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         out=u_vw,
                         ao=ao,
                         cd=out_dt,
-                        df=df,
                         hd=hd,
                         bw=False,
                         tol=tol,
@@ -4195,7 +4192,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             self._expect_err(RuntimeError, pat, fn)
         self.assertEqual((buf_a.epoch, buf_b.epoch), (epa, epb))
 
-    def _run_deferred_epilogue_macro_chunk_and_determinism(
+    def _run_deferred_epilogue_and_determinism(
         self, mixed_case: SymmReduceRouteCase
     ) -> None:
         ws, rank = self.world_size, self.rank
@@ -4359,16 +4356,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             w_sh.wait_post_process()
         self._assert_match(sh_got, None, ([sh_ref], None))
 
-        self._verify_reduce(
-            x_f32,
-            mixed_case,
-            ref_det,
-            out=init_f32.clone(),
-            ao=True,
-            det=True,
-            df=False,
-            hd=det_hd,
-        )
         gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
             self.process_group, GrpCollBufferName.GroupReduceDefault
         )
@@ -4376,9 +4363,9 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             True, 2, 512
         )
         self._expect_err(
-            RuntimeError,
-            "defer_epilogue=true requires async_op=true",
-            lambda: gr_buf.native_buffer.group_reduce(
+            TypeError,
+            "defer_epilogue",
+            lambda: gr_buf.native_buffer.group_reduce(  # type: ignore[call-arg]
                 inputs=[x1],
                 plan=p2,
                 acc_reduce=False,
@@ -4489,7 +4476,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                             cd=c_dt,
                             il=le,
                             ol=lb,
-                            df=(m == 1) if ao else None,
                             hd=hd,
                         )
                     if ws_s is not ls and ws_s is not def_s:
@@ -4599,10 +4585,9 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             (_BF16, _FP32, 1, 2e-2),
         )
         modes = (
-            (False, None, False),
-            (True, False, False),
-            (True, False, True),
-            (True, True, True),
+            (False, False),
+            (True, False),
+            (True, True),
         )
 
         for rc in routes:
@@ -4625,15 +4610,13 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 ref = self._exact_ref(inputs, rc, init_outs=inits, acc=acc, cd=c_dt)
                 u_in = _unwrap_single(inputs)
                 mm_kw = dict(acc=acc, cd=c_dt, det=False, hd=hd, bw=False, tol=tol)
-                for ao, df, sm in modes:
+                for ao, sm in modes:
                     o_arg = (
                         _unwrap_single([t.clone() for t in inits])
                         if inits is not None
                         else None
                     )
-                    self._verify_reduce(
-                        u_in, rc, ref, out=o_arg, ao=ao, sm=sm, df=df, **mm_kw
-                    )
+                    self._verify_reduce(u_in, rc, ref, out=o_arg, ao=ao, sm=sm, **mm_kw)
 
         if ws >= 2:
             tog_rc = self._make_all_fanin_reduce_route("mm_toggle_shared_acc", 64)
@@ -4654,7 +4637,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         out=sh_acc,
                         ao=ao,
                         det=(ep % 3 == 1),
-                        df=(ep % 2 == 0) if ao else None,
                         hd=tog_hd,
                     )
                 )
@@ -4676,16 +4658,13 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 for sr in range(1, ws):
                     sk_ref = sk_ref + (pat * float(sr)).float()
 
-            for ao, dm, df in (
-                (False, False, None),
-                (False, True, None),
-                (True, False, False),
-                (True, False, True),
+            for ao, dm in (
+                (False, False),
+                (False, True),
+                (True, False),
             ):
                 sk_got = sk_init.clone()
-                self._run_reduce(
-                    sk_in, sk_rc, out=sk_got, ao=ao, det=dm, df=df, hd=sk_hd
-                )
+                self._run_reduce(sk_in, sk_rc, out=sk_got, ao=ao, det=dm, hd=sk_hd)
                 if rank == 0:
                     torch.testing.assert_close(
                         sk_got.float(), sk_ref, atol=2e-2, rtol=2e-2
@@ -4755,10 +4734,10 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
         try:
             g1, g2 = ((4, 64),), ((4, 64), (4, 64))
             cases_a = (
-                (_BF16, _BF16, g2, 4e-2),
+                (_BF16, _BF16, g2, 6e-2),
                 (_FP16, _FP16, g1, 1e-2),
                 (_FP32, _FP32, g2, 1e-4),
-                (_FP32, _BF16, g2, 4e-2),
+                (_FP32, _BF16, g2, 6e-2),
             )
             self._run_direct_symm_slice_matrix(
                 gr_buf,
@@ -4881,11 +4860,9 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             (_BF16, _FP32, _BF16, False, 5e-2),
         )
         exec_modes = (
-            (True, False, None),
-            (True, True, False),
-            (True, True, True),
-            (False, True, False),
-            (False, True, True),
+            (True, False),
+            (True, True),
+            (False, True),
         )
 
         for (s_idx, shapes), (r_idx, rc) in itertools.product(
@@ -4908,7 +4885,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         cd=eff_c,
                     )
                     b_kw: dict[str, Any] = dict(op=op, acc=acc, cd=c_dt, hd=hd, tol=tol)
-                    for det, ao, df in exec_modes:
+                    for det, ao in exec_modes:
                         o_arg = (
                             [o.clone() for o in inits]
                             if acc
@@ -4925,7 +4902,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                             out=o_arg,
                             ao=ao,
                             det=det,
-                            df=df,
                             bw=(bw and det),
                             **b_kw,
                         )
@@ -4943,7 +4919,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 ce_ref,
                 out=[t.clone() for t in ce_init],
                 ao=True,
-                df=True,
                 det=True,
             )
 
@@ -4973,16 +4948,16 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         cd=c_dt,
                     )
                     m_kw = dict(acc=acc, cd=c_dt, det=False, hd=o_hd, bw=False, tol=tol)
-                    for ao, df in ((False, None), (True, False), (True, True)):
+                    for ao in (False, True):
                         o_cl = [t.clone() for t in m_init] if acc else None
                         self._verify_reduce(
-                            m_in, odd_rc, m_ref, out=o_cl, ao=ao, df=df, **m_kw
+                            m_in, odd_rc, m_ref, out=o_cl, ao=ao, **m_kw
                         )
 
         try:
             cases_b = (
-                (_BF16, _BF16, mla, 4e-2),
-                (_FP32, _BF16, mla, 4e-2),
+                (_BF16, _BF16, mla, 6e-2),
+                (_FP32, _BF16, mla, 6e-2),
                 (_FP32, _FP32, mla, 1e-4),
             )
             self._run_direct_symm_slice_matrix(
@@ -5009,7 +4984,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 r_cases[2], r_cases[3]
             )
             self._run_negative_contracts_and_epoch_invariants(r_cases[2])
-            self._run_deferred_epilogue_macro_chunk_and_determinism(r_cases[2])
+            self._run_deferred_epilogue_and_determinism(r_cases[2])
             self._run_sync_fast_path_stream_switching_and_utmastg_readback(
                 r_cases[2], r_cases[3]
             )

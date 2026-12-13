@@ -48,19 +48,16 @@ constexpr int kReduceOwnerThreads = 256;
 constexpr int kReduceOwnerWarpsPerBlock = kReduceOwnerThreads / kWarpSize;
 constexpr size_t kReduceOwnerMaxLaneVecBytes = 64;
 constexpr size_t kReduceOwnerSmemStageBytes = static_cast<size_t>(kWarpSize) * kReduceOwnerMaxLaneVecBytes;
-constexpr size_t kReduceChunkBitsetWords = kMaxReduceMacroChunks / 32;
 
-template <int kWarpsPerBlock, bool kWaitPerChunk>
+template <int kWarpsPerBlock>
 struct alignas(128) ReduceOwnerSumAvgSmem {
   alignas(128) uint8_t stage_buf[kWarpsPerBlock][2][kReduceOwnerSmemStageBytes];
   alignas(8) uint64_t mbar[kWarpsPerBlock][2];
-  uint32_t warp_chunk_ready_bits[kWaitPerChunk ? kWarpsPerBlock : 1][kWaitPerChunk ? kReduceChunkBitsetWords : 1];
 };
 
-template <typename OutT, int kWarpsPerBlock, size_t kColsPerPass, bool kWaitPerChunk>
+template <typename OutT, int kWarpsPerBlock, size_t kColsPerPass>
 struct alignas(128) ReduceOwnerLseSmem {
   alignas(128) OutT stage_buf[kWarpsPerBlock][2][kColsPerPass];
-  uint32_t warp_chunk_ready_bits[kWaitPerChunk ? kWarpsPerBlock : 1][kWaitPerChunk ? kReduceChunkBitsetWords : 1];
 };
 
 template <typename OutT, typename CommT>
@@ -170,148 +167,25 @@ __device__ __forceinline__ size_t find_reduce_split_idx(const ReduceSplitDesc* _
   return lo;
 }
 
-// Per-warp cached system-scope acquire poll on local_ws->reduce_chunk_ready[buf_idx][slot_idx][chunk_idx].
-// Coalesces uniform ld.acquire.sys.global.u64 across all 32 lanes and records observed readiness in
-// warp-private shared memory so each warp polls a given macro-chunk at most once per kernel execution.
-__device__ __forceinline__ void wait_reduce_chunk_ready(
-    const SymmWorkspace* __restrict__ local_ws,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    uint16_t src_rank,
-    uint32_t chunk_idx,
-    uint64_t epoch,
-    uint64_t timeout_ms,
-    uint32_t* warp_ready_bits,
-    int lane_id) {
-  SYMM_DEVICE_ASSERT(local_ws != nullptr && chunk_idx < static_cast<uint32_t>(kMaxReduceMacroChunks), "Invalid local_ws or chunk_idx=%u", chunk_idx);
-  const uint32_t word_idx = chunk_idx >> 5;
-  const uint32_t bit_mask = (1u << (chunk_idx & 31u));
-  if ((warp_ready_bits[word_idx] & bit_mask) != 0u) {
-    return;
-  }
-
-  const uint64_t* addr = local_ws->reduce_chunk_ready_ptr(buf_idx, slot_idx, static_cast<size_t>(chunk_idx));
-  const uint64_t start_ns = (timeout_ms > 0 && lane_id == 0) ? globaltimer_ns() : 0ULL;
-  const uint64_t timeout_ns = timeout_ms * 1000000ULL;
-  uint32_t sleep_ns = 128u;
-
-  while (true) {
-    uint32_t lane0_state = 0u; // bit 0: ready, bit 1: timed out
-    uint64_t observed = 0ULL;
-    if (lane_id == 0) {
-      observed = ld_relaxed_sys_u64(addr);
-      if (observed >= epoch) {
-        lane0_state = 1u;
-      } else if (timeout_ms > 0 && (globaltimer_ns() - start_ns) > timeout_ns) {
-        lane0_state = 2u;
-      }
-    }
-    lane0_state = warp_bcast_lane0(lane0_state);
-    if (lane0_state == 1u) {
-      break;
-    }
-    if (lane0_state == 2u) {
-      if (lane_id == 0) {
-        printf(
-            "[grpcoll_symm watchdog timeout] rank=%d buf_idx=%d slot_idx=%d phase=reduce_owner_chunk_ready "
-            "peer_rank=%u chunk_idx=%u target_epoch=%llu observed=%llu timeout_ms=%llu\n",
-            self_rank,
-            buf_idx,
-            slot_idx,
-            static_cast<unsigned>(src_rank),
-            chunk_idx,
-            static_cast<unsigned long long>(epoch),
-            static_cast<unsigned long long>(observed),
-            static_cast<unsigned long long>(timeout_ms));
-      }
-      __syncwarp();
-      trap();
-    }
-    nanosleep_u32(sleep_ns);
-    if (sleep_ns < 1024u) {
-      sleep_ns <<= 1;
-    }
-  }
-
-  // Execute one coalesced warp-wide system-scope acquire load after lane 0 observes epoch arrival
-  // so every lane establishes formal acquire ordering before reading remote staged payload.
-  while (!__all_sync(0xffffffffu, ld_acquire_sys_u64(addr) >= epoch)) {
-  }
-
-  if (lane_id == 0) {
-    warp_ready_bits[word_idx] |= bit_mask;
-  }
-  __syncwarp();
-}
-
-// Ensures all source macro-chunks covering `tok_in_split` in `sp` have arrived, and computes
-// the contiguous token sub-range `[ready_tok_begin, ready_tok_begin + ready_tok_span)` within `sp`
-// that maps to the exact same set of macro-chunks across all sources.
-__device__ __forceinline__ void ensure_split_token_chunks_ready(
-    const ReduceSplitDesc& sp,
-    size_t tok_in_split,
-    const ReduceSrcEntry* __restrict__ d_entries,
-    uint32_t macro_chunk_tokens,
-    const SymmWorkspace* __restrict__ local_ws,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    uint64_t epoch,
-    uint64_t timeout_ms,
-    uint32_t* warp_ready_bits,
-    int lane_id,
-    size_t& ready_tok_begin,
-    size_t& ready_tok_span) {
-  SYMM_DEVICE_ASSERT(macro_chunk_tokens > 0, "macro_chunk_tokens must be > 0 when kWaitPerChunk is enabled");
-  const size_t mc_tokens = static_cast<size_t>(macro_chunk_tokens);
-  size_t back_room = tok_in_split;
-  size_t fwd_room = static_cast<size_t>(sp.num_tokens) - tok_in_split;
-  const uint32_t num_srcs = sp.num_srcs();
-  const uint32_t entry_off = sp.src_entry_off();
-
-  for (uint32_t k = 0; k < num_srcs; ++k) {
-    const ReduceSrcEntry entry = d_entries[entry_off + k];
-    const size_t rel_tok = static_cast<size_t>(entry.src_rel_tok_off) + tok_in_split;
-    const size_t chunk_off = rel_tok / mc_tokens;
-    const size_t rem_in_chunk = rel_tok - chunk_off * mc_tokens;
-    const size_t left_after = mc_tokens - rem_in_chunk;
-    if (rem_in_chunk < back_room) {
-      back_room = rem_in_chunk;
-    }
-    if (left_after < fwd_room) {
-      fwd_room = left_after;
-    }
-    const uint32_t chunk_idx = static_cast<uint32_t>(entry.chunk_base_idx) + static_cast<uint32_t>(chunk_off);
-    wait_reduce_chunk_ready(local_ws, buf_idx, slot_idx, self_rank, entry.src_rank, chunk_idx, epoch, timeout_ms, warp_ready_bits, lane_id);
-  }
-
-  ready_tok_begin = tok_in_split - back_room;
-  ready_tok_span = back_room + fwd_room;
-}
-
-template <typename OutT, typename CommT, bool kWaitPerChunk, bool kUseBulkAtomicAdd, int kBlockThreads = kReduceOwnerThreads>
+template <typename OutT, typename CommT, bool kUseBulkAtomicAdd, int kBlockThreads = kReduceOwnerThreads>
 __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
     const ReduceSrcEntry* __restrict__ d_entries,
     const uint8_t* __restrict__ local_slot_base,
-    const SymmWorkspace* __restrict__ local_ws,
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
     uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
     const __grid_constant__ ReduceOwnerGroupHints hints,
     int num_groups,
     size_t out_num_tokens,
-    uint32_t macro_chunk_tokens,
     bool is_avg,
     bool acc_reduce,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
-    uint64_t epoch,
-    uint64_t timeout_ms) {
+    uint64_t epoch) {
   SYMM_STATIC_ASSERT(
       !kUseBulkAtomicAdd || std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>,
       "kUseBulkAtomicAdd requires OutT in {float, __nv_bfloat16, __half}");
@@ -325,7 +199,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
   constexpr size_t kWarpTileVecs = reduce_owner_warp_tile_vecs<OutT, CommT>();
   constexpr size_t kOutVecBytes = sizeof(OutT) * static_cast<size_t>(kVec);
   constexpr int kWarpsPerBlock = kBlockThreads / kWarpSize;
-  using SmemT = ReduceOwnerSumAvgSmem<kWarpsPerBlock, kWaitPerChunk>;
+  using SmemT = ReduceOwnerSumAvgSmem<kWarpsPerBlock>;
 
   extern __shared__ __align__(128) uint8_t smem_raw[];
   auto* smem = reinterpret_cast<SmemT*>(smem_raw);
@@ -345,18 +219,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     __syncwarp();
   }
 
-  if constexpr (kWaitPerChunk) {
-#pragma unroll
-    for (size_t w = static_cast<size_t>(lane_id); w < kReduceChunkBitsetWords; w += static_cast<size_t>(kWarpSize)) {
-      smem->warp_chunk_ready_bits[warp_id][w] = 0u;
-    }
-    __syncwarp();
-  } else {
-    (void)local_ws;
-    (void)macro_chunk_tokens;
-    (void)timeout_ms;
-  }
-
   const size_t group_tiles_per_token = hints.tile_prefix[num_groups];
   const size_t total_tiles = out_num_tokens * group_tiles_per_token;
   const size_t num_cta_tiles = ceil_div(total_tiles, static_cast<size_t>(kWarpsPerBlock));
@@ -365,8 +227,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
 
   bool has_cached_split = false;
   ReduceSplitDesc cached_sp{};
-  size_t ready_tok_begin = 0;
-  size_t ready_tok_span = 0;
   int stage = 0;
   int s2g_in_flight = 0;
   uint32_t parity[2] = {0u, 0u};
@@ -402,8 +262,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
       const size_t split_idx = find_reduce_split_idx(d_splits, num_splits, sched_tok);
       cached_sp = d_splits[split_idx];
       has_cached_split = true;
-      ready_tok_begin = 0;
-      ready_tok_span = 0;
     }
     const ReduceSplitDesc sp = cached_sp;
     SYMM_DEVICE_ASSERT(
@@ -419,25 +277,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     }
 
     const size_t tok_in_split = static_cast<size_t>(sched_tok - sp.sched_token_off);
-    if constexpr (kWaitPerChunk) {
-      if (num_srcs > 0 && (tok_in_split < ready_tok_begin || (tok_in_split - ready_tok_begin) >= ready_tok_span)) {
-        ensure_split_token_chunks_ready(
-            sp,
-            tok_in_split,
-            d_entries,
-            macro_chunk_tokens,
-            local_ws,
-            buf_idx,
-            slot_idx,
-            self_rank,
-            epoch,
-            timeout_ms,
-            smem->warp_chunk_ready_bits[warp_id],
-            lane_id,
-            ready_tok_begin,
-            ready_tok_span);
-      }
-    }
 
     const size_t tile_vec_base = tile_in_tok * kWarpTileVecs;
     if (tile_vec_base >= vecs_per_token) {
@@ -733,13 +572,12 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
   reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);
 }
 
-template <typename OutT, typename CommT, typename LseT, bool kWaitPerChunk, int kBlockThreads = kReduceOwnerThreads>
+template <typename OutT, typename CommT, typename LseT, int kBlockThreads = kReduceOwnerThreads>
 __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
     const ReduceSrcEntry* __restrict__ d_entries,
     const uint8_t* __restrict__ local_slot_base,
-    const SymmWorkspace* __restrict__ local_ws,
     const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
     uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
@@ -749,14 +587,12 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     size_t out_num_tokens,
     size_t num_heads,
     size_t head_dim,
-    uint32_t macro_chunk_tokens,
     bool acc_reduce,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
-    uint64_t epoch,
-    uint64_t timeout_ms) {
+    uint64_t epoch) {
   if (num_splits == 0 || out_num_tokens == 0) {
     return;
   }
@@ -766,7 +602,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
   constexpr int kWarpsPerBlock = kBlockThreads / kWarpSize;
   constexpr int kItemsPerLane = 4;
   constexpr size_t kColsPerPass = static_cast<size_t>(kWarpSize * kItemsPerLane);
-  using SmemT = ReduceOwnerLseSmem<OutT, kWarpsPerBlock, kColsPerPass, kWaitPerChunk>;
+  using SmemT = ReduceOwnerLseSmem<OutT, kWarpsPerBlock, kColsPerPass>;
 
   extern __shared__ __align__(128) uint8_t smem_raw[];
   auto* smem = reinterpret_cast<SmemT*>(smem_raw);
@@ -775,26 +611,12 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
   const int lane_id = static_cast<int>(threadIdx.x) % kWarpSize;
   const bool is_leader = elect_one_sync();
 
-  if constexpr (kWaitPerChunk) {
-#pragma unroll
-    for (size_t w = static_cast<size_t>(lane_id); w < kReduceChunkBitsetWords; w += static_cast<size_t>(kWarpSize)) {
-      smem->warp_chunk_ready_bits[warp_id][w] = 0u;
-    }
-    __syncwarp();
-  } else {
-    (void)local_ws;
-    (void)macro_chunk_tokens;
-    (void)timeout_ms;
-  }
-
   const size_t total_token_heads = out_num_tokens * num_heads;
   const size_t num_cta_tiles = ceil_div(total_token_heads, static_cast<size_t>(kWarpsPerBlock));
   const size_t elems_per_token = num_heads * head_dim;
 
   bool has_cached_split = false;
   ReduceSplitDesc cached_sp{};
-  size_t ready_tok_begin = 0;
-  size_t ready_tok_span = 0;
   int stage = 0;
   int s2g_in_flight = 0;
 
@@ -812,8 +634,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
       const size_t split_idx = find_reduce_split_idx(d_splits, num_splits, sched_tok);
       cached_sp = d_splits[split_idx];
       has_cached_split = true;
-      ready_tok_begin = 0;
-      ready_tok_span = 0;
     }
     const ReduceSplitDesc sp = cached_sp;
     SYMM_DEVICE_ASSERT(
@@ -829,25 +649,6 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     }
 
     const size_t tok_in_split = static_cast<size_t>(sched_tok - sp.sched_token_off);
-    if constexpr (kWaitPerChunk) {
-      if (num_srcs > 0 && (tok_in_split < ready_tok_begin || (tok_in_split - ready_tok_begin) >= ready_tok_span)) {
-        ensure_split_token_chunks_ready(
-            sp,
-            tok_in_split,
-            d_entries,
-            macro_chunk_tokens,
-            local_ws,
-            buf_idx,
-            slot_idx,
-            self_rank,
-            epoch,
-            timeout_ms,
-            smem->warp_chunk_ready_bits[warp_id],
-            lane_id,
-            ready_tok_begin,
-            ready_tok_span);
-      }
-    }
 
     const size_t out_tok_sz = static_cast<size_t>(sp.out_token_off) + tok_in_split;
     const size_t out_lse_idx = out_tok_sz * num_heads + h;

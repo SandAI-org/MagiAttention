@@ -247,7 +247,6 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 def _run_2g_reduce(
                     outs: list[torch.Tensor],
                     async_op: bool = True,
-                    defer: bool = False,
                 ) -> Any:
                     return bufs[3].group_reduce(
                         inputs=[in_g0, in_g1],
@@ -256,7 +255,6 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         reduce_op="sum",
                         acc_reduce=True,
                         async_op=async_op,
-                        defer_epilogue=defer,
                     )[2]
 
                 _run_2g_reduce([adj_t0, adj_t1], async_op=False).release()
@@ -292,16 +290,16 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertGreater(pool_grown.numel(), pool_init.numel())
                 self.assertEqual(pool_grown.data_ptr() % 4096, 0)
 
-                # Slice two 256B-aligned regions and run 1-hop 2-group group_reduce (non-deferred & deferred).
+                # Slice two 256B-aligned regions and run 1-hop 2-group group_reduce (sync & async).
                 g0_bytes = 4 * 32 * 4
                 view_g0 = pool_grown[:g0_bytes].view(torch.float32).view(4, 32)
                 view_g1 = (
                     pool_grown[512 : 512 + g0_bytes].view(torch.float32).view(4, 32)
                 )
-                for use_defer in (False, True):
+                for use_async in (False, True):
                     view_g0.fill_(10.0)
                     view_g1.fill_(20.0)
-                    dir_done = _run_2g_reduce([view_g0, view_g1], defer=use_defer)
+                    dir_done = _run_2g_reduce([view_g0, view_g1], async_op=use_async)
                     dir_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
                     dir_done.release()
                     _assert_2g_acc(view_g0, view_g1)
@@ -309,7 +307,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 # Growing direct-output pool while a deferred reduce is pending must flush cleanly.
                 view_g0.fill_(1.0)
                 view_g1.fill_(2.0)
-                pending_done = _run_2g_reduce([view_g0, view_g1], defer=True)
+                pending_done = _run_2g_reduce([view_g0, view_g1], async_op=True)
                 pool_grown2 = bufs[3].ensure_direct_output_pool(2 * 1024 * 1024)
                 self.assertGreater(pool_grown2.numel(), pool_grown.numel())
                 pending_done.release()

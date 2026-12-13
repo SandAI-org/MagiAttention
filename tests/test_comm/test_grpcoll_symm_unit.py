@@ -39,6 +39,7 @@ from magi_attention.comm.primitive.grpcoll._mgr import (
     GrpCollBufferMgr,
     grpcoll_buffer_mgr,
 )
+from magi_attention.comm.primitive.grpcoll._symm_buffer import SymmGrpCollBuffer
 from magi_attention.common.enum import GrpCollBufferName
 from magi_attention.dist_attn_runtime_mgr import check_flag_comb
 from magi_attention.magi_attn_ext import KernelBarrier
@@ -307,7 +308,7 @@ class TestGrpCollSymmUnit(TestCase):
             with self.assertRaisesRegex(RuntimeError, pat):
                 fn(2, in_s, out_s, p_a, p_b, tb)
 
-    def test_compile_group_reduce_plan_dynamic_macro_chunk_scaling_and_coalescing(
+    def test_compile_group_reduce_plan_large_gather_and_fragment_coalescing(
         self,
     ) -> None:
         ws, toks, tb = 8, 393_216, 4096
@@ -315,12 +316,14 @@ class TestGrpCollSymmUnit(TestCase):
         dst_i = [list(range(ws)) for _ in range(ws)]
         out_s = [[toks] if r == 0 else [] for r in range(ws)]
         src_s = [[list(range(ws))] if r == 0 else [] for r in range(ws)]
+        expected_chunks = (toks * tb) // 32_768
 
         for r in range(ws):
             plan = _compile_reduce(
                 ws, in_s, out_s, dst_i, src_s, tb, rank=r, c_tb=tb, o_tb=tb
             )
             self.assertGreaterEqual(plan.max_slot_bytes, ws * toks * tb)
+            self.assertEqual(plan.num_chunk_tasks, expected_chunks)
 
         frag = 256
         in_frag = [[3] * (frag * (ws - 1)) for _ in range(ws)]
@@ -337,7 +340,7 @@ class TestGrpCollSymmUnit(TestCase):
         )
         self.assertGreaterEqual(frag_plan.max_slot_bytes, frag * (ws - 1) * 3 * 2048)
 
-    def test_compile_group_reduce_plan_asymmetric_fanout_per_peer_macro_chunk_bound(
+    def test_compile_group_reduce_plan_asymmetric_fanout_slot_sizing(
         self,
     ) -> None:
         ws, toks, tb = 8, 524_288, 4096
@@ -345,12 +348,14 @@ class TestGrpCollSymmUnit(TestCase):
         dst_i = [list(range(1, ws)) if r == 0 else [] for r in range(ws)]
         out_s = [[] if r == 0 else [toks] for r in range(ws)]
         src_s = [[] if r == 0 else [[0]] for r in range(ws)]
+        expected_r0_chunks = (ws - 1) * ((toks * tb) // 32_768)
 
         for r in range(ws):
             plan = _compile_reduce(
                 ws, in_s, out_s, dst_i, src_s, tb, rank=r, c_tb=tb, o_tb=tb
             )
             self.assertGreaterEqual(plan.max_slot_bytes, toks * tb)
+            self.assertEqual(plan.num_chunk_tasks, expected_r0_chunks if r == 0 else 0)
 
     def test_compile_group_reduce_plan_multimem_eligibility_and_rank_uniformity(
         self,
@@ -358,6 +363,10 @@ class TestGrpCollSymmUnit(TestCase):
         det_param = inspect.signature(group_reduce).parameters["deterministic"]
         self.assertIs(det_param.default, False)
         self.assertEqual(det_param.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertNotIn(
+            "defer_epilogue",
+            inspect.signature(SymmGrpCollBuffer.group_reduce).parameters,
+        )
 
         def _all_ranks(
             w: int,
@@ -405,9 +414,12 @@ class TestGrpCollSymmUnit(TestCase):
                 p.mm_can_use_ce,
                 p.mm_defer_prefer_unicast_ce,
                 p.mm_prefer_direct_symm_out,
+                p.mm_prefer_two_hop_pt2pt,
                 p.total_mm_tokens,
             )
-            self.assertEqual(flags, (True, True, True, False, ws * toks_64m), f"r={r}")
+            self.assertEqual(
+                flags, (True, True, True, True, False, ws * toks_64m), f"r={r}"
+            )
 
         skew_in = [[] if r == 0 else [toks_64m] for r in range(ws)]
         skew_dst = [[] if r == 0 else [0] for r in range(ws)]
@@ -418,9 +430,25 @@ class TestGrpCollSymmUnit(TestCase):
                 p.can_use_multimem,
                 p.mm_defer_prefer_unicast_ce,
                 p.mm_prefer_direct_symm_out,
+                p.mm_prefer_two_hop_pt2pt,
                 p.total_mm_tokens,
             )
-            self.assertEqual(s_flags, (True, False, False, toks_64m), f"r={r}")
+            self.assertEqual(s_flags, (True, False, False, False, toks_64m), f"r={r}")
+
+        for k_owners in range(1, ws + 1):
+            k_out = [[toks_64m] if r < k_owners else [] for r in range(ws)]
+            k_src = [
+                [[s for s in range(ws) if s != r]] if r < k_owners else []
+                for r in range(ws)
+            ]
+            k_in, k_dst = _transpose_splits(ws, k_out, k_src)
+            for r, p_k in enumerate(_all_ranks(ws, k_in, k_out, k_dst, k_src)):
+                self.assertEqual(
+                    p_k.mm_prefer_direct_symm_out,
+                    k_owners >= ws - 1,
+                    f"k={k_owners} r={r}",
+                )
+                self.assertFalse(p_k.mm_prefer_two_hop_pt2pt, f"k={k_owners} r={r}")
 
         mix_out = [[5, 7, 9] if r == 0 else [4] for r in range(ws)]
         mix_src = [
@@ -437,6 +465,19 @@ class TestGrpCollSymmUnit(TestCase):
         sp_in, sp_dst = _transpose_splits(ws, sp_out, sp_src)
         for p_sp in _all_ranks(ws, sp_in, sp_out, sp_dst, sp_src):
             self.assertFalse(p_sp.can_use_multimem)
+
+        two_to_one_out = [[toks_64m] if r == 0 else [] for r in range(ws)]
+        two_to_one_src = [[[ws - 2, ws - 1]] if r == 0 else [] for r in range(ws)]
+        two_to_one_in, two_to_one_dst = _transpose_splits(
+            ws, two_to_one_out, two_to_one_src
+        )
+        for r, p_2to1 in enumerate(
+            _all_ranks(
+                ws, two_to_one_in, two_to_one_out, two_to_one_dst, two_to_one_src
+            )
+        ):
+            self.assertFalse(p_2to1.mm_prefer_direct_symm_out, f"r={r}")
+            self.assertFalse(p_2to1.mm_prefer_two_hop_pt2pt, f"r={r}")
 
         seg_toks, num_segs = 2048, 4
         chunks_per_seg = ws // num_segs
@@ -455,6 +496,7 @@ class TestGrpCollSymmUnit(TestCase):
             for r, p_bc in enumerate(_all_ranks(ws, bc_in, bc_out, bc_dst, bc_src)):
                 if p_bc.can_use_multimem:
                     self.assertTrue(p_bc.mm_prefer_direct_symm_out, f"seg={seg} r={r}")
+                    self.assertTrue(p_bc.mm_prefer_two_hop_pt2pt, f"seg={seg} r={r}")
 
     def test_group_cast_input_ready_event_rejects_non_symm_backends(self) -> None:
         dummy, fake_ev = torch.empty((4, 16)), torch.cuda.Event()

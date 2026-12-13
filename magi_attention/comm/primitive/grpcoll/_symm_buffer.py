@@ -644,7 +644,6 @@ class SymmGrpCollBuffer:
         force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         deterministic: bool = False,
-        defer_epilogue: bool | None = None,
     ) -> WorkWithPostProcessFn:
         """Compile or fetch the cached ``TransferPlan`` and run symmetric ``group_reduce``."""
         input_tb = self._compute_input_tb(inputs)
@@ -700,9 +699,6 @@ class SymmGrpCollBuffer:
             lse_elem_bytes=lse_elem_bytes,
             requires_dtype_cast=(eff_comm_dtype != in0.dtype),
         )
-        eff_defer_epilogue = (
-            bool(async_op) if defer_epilogue is None else bool(defer_epilogue)
-        )
         eff_deterministic = (
             bool(deterministic)
             or torch.are_deterministic_algorithms_enabled()
@@ -723,7 +719,6 @@ class SymmGrpCollBuffer:
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=env.comm.grpcoll_symm_debug_wait_timeout_ms(),
             pre_staged_descriptors=pre_staged_descs,
-            defer_epilogue=eff_defer_epilogue,
             deterministic=eff_deterministic,
         )
         work_obj, post_fn = _wrap_symm_completion(

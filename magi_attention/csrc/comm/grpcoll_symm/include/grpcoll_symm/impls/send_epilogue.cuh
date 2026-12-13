@@ -20,7 +20,6 @@
 // and reduce_owner kernels:
 // - optional in-kernel Phase D slot-release credit wait (released_from >= prev_epoch);
 // - single-fence multi-CTA send epilogue with optional in-kernel Phase F receive wait;
-// - all-CTA cooperative non-blocking macro-chunk completion notification;
 // - fused last-CTA slot-release notification inside reduce_owner.
 // Pure header layer: must not include ATen, pybind11, CUDA driver, or NCCL headers.
 
@@ -39,7 +38,6 @@ namespace magi_attn_comm::grpcoll_symm {
 struct alignas(16) SendControlArgs {
   const SymmWorkspace* local_ws = nullptr;
   uint32_t* cta_done_counter = nullptr;
-  uint32_t* macro_chunk_cta_count = nullptr;
   int* kernel_barrier_d_val = nullptr;
   uint64_t epoch = 0;
   uint64_t prev_epoch = 0;
@@ -254,49 +252,8 @@ __device__ __forceinline__ void send_epilogue(const LsaPeerAddrs& peer_ws_addrs,
   }
 }
 
-// Cooperative all-CTA macro-chunk completion notification for pipelined group_reduce sends:
-// drains all warps in the calling CTA at .sys scope, atomically increments chunk_cta_counter
-// without blocking non-final CTAs, and has the final CTA reset the counter and publish
-// reduce_chunk_ready[buf_idx][slot_idx][dst_chunk_idx] = epoch on dst_rank.
-__device__ __forceinline__ void complete_macro_chunk_and_notify(
-    const LsaPeerAddrs& peer_ws_addrs,
-    uint32_t* chunk_cta_counter,
-    int buf_idx,
-    int slot_idx,
-    uint16_t dst_rank,
-    uint16_t dst_chunk_idx,
-    uint64_t epoch) {
-  fence_acq_rel_sys();
-  __syncthreads();
-
-  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
-    bool should_notify = false;
-    if (gridDim.x == 1) {
-      should_notify = true;
-    } else {
-      SYMM_DEVICE_ASSERT(chunk_cta_counter != nullptr, "Multi-CTA macro-chunk notify requires non-null chunk_cta_counter");
-      const uint32_t prev = atom_add_acq_rel_gpu_u32(chunk_cta_counter, 1u);
-      if (prev + 1u == gridDim.x) {
-        st_release_gpu_u32(chunk_cta_counter, 0u);
-        should_notify = true;
-      }
-    }
-    if (should_notify) {
-      SYMM_DEVICE_ASSERT(
-          dst_rank < static_cast<uint16_t>(kMaxLsaRanks) && static_cast<size_t>(dst_chunk_idx) < kMaxReduceMacroChunks,
-          "Invalid macro-chunk target (dst_rank=%u, dst_chunk_idx=%u)",
-          static_cast<unsigned>(dst_rank),
-          static_cast<unsigned>(dst_chunk_idx));
-      void* peer_ws = reinterpret_cast<void*>(peer_ws_addrs.addr[dst_rank]);
-      SYMM_DEVICE_ASSERT(peer_ws != nullptr, "Null peer workspace address for dst_rank %u", static_cast<unsigned>(dst_rank));
-      uint64_t* cell = SymmWorkspace::reduce_chunk_ready_ptr(peer_ws, buf_idx, slot_idx, static_cast<size_t>(dst_chunk_idx));
-      st_release_sys_u64(cell, epoch);
-    }
-  }
-}
-
 // Fused multi-CTA slot release epilogue for reduce_owner kernels:
-// after all warps in every CTA retire their reads from local_slot_base and reduce_chunk_ready,
+// after all warps in every CTA retire their reads from local_slot_base,
 // the final completing CTA resets reduce_cta_done_counter and publishes released_from = epoch
 // across all remote peers in parallel via a single warp.
 __device__ __forceinline__ void reduce_epilogue_publish_release(

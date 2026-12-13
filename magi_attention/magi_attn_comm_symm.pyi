@@ -55,6 +55,8 @@ class TransferPlan:
     @property
     def mm_prefer_direct_symm_out(self) -> bool: ...
     @property
+    def mm_prefer_two_hop_pt2pt(self) -> bool: ...
+    @property
     def total_mm_tokens(self) -> int: ...
     @property
     def num_chunk_tasks(self) -> int: ...
@@ -143,7 +145,6 @@ class SymmBuffer:
         kernel_barrier: KernelBarrier | None = None,
         debug_wait_timeout_ms: int = 0,
         pre_staged_descriptors: PreStagedDescriptors | None = None,
-        defer_epilogue: bool = False,
         deterministic: bool = False,
     ) -> tuple[list[torch.Tensor], torch.Tensor | None, PooledCudaEvent]: ...
     def release_slot(

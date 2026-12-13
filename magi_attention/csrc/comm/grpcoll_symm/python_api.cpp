@@ -54,6 +54,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("mm_can_use_ce", &TransferPlan::mm_can_use_ce)
       .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
       .def_readonly("mm_prefer_direct_symm_out", &TransferPlan::mm_prefer_direct_symm_out)
+      .def_readonly("mm_prefer_two_hop_pt2pt", &TransferPlan::mm_prefer_two_hop_pt2pt)
       .def_readonly("total_mm_tokens", &TransferPlan::total_mm_tokens)
       .def_property_readonly("num_chunk_tasks", [](const TransferPlan& p) { return p.chunk_tasks.size(); })
       .def_property_readonly("num_direct_chunk_tasks", [](const TransferPlan& p) { return p.direct_chunk_tasks.size(); });
@@ -241,7 +242,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
           py::arg("pre_staged_descriptors") = py::none(),
-          py::arg("defer_epilogue") = false,
           py::arg("deterministic") = false)
       .def(
           "release_slot",

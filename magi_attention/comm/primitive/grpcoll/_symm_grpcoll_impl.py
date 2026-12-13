@@ -419,7 +419,6 @@ def symm_group_reduce_impl(
         if buffer_name == "default"
         else buffer_name
     )
-    defer_epilogue: bool | None = kwargs.pop("defer_epilogue", None)
     kwargs.pop("native_group_reduce_meta_dict", None)
     force_sm, out_seqlen, align, hdict = _pop_common_kwargs(kwargs)
     if kwargs:
@@ -525,6 +524,5 @@ def symm_group_reduce_impl(
         force_sm_send=force_sm,
         kernel_barrier=kernel_barrier,
         deterministic=bool(deterministic),
-        defer_epilogue=defer_epilogue,
     )
     return _finalize_symm_call(res, handle, in_buf_tokens, hdict)

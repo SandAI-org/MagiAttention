@@ -64,9 +64,7 @@ struct TokenTransferInterval {
 
 struct PendingReduceEntry {
   size_t staging_tok_off = 0;
-  uint32_t src_rel_tok_off = 0;
-  uint16_t chunk_base_idx = 0;
-  uint16_t src_rank = 0;
+  uint32_t src_rank = 0;
 };
 
 struct RawReduceSplit {
@@ -608,9 +606,7 @@ TransferPlan compile_group_reduce_plan(
 
   const size_t lse_row_bytes = has_lse ? (num_heads * lse_elem_bytes) : 0;
   std::vector<size_t> in_tokens_per_rank(ws, 0), out_tokens_per_rank(ws, 0), staging_tokens_per_rank(ws, 0);
-  std::vector<uint32_t> macro_chunk_tokens_per_rank(ws, 0);
   std::vector<std::array<size_t, kMaxLsaRanks>> recv_tokens_from_src(ws), src_staging_base(ws);
-  std::vector<std::array<uint16_t, kMaxLsaRanks>> chunk_slot_base(ws);
   std::vector<std::vector<std::vector<SplitSpan>>> send_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
   std::vector<std::vector<std::vector<SplitSpan>>> recv_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
   std::vector<std::vector<std::vector<SplitSpan>>> direct_out_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
@@ -646,7 +642,6 @@ TransferPlan compile_group_reduce_plan(
     auto& raw_splits = raw_splits_per_rank[r];
     recv_tokens_from_src[r].fill(0);
     src_staging_base[r].fill(0);
-    chunk_slot_base[r].fill(0);
 
     size_t out_cursor = 0;
     for (size_t j = 0; j < out_sizes.size(); ++j) {
@@ -674,46 +669,16 @@ TransferPlan compile_group_reduce_plan(
     }
     out_tokens_per_rank[r] = out_cursor;
 
-    size_t staging_cursor = 0, max_src_tokens_r = 0;
-    int num_remote_srcs_r = 0;
+    size_t staging_cursor = 0;
     for (int src = 0; src < world_size; ++src) {
       src_staging_base[r][src] = staging_cursor;
-      const size_t tok_cnt = recv_tokens_from_src[r][src];
-      staging_cursor = checked_add_size(staging_cursor, tok_cnt, "Reduce staging token count overflow");
-      max_src_tokens_r = std::max(max_src_tokens_r, tok_cnt);
-      if (src != r && tok_cnt > 0) {
-        ++num_remote_srcs_r;
-      }
+      staging_cursor = checked_add_size(staging_cursor, recv_tokens_from_src[r][src], "Reduce staging token count overflow");
     }
     staging_tokens_per_rank[r] = staging_cursor;
     validate_rank_tensor_bounds(plan, in_tokens_per_rank[r], out_tokens_per_rank[r], lse_row_bytes);
-
     SYMM_HOST_ASSERT(
         staging_cursor == 0 || bytes_per_staging_tok <= std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(staging_cursor),
         "Total staging byte size overflow");
-    const uint64_t total_staging_bytes_r = static_cast<uint64_t>(staging_cursor) * bytes_per_staging_tok;
-    if (total_staging_bytes_r > std::max(kSyncSingleStreamReduceMaxBytes, static_cast<uint64_t>(num_remote_srcs_r) * kMultiPeerReduceMacroChunkBytes)) {
-      plan.can_use_sync_single_stream = false;
-    }
-    const uint64_t target_chunk_bytes = (num_remote_srcs_r >= 4)
-        ? kMultiPeerReduceMacroChunkBytes
-        : std::clamp<uint64_t>(ceil_div(total_staging_bytes_r, uint64_t{16}), kMinPairReduceMacroChunkBytes, kMaxPairReduceMacroChunkBytes);
-    const size_t target_mc_tokens = static_cast<size_t>(ceil_div(target_chunk_bytes, bytes_per_staging_tok));
-    const size_t budget_mc_tokens = max_src_tokens_r > 0 ? ceil_div(max_src_tokens_r, kMaxReduceMacroChunksPerPeer) : size_t{1};
-    const size_t mc_tokens_r = align_up(std::max<size_t>(1, std::max(target_mc_tokens, budget_mc_tokens)), size_t{4});
-    macro_chunk_tokens_per_rank[r] = to_u32_checked(mc_tokens_r, "macro_chunk_tokens overflows uint32_t");
-
-    size_t chunk_cursor = 0;
-    for (int src = 0; src < world_size; ++src) {
-      chunk_slot_base[r][src] = static_cast<uint16_t>(chunk_cursor);
-      const size_t tok_cnt = recv_tokens_from_src[r][src];
-      if (tok_cnt > 0) {
-        const size_t src_chunks = ceil_div(tok_cnt, mc_tokens_r);
-        SYMM_HOST_ASSERT(src_chunks <= kMaxReduceMacroChunksPerPeer, "Per-source macro-chunk count exceeds kMaxReduceMacroChunksPerPeer");
-        chunk_cursor += src_chunks;
-      }
-    }
-    SYMM_HOST_ASSERT(chunk_cursor <= kMaxReduceMacroChunks, "Receiver macro-chunk count exceeds kMaxReduceMacroChunks");
 
     std::array<size_t, kMaxLsaRanks> src_rel_cursor{};
     size_t entry_count_on_rank = 0;
@@ -738,13 +703,11 @@ TransferPlan compile_group_reduce_plan(
 
       for (uint32_t k = 0; k < num_srcs; ++k) {
         const int src = sorted_srcs[k];
-        const size_t rel_tok = src_rel_cursor[src];
-        const size_t staging_tok = src_staging_base[r][src] + rel_tok;
+        const size_t staging_tok = src_staging_base[r][src] + src_rel_cursor[src];
         recv_splits[src][r].push_back(SplitSpan{staging_tok, rsp.num_tokens});
         direct_out_splits[src][r].push_back(SplitSpan{rsp.out_tok_off, rsp.num_tokens});
         if (r == rank) {
-          const uint32_t rel_tok_u32 = to_u32_checked(rel_tok, "ReduceSrcEntry src_rel_tok_off overflows uint32_t");
-          local_pending_entries.push_back(PendingReduceEntry{staging_tok, rel_tok_u32, chunk_slot_base[r][src], static_cast<uint16_t>(src)});
+          local_pending_entries.push_back(PendingReduceEntry{staging_tok, static_cast<uint32_t>(src)});
         }
         src_rel_cursor[src] += rsp.num_tokens;
       }
@@ -785,7 +748,6 @@ TransferPlan compile_group_reduce_plan(
   plan.total_recv_tokens = staging_tokens_per_rank[rank];
   plan.local_reduce_layout = reduce_layouts[rank];
   plan.local_slot_bytes = reduce_layouts[rank].slot_bytes;
-  plan.reduce_macro_chunk_tokens = macro_chunk_tokens_per_rank[rank];
 
   plan.reduce_src_entries.reserve(local_pending_entries.size());
   for (const auto& pe : local_pending_entries) {
@@ -796,11 +758,10 @@ TransferPlan compile_group_reduce_plan(
       SYMM_HOST_ASSERT(lse_byte_off % kLseUnitBytes == 0, "Reduce staging LSE offset must be 4-byte aligned");
       lse_off4 = to_u32_checked(lse_byte_off / kLseUnitBytes, "ReduceSrcEntry lse_staging_off4 overflows uint32_t");
     }
-    plan.reduce_src_entries.push_back(ReduceSrcEntry{staging_tok_u32, lse_off4, pe.src_rel_tok_off, pe.chunk_base_idx, pe.src_rank});
+    plan.reduce_src_entries.push_back(ReduceSrcEntry{staging_tok_u32, lse_off4, pe.src_rank, 0u});
   }
 
   const bool candidate_for_ce = (!requires_dtype_cast && !has_lse && plan.input_tb == plan.comm_tb);
-  std::vector<TokenTransferInterval> chunk_ivs;
   for (int dst_step = 0; dst_step < world_size; ++dst_step) {
     const int dst = (rank + 1 + dst_step) % world_size;
     const auto coalesced = coalesce_token_intervals(send_splits[rank][dst], recv_splits[rank][dst]);
@@ -808,50 +769,9 @@ TransferPlan compile_group_reduce_plan(
       continue;
     }
     record_outgoing_target(plan, dst, coalesced);
-
-    const auto& dst_layout = reduce_layouts[dst];
-    if (candidate_for_ce) {
-      for (int g = 0; g < num_groups; ++g) {
-        const uint64_t tb_g = plan.input_tb[g], dst_off_g = dst_layout.group_offset[g];
-        for (const auto& iv : coalesced) {
-          plan.ce_segments.push_back(
-              CeSegment{iv.src_tok_off * tb_g, dst_off_g + iv.dst_tok_off * tb_g, iv.num_tokens * tb_g, static_cast<uint16_t>(dst), static_cast<uint8_t>(g), 0});
-        }
-      }
-    }
-
-    const size_t dst_base = src_staging_base[dst][rank];
-    const size_t total_dst_toks = recv_tokens_from_src[dst][rank];
-    const size_t mc_tokens_dst = static_cast<size_t>(macro_chunk_tokens_per_rank[dst]);
-    const size_t num_dst_chunks = ceil_div(total_dst_toks, mc_tokens_dst);
-
-    size_t iv_idx = 0, iv_rel = 0;
-    for (size_t c = 0; c < num_dst_chunks; ++c) {
-      const size_t chunk_end_dst = dst_base + std::min((c + 1) * mc_tokens_dst, total_dst_toks);
-      chunk_ivs.clear();
-      while (iv_idx < coalesced.size()) {
-        const auto& iv = coalesced[iv_idx];
-        const size_t cur_dst = iv.dst_tok_off + iv_rel;
-        if (cur_dst >= chunk_end_dst) {
-          break;
-        }
-        const size_t step = std::min(iv.num_tokens - iv_rel, chunk_end_dst - cur_dst);
-        chunk_ivs.push_back(TokenTransferInterval{iv.src_tok_off + iv_rel, cur_dst, step});
-        if ((iv_rel += step) == iv.num_tokens) {
-          ++iv_idx;
-          iv_rel = 0;
-        }
-      }
-      SYMM_HOST_ASSERT(!chunk_ivs.empty(), "Macro-chunk slice must contain at least one transfer interval");
-      const uint32_t task_begin = to_u32_checked(plan.chunk_tasks.size(), "chunk_tasks count overflows uint32_t");
-      emit_target_lse_and_data(plan, dst, chunk_ivs, dst_layout, lse_row_bytes, /*emit_ce=*/false, plan.ce_segments, plan.chunk_tasks);
-      const uint32_t task_end = to_u32_checked(plan.chunk_tasks.size(), "chunk_tasks count overflows uint32_t");
-      const uint16_t dst_chunk_idx = static_cast<uint16_t>(static_cast<size_t>(chunk_slot_base[dst][rank]) + c);
-      plan.send_macro_chunks.push_back(SendMacroChunkDesc{task_begin, task_end, static_cast<uint16_t>(dst), dst_chunk_idx, 0u});
-    }
-    SYMM_HOST_ASSERT(iv_idx == coalesced.size() && iv_rel == 0, "Unconsumed coalesced transfer interval after macro-chunk slicing");
+    emit_target_lse_and_data(plan, dst, coalesced, reduce_layouts[dst], lse_row_bytes, candidate_for_ce, plan.ce_segments, plan.chunk_tasks);
+    SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "chunk_tasks count overflows uint32_t");
   }
-  SYMM_HOST_ASSERT(plan.send_macro_chunks.size() <= kMaxReduceMacroChunks, "Sender macro-chunk count exceeds kMaxReduceMacroChunks");
   std::sort(plan.remote_notify_ranks.begin(), plan.remote_notify_ranks.end());
 
   plan.can_use_ce = finalize_ce_segments(candidate_for_ce, plan.ce_segments);
@@ -964,7 +884,13 @@ TransferPlan compile_group_reduce_plan(
         plan.mm_defer_prefer_unicast_ce =
             plan.all_senders_prefer_bulk_ce && (total_mm_bytes * 3ULL > static_cast<uint64_t>(max_det_staging_tokens) * bytes_per_staging_tok);
 
-        uint64_t max_direct_rank_tokens = 0, max_mm_rank_tokens = 0;
+        // Compare NVSwitch multimem against point-to-point under two physical regimes:
+        // 1) True 1-hop symmetric outputs (cp.reduce.async.bulk): bottlenecked by unidirectional
+        //    full-duplex NVLink wire peak max_r max(TX_r, RX_r) (e.g. 8-GPU balanced RS: 7N < 8N).
+        // 2) Two-hop non-symmetric outputs (remote staging + local reduce_owner): bottlenecked by
+        //    combined staging + HBM traffic max_r (TX_r + RX_r) (e.g. 8-GPU balanced RS: 14N > 9N).
+        uint64_t max_direct_1hop_wire_tokens = 0, max_mm_wire_tokens = 0;
+        uint64_t max_two_hop_rank_tokens = 0, max_mm_total_rank_tokens = 0;
         for (int r = 0; r < world_size; ++r) {
           uint64_t direct_send_r = 0, direct_recv_r = 0;
           for (int peer = 0; peer < world_size; ++peer) {
@@ -973,13 +899,15 @@ TransferPlan compile_group_reduce_plan(
               direct_recv_r += recv_tokens_from_src[static_cast<size_t>(r)][static_cast<size_t>(peer)];
             }
           }
-          max_direct_rank_tokens = std::max(max_direct_rank_tokens, direct_send_r + direct_recv_r);
-          max_mm_rank_tokens = std::max(
-              max_mm_rank_tokens,
-              static_cast<uint64_t>(total_mm_tokens) + mm_owner_tokens[static_cast<size_t>(r)] + mm_uni_remote_send_tokens[static_cast<size_t>(r)] +
-                  mm_uni_remote_recv_tokens[static_cast<size_t>(r)]);
+          const uint64_t mm_tx_r = static_cast<uint64_t>(total_mm_tokens) + mm_uni_remote_send_tokens[static_cast<size_t>(r)];
+          const uint64_t mm_rx_r = mm_owner_tokens[static_cast<size_t>(r)] + mm_uni_remote_recv_tokens[static_cast<size_t>(r)];
+          max_direct_1hop_wire_tokens = std::max(max_direct_1hop_wire_tokens, std::max(direct_send_r, direct_recv_r));
+          max_mm_wire_tokens = std::max(max_mm_wire_tokens, std::max(mm_tx_r, mm_rx_r));
+          max_two_hop_rank_tokens = std::max(max_two_hop_rank_tokens, direct_send_r + direct_recv_r);
+          max_mm_total_rank_tokens = std::max(max_mm_total_rank_tokens, mm_tx_r + mm_rx_r);
         }
-        plan.mm_prefer_direct_symm_out = (max_direct_rank_tokens <= max_mm_rank_tokens);
+        plan.mm_prefer_direct_symm_out = (max_direct_1hop_wire_tokens <= max_mm_wire_tokens);
+        plan.mm_prefer_two_hop_pt2pt = plan.mm_prefer_direct_symm_out && (max_two_hop_rank_tokens <= max_mm_total_rank_tokens);
 
         struct ExpectedOwnerRecv {
           bool is_mm = false;

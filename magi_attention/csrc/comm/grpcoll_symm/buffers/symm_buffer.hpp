@@ -42,7 +42,6 @@ class SymmBuffer;
 
 struct PlanDescriptorBytes {
   size_t tasks = 0;
-  size_t macro_chunks = 0;
   size_t splits = 0;
   size_t entries = 0;
   size_t mm_tasks = 0;
@@ -51,7 +50,7 @@ struct PlanDescriptorBytes {
 
   bool operator==(const PlanDescriptorBytes&) const noexcept = default;
   size_t det_total() const noexcept {
-    return tasks + macro_chunks + splits + entries;
+    return tasks + splits + entries;
   }
   size_t mm_total() const noexcept {
     return mm_tasks + mm_splits;
@@ -77,9 +76,6 @@ class PreStagedDescriptors {
   }
   size_t tasks_bytes() const noexcept {
     return bytes_.tasks;
-  }
-  size_t macro_chunks_bytes() const noexcept {
-    return bytes_.macro_chunks;
   }
   size_t splits_bytes() const noexcept {
     return bytes_.splits;
@@ -218,7 +214,6 @@ class SymmBuffer {
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
       const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt,
-      bool defer_epilogue = false,
       bool deterministic = false);
 
   void release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_t release_stream = nullptr);
@@ -278,7 +273,6 @@ class SymmBuffer {
     std::array<uint32_t, kMaxDataGroups> group_base_units{};
     std::array<uint32_t, kMaxDataGroups> mm_group_base_units{};
     std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units{};
-    uint32_t macro_chunk_tokens = 0;
     SymmDType out_symm_dtype = SymmDType::kBFloat16;
     SymmDType comm_symm_dtype = SymmDType::kBFloat16;
     SymmDType lse_symm_dtype = SymmDType::kFloat32;
@@ -315,14 +309,15 @@ class SymmBuffer {
   int prepare_next_slot();
   LsaPeerAddrs make_slot_peer_addrs(int world_size, size_t slot_byte_base) const;
   size_t append_pinned_staging(size_t cap_bytes);
-  size_t prepare_descriptor_staging(int slot, const OptPreStaged& pre, size_t dyn_bytes, const at::cuda::CUDAStream& s0, const at::cuda::CUDAStream* s1 = nullptr);
+  size_t prepare_descriptor_staging(int slot, const OptPreStaged& pre, size_t dyn_bytes, const at::cuda::CUDAStream& s0);
   void stage_sections(int slot, size_t pin, const DescriptorSection* secs, const void** out, size_t n, cudaStream_t s, const char* tag = nullptr);
   void* stage_descriptors(int slot_idx, size_t pinned_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
   void emit_wait_epoch(cudaStream_t s, uint64_t* const* addrs, const int* peers, size_t n, const SlotStepCtx& step, const char* phase, uint64_t target) const;
   void emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& step, uint8_t wait_mask, bool fuse_in_kernel, bool wait_epilogue, const char* phase_name);
   void emit_ce_send(const at::cuda::CUDAStream& s, const SlotStepCtx& step, uint8_t mask, const CeSegList& segs, const DataConstPtrs& ins, const void* lse);
-  SendControlArgs make_send_ctrl(const SlotStepCtx& step, uint8_t notify, uint8_t wait_rel, uint8_t wait, uint8_t is_reduce, bool mc_notify = false) const;
-  void run_reduce_epilogue(cudaStream_t s, const ReduceEpilogueParams& ep, const TensorVec& outs, const OptTensor& out_lse, bool wait_chunk, bool wait_empty, int ctas);
+  SendControlArgs make_send_ctrl(const SlotStepCtx& step, uint8_t notify, uint8_t wait_rel, uint8_t wait, uint8_t is_reduce) const;
+  void emit_reduce_data_ready_wait(cudaStream_t s, const ReduceEpilogueParams& ep, const char* phase_name) const;
+  void run_reduce_epilogue(cudaStream_t s, const ReduceEpilogueParams& ep, const TensorVec& outs, const OptTensor& out_lse, int ctas);
   ReduceReturnTuple commit_deferred(
       const at::cuda::CUDAStream& cs,
       const OptPreStaged& pre,
@@ -358,7 +353,6 @@ class SymmBuffer {
   std::array<bool, kMaxSlots> slot_prev_used_direct_symm_out_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_in_{};
-  std::array<PooledCudaEvent, kMaxSlots> slot_ev_reduce_ready_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_sent_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};
   std::array<PooledCudaEvent, kMaxSlots> recv_ready_event_{};

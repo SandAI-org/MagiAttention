@@ -60,15 +60,6 @@ inline void ensure_kernel_max_dynamic_smem(const char* caller) {
   }
 }
 
-template <typename Fn>
-inline void dispatch_bool(bool flag, Fn&& fn) {
-  if (flag) {
-    fn(std::true_type{});
-  } else {
-    fn(std::false_type{});
-  }
-}
-
 template <bool kAllowFloat64 = true, typename Fn>
 inline void dispatch_symm_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
   if (dtype == SymmDType::kBFloat16) {
@@ -131,7 +122,6 @@ constexpr int kSyncSinglePeerCastSendMaxCtas = 16;
 constexpr int kDefaultReduceSendMaxCtas = 8;
 constexpr int kSyncReduceSendMaxCtas = 16;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
-constexpr int kSyncReduceOwnerMaxCtas = 48;
 constexpr int kDefaultReduceMultimemMaxCtas = 8;
 constexpr int kSyncMultimemStageMaxCtas = 32;
 constexpr int kDefaultDirectReduceSendMaxCtas = 8;
@@ -144,22 +134,17 @@ void launch_cast_tma_send(
     cudaStream_t stream,
     const ChunkTask* d_tasks,
     size_t num_tasks,
-    const SendMacroChunkDesc* d_macro_chunks,
-    size_t num_macro_chunks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
-    bool macro_chunk_notify = false,
     int max_ctas = kDefaultCastSendMaxCtas);
 
 void launch_reduce_cast_send(
     cudaStream_t stream,
     const ChunkTask* d_tasks,
     size_t num_tasks,
-    const SendMacroChunkDesc* d_macro_chunks,
-    size_t num_macro_chunks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
     SymmDType input_dtype,
@@ -167,7 +152,6 @@ void launch_reduce_cast_send(
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
-    bool macro_chunk_notify = false,
     int max_ctas = kDefaultReduceSendMaxCtas);
 
 void launch_direct_reduce_send(
@@ -189,7 +173,6 @@ void launch_reduce_owner(
     const ReduceSrcEntry* d_entries,
     size_t num_entries,
     const void* local_slot_base,
-    const SymmWorkspace* local_ws,
     const LsaPeerAddrs& peer_ws_addrs,
     uint32_t* reduce_cta_done_counter,
     const std::array<void*, kMaxDataGroups>& output_ptrs,
@@ -200,20 +183,17 @@ void launch_reduce_owner(
     size_t num_heads,
     size_t head_dim,
     const std::array<uint32_t, kMaxDataGroups>& group_base_units,
-    uint32_t macro_chunk_tokens,
     SymmDType output_dtype,
     SymmDType comm_dtype,
     SymmDType lse_dtype,
     SymmReduceOp reduce_op,
     bool acc_reduce,
-    bool wait_per_chunk,
     bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
     uint64_t epoch,
-    uint64_t timeout_ms = 0,
     int max_ctas = kDefaultReduceOwnerMaxCtas);
 
 void launch_reduce_multimem(
