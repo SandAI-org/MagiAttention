@@ -19,14 +19,13 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.comm.primitive.grpcoll._handle import GrpCollSymmHandle
 from magi_attention.comm.primitive.grpcoll._symm_buffer import SymmGrpCollBuffer
 from magi_attention.testing.dist_common import (
     DistTestBase,
-    skip_if_world_size_filtered,
+    should_run_world_size,
     with_comms,
 )
 from magi_attention.testing.grpcoll_symm_cases import (
@@ -159,10 +158,20 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
     """End-to-end zero-copy group_cast + default-stream release visibility stress under SM saturation."""
 
     timeout = 600
+    _world_size: int = 1
 
     @property
     def world_size(self) -> int:
-        return 1
+        return self._world_size
+
+    def setUp(self) -> None:
+        if not should_run_world_size(self.world_size):
+            self.skipTest(f"world_size={self.world_size} filtered out")
+        if not (
+            torch.cuda.is_available() and torch.cuda.device_count() >= self.world_size
+        ):
+            self.skipTest(f"Requires >= {self.world_size} CUDA GPUs")
+        super().setUp()
 
     def _run_visibility_and_negative_controls(self) -> None:
         ws = self.world_size
@@ -177,17 +186,14 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
             )
 
         # Compile test-only CUDA kernels in memory via NVRTC (zero disk / /tmp / gcc usage).
-        sm_saturate_spin = torch.cuda._compile_kernel(
-            _VISIBILITY_KERNELS_CUDA_SRC, "sm_saturate_spin_kernel"
-        )
-        wait_ready_ctas = torch.cuda._compile_kernel(
-            _VISIBILITY_KERNELS_CUDA_SRC, "wait_ready_ctas_kernel"
-        )
-        write_u64_flag = torch.cuda._compile_kernel(
-            _VISIBILITY_KERNELS_CUDA_SRC, "write_u64_flag_kernel"
-        )
-        verify_slot = torch.cuda._compile_kernel(
-            _VISIBILITY_KERNELS_CUDA_SRC, "verify_slot_kernel"
+        sm_saturate_spin, wait_ready_ctas, write_u64_flag, verify_slot = (
+            torch.cuda._compile_kernel(_VISIBILITY_KERNELS_CUDA_SRC, name)
+            for name in (
+                "sm_saturate_spin_kernel",
+                "wait_ready_ctas_kernel",
+                "write_u64_flag_kernel",
+                "verify_slot_kernel",
+            )
         )
 
         comm_ptr = extract_nccl_comm_ptr(self.process_group)
@@ -213,18 +219,22 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
                     src_index_per_rank=[all_ranks for _ in range(ws)],
                 )
 
-                # Precompute distinct per-epoch payloads (step 0 for warmup, 1..NUM_EPOCHS for live loop).
+                def _make_payload(
+                    steps: torch.Tensor | int, words_row: torch.Tensor
+                ) -> torch.Tensor:
+                    return (
+                        ((steps * 1000003) ^ ((rank + 1) * 10007) ^ (words_row * 257))
+                        .contiguous()
+                        .view(torch.float64)
+                    )
+
                 steps_col = torch.arange(
                     0, NUM_EPOCHS + 1, dtype=torch.int64, device=dev
                 )[:, None, None]
                 words_row = torch.arange(WORDS_PER_PEER, dtype=torch.int64, device=dev)[
                     None, None, :
                 ]
-                src_table = (
-                    ((steps_col * 1000003) ^ ((rank + 1) * 10007) ^ (words_row * 257))
-                    .contiguous()
-                    .view(torch.float64)
-                )
+                src_table = _make_payload(steps_col, words_row)
 
                 ready_ctas = torch.zeros(1, dtype=torch.int64, device=dev)
                 stop_flag = torch.zeros(1, dtype=torch.int64, device=dev)
@@ -233,81 +243,96 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
                 mismatch_count = torch.zeros(1, dtype=torch.int64, device=dev)
                 stale_mismatch_count = torch.zeros(1, dtype=torch.int64, device=dev)
                 future_mismatch_count = torch.zeros(1, dtype=torch.int64, device=dev)
+                all_counters = (
+                    ready_ctas,
+                    stop_flag,
+                    sm_bitmap,
+                    timeout_count,
+                    mismatch_count,
+                    stale_mismatch_count,
+                    future_mismatch_count,
+                )
 
                 default_stream = torch.cuda.default_stream(dev)
                 self.assertEqual(int(default_stream.cuda_stream), 0)
                 self.assertEqual(int(torch.cuda.current_stream(dev).cuda_stream), 0)
 
+                def _check_slot(
+                    view: torch.Tensor,
+                    counter: torch.Tensor,
+                    step_val: int,
+                    words: int = WORDS_PER_PEER,
+                ) -> None:
+                    verify_slot(
+                        grid=(ws, 1, 1),
+                        block=(WORDS_PER_PEER, 1, 1),
+                        args=[view, counter, step_val, words],
+                        stream=default_stream,
+                    )
+
+                def _launch_spin_and_wait(
+                    target_sms: int,
+                    spin_stream: torch.cuda.Stream,
+                    max_ms: int = 30000,
+                ) -> None:
+                    # Match sm_saturate_spin's 512-thread CTA geometry so helper kernels share
+                    # the same Hopper L1/shared-memory carveout and co-schedule concurrently.
+                    sm_saturate_spin(
+                        grid=(target_sms, 1, 1),
+                        block=(512, 1, 1),
+                        args=[ready_ctas, stop_flag, sm_bitmap, timeout_count, max_ms],
+                        stream=spin_stream,
+                    )
+                    wait_ready_ctas(
+                        grid=(1, 1, 1),
+                        block=(WORDS_PER_PEER, 1, 1),
+                        args=[ready_ctas, target_sms, timeout_count, max_ms],
+                        stream=default_stream,
+                    )
+
+                def _signal_stop() -> None:
+                    write_u64_flag(
+                        grid=(1, 1, 1),
+                        block=(WORDS_PER_PEER, 1, 1),
+                        args=[stop_flag],
+                        stream=default_stream,
+                    )
+
+                def _reset_and_barrier() -> None:
+                    for t in all_counters:
+                        t.zero_()
+                    torch.cuda.synchronize(dev)
+                    dist.barrier(self.process_group, device_ids=[dev])
+
+                def _observed_sms() -> int:
+                    return sum(
+                        (int(w) & 0xFFFFFFFF).bit_count()
+                        for w in sm_bitmap.cpu().tolist()
+                    )
+
                 # Warm up TransferPlan cache, symmetric window, and NVRTC kernels before
                 # entering set_sync_debug_mode("error").
                 warm_res = symm_buf.group_cast(
-                    inputs=[src_table[0]],
-                    handle=handle,
-                    zero_copy=True,
-                    async_op=True,
+                    inputs=[src_table[0]], handle=handle, zero_copy=True, async_op=True
                 )
-                warm_view = warm_res.wait_post_process().view(torch.int64)
-                verify_slot(
-                    grid=(ws, 1, 1),
-                    block=(WORDS_PER_PEER, 1, 1),
-                    args=[warm_view, mismatch_count, 0, WORDS_PER_PEER],
-                    stream=default_stream,
+                _check_slot(
+                    warm_res.wait_post_process().view(torch.int64), mismatch_count, 0
                 )
                 warm_res.release(stream=default_stream)
 
                 stop_flag.fill_(1)
-                sm_saturate_spin(
-                    grid=(1, 1, 1),
-                    block=(512, 1, 1),
-                    args=[ready_ctas, stop_flag, sm_bitmap, timeout_count, 1000],
-                    stream=default_stream,
-                )
-                wait_ready_ctas(
-                    grid=(1, 1, 1),
-                    block=(WORDS_PER_PEER, 1, 1),
-                    args=[ready_ctas, 1, timeout_count, 1000],
-                    stream=default_stream,
-                )
-                write_u64_flag(
-                    grid=(1, 1, 1),
-                    block=(WORDS_PER_PEER, 1, 1),
-                    args=[stop_flag],
-                    stream=default_stream,
-                )
+                _launch_spin_and_wait(1, default_stream, max_ms=1000)
+                _signal_stop()
                 torch.cuda.synchronize(dev)
                 self.assertEqual(int(mismatch_count.item()), 0)
-
-                ready_ctas.zero_()
-                stop_flag.zero_()
-                sm_bitmap.zero_()
-                timeout_count.zero_()
-                mismatch_count.zero_()
-                stale_mismatch_count.zero_()
-                future_mismatch_count.zero_()
-                torch.cuda.synchronize(dev)
-                dist.barrier(self.process_group, device_ids=[dev])
+                _reset_and_barrier()
 
                 # 1. 4000-epoch low-SM TMA visibility gate with background spin occupying
                 # `spin_sms = max(1, num_sms - COMM_SM_MARGIN)` SMs and release() on
                 # torch.cuda.default_stream() (legacy NULL stream 0) with zero host syncs.
                 spin_sms = max(1, num_sms - COMM_SM_MARGIN)
                 bg_spin_stream = torch.cuda.Stream(device=dev)
-                sm_saturate_spin(
-                    grid=(spin_sms, 1, 1),
-                    block=(512, 1, 1),
-                    args=[ready_ctas, stop_flag, sm_bitmap, timeout_count, 30000],
-                    stream=bg_spin_stream,
-                )
-
-                # Hardware-gate epoch 1 until all `spin_sms` spin CTAs are resident.
-                # Match sm_saturate_spin's 512-thread CTA geometry so helper kernels share
-                # the same Hopper L1/shared-memory carveout and co-schedule concurrently.
-                wait_ready_ctas(
-                    grid=(1, 1, 1),
-                    block=(WORDS_PER_PEER, 1, 1),
-                    args=[ready_ctas, spin_sms, timeout_count, 30000],
-                    stream=default_stream,
-                )
+                _launch_spin_and_wait(spin_sms, bg_spin_stream)
 
                 sensitivity_step = num_slots + 1
                 prev_sync_mode = torch.cuda.get_sync_debug_mode()
@@ -321,56 +346,22 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
                             async_op=True,
                         )
                         recv_view = res.wait_post_process().view(torch.int64)
-                        verify_slot(
-                            grid=(ws, 1, 1),
-                            block=(WORDS_PER_PEER, 1, 1),
-                            args=[recv_view, mismatch_count, step, WORDS_PER_PEER],
-                            stream=default_stream,
-                        )
+                        _check_slot(recv_view, mismatch_count, step)
                         if step == sensitivity_step:
-                            # Structural sensitivity checks: compare epoch k output against
-                            # stale slot reuse (k - num_slots) and future epoch (k + 1).
-                            verify_slot(
-                                grid=(ws, 1, 1),
-                                block=(WORDS_PER_PEER, 1, 1),
-                                args=[
-                                    recv_view,
-                                    stale_mismatch_count,
-                                    step - num_slots,
-                                    WORDS_PER_PEER,
-                                ],
-                                stream=default_stream,
+                            # Structural sensitivity checks: stale slot reuse (k - num_slots) and future epoch (k + 1).
+                            _check_slot(
+                                recv_view, stale_mismatch_count, step - num_slots
                             )
-                            verify_slot(
-                                grid=(ws, 1, 1),
-                                block=(WORDS_PER_PEER, 1, 1),
-                                args=[
-                                    recv_view,
-                                    future_mismatch_count,
-                                    step + 1,
-                                    WORDS_PER_PEER,
-                                ],
-                                stream=default_stream,
-                            )
+                            _check_slot(recv_view, future_mismatch_count, step + 1)
                         res.release(stream=default_stream)
-
-                    # Stop the SM saturation kernel only after epoch 4000 finishes on stream 0.
-                    write_u64_flag(
-                        grid=(1, 1, 1),
-                        block=(WORDS_PER_PEER, 1, 1),
-                        args=[stop_flag],
-                        stream=default_stream,
-                    )
+                    _signal_stop()
                 finally:
                     torch.cuda.set_sync_debug_mode(prev_sync_mode)
 
                 torch.cuda.synchronize(dev)
                 dist.barrier(self.process_group, device_ids=[dev])
 
-                observed_sms = sum(
-                    (int(word) & 0xFFFFFFFF).bit_count()
-                    for word in sm_bitmap.cpu().tolist()
-                )
+                observed_sms = _observed_sms()
                 expected_words = ws * WORDS_PER_PEER
                 stale_mismatches = int(stale_mismatch_count.item())
                 future_mismatches = int(future_mismatch_count.item())
@@ -382,71 +373,37 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertEqual(future_mismatches, expected_words)
 
                 # 2. 0-SM bulk Copy Engine (>= 8 MiB/peer) visibility gate under 100% `num_sms`
-                # SM saturation: all `num_slots` zero-copy group_cast epochs must complete and
-                # satisfy their receive barriers on `comm_stream` before `default_stream` clears
-                # `stop_flag`, proving zero SM dependency during compute overlap.
+                # SM saturation: all `num_slots` zero-copy group_cast epochs must complete before
+                # `default_stream` clears `stop_flag`, proving zero SM dependency during overlap.
                 bulk_words_row = torch.arange(
                     BULK_CE_WORDS_PER_PEER, dtype=torch.int64, device=dev
                 )[None, :]
-                bulk_warm_src = (
-                    (((rank + 1) * 10007) ^ (bulk_words_row * 257))
-                    .contiguous()
-                    .view(torch.float64)
-                )
                 bulk_warm_res = symm_buf.group_cast(
-                    inputs=[bulk_warm_src],
+                    inputs=[_make_payload(0, bulk_words_row)],
                     handle=handle,
                     zero_copy=True,
                     async_op=True,
                 )
-                bulk_warm_view = bulk_warm_res.wait_post_process().view(torch.int64)
-                verify_slot(
-                    grid=(ws, 1, 1),
-                    block=(WORDS_PER_PEER, 1, 1),
-                    args=[bulk_warm_view, mismatch_count, 0, BULK_CE_WORDS_PER_PEER],
-                    stream=default_stream,
+                _check_slot(
+                    bulk_warm_res.wait_post_process().view(torch.int64),
+                    mismatch_count,
+                    0,
+                    BULK_CE_WORDS_PER_PEER,
                 )
                 bulk_warm_res.release(stream=default_stream)
                 torch.cuda.synchronize(dev)
                 self.assertEqual(int(mismatch_count.item()), 0)
 
-                ready_ctas.zero_()
-                stop_flag.zero_()
-                sm_bitmap.zero_()
-                timeout_count.zero_()
-                mismatch_count.zero_()
                 bulk_src_steps = [
-                    (
-                        (
-                            (step * 1000003)
-                            ^ ((rank + 1) * 10007)
-                            ^ (bulk_words_row * 257)
-                        )
-                        .contiguous()
-                        .view(torch.float64)
-                    )
+                    _make_payload(step, bulk_words_row)
                     for step in range(1, num_slots + 1)
                 ]
-                torch.cuda.synchronize(dev)
-                dist.barrier(self.process_group, device_ids=[dev])
-
-                sm_saturate_spin(
-                    grid=(num_sms, 1, 1),
-                    block=(512, 1, 1),
-                    args=[ready_ctas, stop_flag, sm_bitmap, timeout_count, 30000],
-                    stream=bg_spin_stream,
-                )
-                wait_ready_ctas(
-                    grid=(1, 1, 1),
-                    block=(WORDS_PER_PEER, 1, 1),
-                    args=[ready_ctas, num_sms, timeout_count, 30000],
-                    stream=default_stream,
-                )
+                _reset_and_barrier()
+                _launch_spin_and_wait(num_sms, bg_spin_stream)
 
                 torch.cuda.set_sync_debug_mode("error")
                 try:
-                    held_bulk_results = []
-                    held_bulk_views = []
+                    held_bulk: list[tuple[Any, torch.Tensor]] = []
                     for step in range(1, num_slots + 1):
                         bulk_res = symm_buf.group_cast(
                             inputs=[bulk_src_steps[step - 1]],
@@ -454,33 +411,16 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
                             zero_copy=True,
                             async_op=True,
                         )
-                        held_bulk_views.append(
-                            bulk_res.wait_post_process().view(torch.int64)
+                        held_bulk.append(
+                            (bulk_res, bulk_res.wait_post_process().view(torch.int64))
                         )
-                        held_bulk_results.append(bulk_res)
 
-                    # `default_stream` reaches `write_u64_flag` only after all `num_slots`
-                    # 0-SM Copy Engine group_cast epochs complete while `num_sms` spin CTAs run.
-                    write_u64_flag(
-                        grid=(1, 1, 1),
-                        block=(WORDS_PER_PEER, 1, 1),
-                        args=[stop_flag],
-                        stream=default_stream,
-                    )
-
+                    _signal_stop()
                     for step, (bulk_res, bulk_recv_view) in enumerate(
-                        zip(held_bulk_results, held_bulk_views), start=1
+                        held_bulk, start=1
                     ):
-                        verify_slot(
-                            grid=(ws, 1, 1),
-                            block=(WORDS_PER_PEER, 1, 1),
-                            args=[
-                                bulk_recv_view,
-                                mismatch_count,
-                                step,
-                                BULK_CE_WORDS_PER_PEER,
-                            ],
-                            stream=default_stream,
+                        _check_slot(
+                            bulk_recv_view, mismatch_count, step, BULK_CE_WORDS_PER_PEER
                         )
                         bulk_res.release(stream=default_stream)
                 finally:
@@ -489,10 +429,7 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
                 torch.cuda.synchronize(dev)
                 dist.barrier(self.process_group, device_ids=[dev])
 
-                bulk_observed_sms = sum(
-                    (int(word) & 0xFFFFFFFF).bit_count()
-                    for word in sm_bitmap.cpu().tolist()
-                )
+                bulk_observed_sms = _observed_sms()
                 self.assertEqual(int(ready_ctas.item()), num_sms)
                 self.assertEqual(bulk_observed_sms, num_sms)
                 self.assertEqual(int(timeout_count.item()), 0)
@@ -512,109 +449,37 @@ class TestGrpCollSymmSignalVisibilityBase(LoopbackTcpStoreMixin, DistTestBase):
         finally:
             ctx.close()
 
-    @skip_if_lt_x_gpu(1)
-    @skip_if_world_size_filtered
     @with_comms
     def test_signal_visibility_and_negative_controls(self) -> None:
         self._run_visibility_and_negative_controls()
 
 
 class TestGrpCollSymmSignalVisibilityWS2(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=2."""
-
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    @skip_if_lt_x_gpu(2)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 2
 
 
 class TestGrpCollSymmSignalVisibilityWS3(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=3."""
-
-    @property
-    def world_size(self) -> int:
-        return 3
-
-    @skip_if_lt_x_gpu(3)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 3
 
 
 class TestGrpCollSymmSignalVisibilityWS4(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=4."""
-
-    @property
-    def world_size(self) -> int:
-        return 4
-
-    @skip_if_lt_x_gpu(4)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 4
 
 
 class TestGrpCollSymmSignalVisibilityWS5(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=5."""
-
-    @property
-    def world_size(self) -> int:
-        return 5
-
-    @skip_if_lt_x_gpu(5)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 5
 
 
 class TestGrpCollSymmSignalVisibilityWS6(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=6."""
-
-    @property
-    def world_size(self) -> int:
-        return 6
-
-    @skip_if_lt_x_gpu(6)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 6
 
 
 class TestGrpCollSymmSignalVisibilityWS7(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=7."""
-
-    @property
-    def world_size(self) -> int:
-        return 7
-
-    @skip_if_lt_x_gpu(7)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 7
 
 
 class TestGrpCollSymmSignalVisibilityWS8(TestGrpCollSymmSignalVisibilityBase):
-    """Signal visibility & default-stream release_slot gate at world_size=8."""
-
-    @property
-    def world_size(self) -> int:
-        return 8
-
-    @skip_if_lt_x_gpu(8)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_signal_visibility_and_negative_controls(self) -> None:
-        self._run_visibility_and_negative_controls()
+    _world_size = 8
 
 
 if __name__ == "__main__":

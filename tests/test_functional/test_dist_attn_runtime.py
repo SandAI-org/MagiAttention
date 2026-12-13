@@ -520,8 +520,9 @@ class TestSymmDirectGradPolicy(unittest.TestCase):
                 "MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "0",
             }
         ):
+            fa4_rt = self._make_runtime()
             self.assertEqual(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True),
+                fa4_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True),
                 torch.bfloat16,
             )
         with switch_env(
@@ -531,11 +532,12 @@ class TestSymmDirectGradPolicy(unittest.TestCase):
                 "MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": "0",
             }
         ):
+            sdpa_rt = self._make_runtime()
             self.assertIsNone(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
+                sdpa_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
             )
             self.assertEqual(
-                rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True),
+                sdpa_rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True),
                 torch.float32,
             )
         with switch_env(
@@ -546,10 +548,10 @@ class TestSymmDirectGradPolicy(unittest.TestCase):
             }
         ):
             self.assertIsNone(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
+                sdpa_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
             )
             self.assertEqual(
-                rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True),
+                sdpa_rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True),
                 torch.float32,
             )
         odd_asym_rt = self._make_runtime(

@@ -19,7 +19,6 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
-from torch.testing._internal.common_distributed import skip_if_lt_x_gpu
 from torch.testing._internal.common_utils import run_tests
 
 from magi_attention.comm.primitive.grpcoll._config import GrpCollConfig
@@ -27,7 +26,7 @@ from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
 from magi_attention.common.enum import GrpCollBufferName
 from magi_attention.testing.dist_common import (
     DistTestBase,
-    skip_if_world_size_filtered,
+    should_run_world_size,
     with_comms,
 )
 from magi_attention.testing.grpcoll_symm_cases import (
@@ -50,9 +49,20 @@ symm: Any = (
 class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
     """Distributed validation of SymmContext, SymmWindow, DeviceStreamPool, EventPool, and driver checks."""
 
+    _world_size: int = 1
+
     @property
     def world_size(self) -> int:
-        return 1
+        return self._world_size
+
+    def setUp(self) -> None:
+        if not should_run_world_size(self.world_size):
+            self.skipTest(f"world_size={self.world_size} filtered out")
+        if not (
+            torch.cuda.is_available() and torch.cuda.device_count() >= self.world_size
+        ):
+            self.skipTest(f"Requires >= {self.world_size} CUDA GPUs")
+        super().setUp()
 
     def _run_context_and_window_suite(self) -> None:
         ws = self.world_size
@@ -72,67 +82,102 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
         group_ranks = dist.get_process_group_ranks(self.process_group)
         self.assertEqual(group_ranks, list(range(ws)))
 
-        with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "1"):
-            with self.assertRaisesRegex(RuntimeError, "CUDA_DEVICE_MAX_CONNECTIONS=1"):
-                symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
-
-        with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "2"):
-            with self.assertRaisesRegex(
-                RuntimeError, r"must exceed active_device_symm_streams \+ 1 \(2\)"
+        for max_conn, err_pat in (
+            ("1", "CUDA_DEVICE_MAX_CONNECTIONS=1"),
+            ("2", r"must exceed active_device_symm_streams \+ 1 \(2\)"),
+            ("0", "CUDA_DEVICE_MAX_CONNECTIONS"),
+        ):
+            with (
+                switch_env("CUDA_DEVICE_MAX_CONNECTIONS", max_conn),
+                self.assertRaisesRegex(RuntimeError, err_pat),
             ):
-                symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
-
-        with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "0"):
-            with self.assertRaisesRegex(RuntimeError, "CUDA_DEVICE_MAX_CONNECTIONS"):
                 symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
 
         with self.assertRaisesRegex(RuntimeError, "non-null NCCL communicator"):
             symm.SymmContext(0, rank, ws, group_ranks, dev)
 
-        cast_plan = symm.compile_group_cast_plan(
-            rank=rank,
-            world_size=ws,
-            input_split_sizes_per_rank=[[4]] * ws,
-            output_split_sizes_per_rank=[[4]] * ws,
-            dst_indices_per_rank=[[[(r + 1) % ws]] for r in range(ws)],
-            src_index_per_rank=[[(r - 1) % ws] for r in range(ws)],
-            input_tb=[128],
-        )
-        reduce_plan = symm.compile_group_reduce_plan(
-            rank=rank,
-            world_size=ws,
-            input_split_sizes_per_rank=[[4]] * ws,
-            output_split_sizes_per_rank=[[4]] * ws,
-            dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
-            src_indices_per_rank=[[[(r - 1) % ws]] for r in range(ws)],
-            input_tb=[128],
-        )
-
-        def _verify_ring_cast(buf: Any, buf_idx: int, tag: int) -> None:
-            src_val = float((rank + 1) * 1000 + buf_idx * 17 + tag)
-            exp_val = float(((rank - 1) % ws + 1) * 1000 + buf_idx * 17 + tag)
-            x = torch.full((4, 32), src_val, dtype=torch.float32, device=dev)
-            recv_outs, _, _, _, done_ev = buf.group_cast(
-                inputs=[x], plan=cast_plan, zero_copy=False, async_op=False
+        def _make_ring_plans(
+            l_rank: int, l_ws: int, input_tb: tuple[int, ...] = (128,)
+        ) -> tuple[Any, Any]:
+            tb, splits = list(input_tb), [[4]] * l_ws
+            nxt = [(r + 1) % l_ws for r in range(l_ws)]
+            prv = [(r - 1) % l_ws for r in range(l_ws)]
+            c_plan = symm.compile_group_cast_plan(
+                l_rank,
+                l_ws,
+                splits,
+                splits,
+                [[[d]] for d in nxt],
+                [[s] for s in prv],
+                tb,
             )
-            done_ev.release()
-            expected = torch.full((4, 32), exp_val, dtype=torch.float32, device=dev)
-            self.assertTrue(torch.equal(recv_outs[0], expected))
+            r_plan = symm.compile_group_reduce_plan(
+                l_rank,
+                l_ws,
+                splits,
+                splits,
+                [[d] for d in nxt],
+                [[[s]] for s in prv],
+                tb,
+            )
+            return c_plan, r_plan
 
-        def _verify_ring_reduce(buf: Any, buf_idx: int, tag: int) -> None:
-            src_val = float((rank + 1) * 2000 + buf_idx * 19 + tag)
-            exp_val = float(((rank - 1) % ws + 1) * 2000 + buf_idx * 19 + tag)
-            x = torch.full((4, 32), src_val, dtype=torch.float32, device=dev)
-            red_outs, _, done_ev = buf.group_reduce(
-                inputs=[x],
-                plan=reduce_plan,
+        cast_plan, reduce_plan = _make_ring_plans(rank, ws)
+
+        def _full_cell(val: float) -> torch.Tensor:
+            return torch.full((4, 32), val, dtype=torch.float32, device=dev)
+
+        def _verify_ring_cast(
+            buf: Any,
+            buf_idx: int,
+            tag: int,
+            l_rank: int = rank,
+            l_ws: int = ws,
+            plan: Any = cast_plan,
+        ) -> None:
+            src_v = float((l_rank + 1) * 1000 + buf_idx * 17 + tag)
+            exp_v = float((((l_rank - 1) % l_ws) + 1) * 1000 + buf_idx * 17 + tag)
+            outs, _, _, _, ev = buf.group_cast(
+                [_full_cell(src_v)], plan, zero_copy=False, async_op=False
+            )
+            ev.release()
+            self.assertTrue(torch.equal(outs[0], _full_cell(exp_v)))
+
+        def _verify_ring_reduce(
+            buf: Any,
+            buf_idx: int,
+            tag: int,
+            l_rank: int = rank,
+            l_ws: int = ws,
+            plan: Any = reduce_plan,
+        ) -> None:
+            src_v = float((l_rank + 1) * 2000 + buf_idx * 19 + tag)
+            exp_v = float((((l_rank - 1) % l_ws) + 1) * 2000 + buf_idx * 19 + tag)
+            outs, _, ev = buf.group_reduce(
+                [_full_cell(src_v)],
+                plan,
                 reduce_op="sum",
                 acc_reduce=False,
                 async_op=False,
             )
-            done_ev.release()
-            expected = torch.full((4, 32), exp_val, dtype=torch.float32, device=dev)
-            self.assertTrue(torch.equal(red_outs[0], expected))
+            ev.release()
+            self.assertTrue(torch.equal(outs[0], _full_cell(exp_v)))
+
+        def _verify_group_ring(
+            buf: Any,
+            local_rank: int,
+            local_ws: int,
+            c_plan: Any,
+            r_plan: Any,
+            tag: int,
+        ) -> None:
+            _verify_ring_cast(buf, 3, tag, local_rank, local_ws, c_plan)
+            _verify_ring_reduce(buf, 4, tag, local_rank, local_ws, r_plan)
+
+        def _destroy_pgs(*pgs: Any) -> None:
+            for pg in pgs:
+                if pg is not None and pg is not dist.GroupMember.NON_GROUP_MEMBER:
+                    dist.destroy_process_group(pg)
 
         # 2. Construct primary SymmContext, exercise SymmBuffer.ensure_capacity overflow/no-op/growth,
         # and verify DeviceStreamPool headroom plus 32-slot high-priority stream pool wrap-around.
@@ -144,10 +189,8 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             self.assertEqual(ctx.group_size, ws)
 
             bufs = [
-                symm.SymmBuffer(ctx, 0, symm.kMaxSlots),
-                symm.SymmBuffer(ctx, 1, 2),
-                symm.SymmBuffer(ctx, 2, symm.kMaxSlots),
-                symm.SymmBuffer(ctx, 3, 2),
+                symm.SymmBuffer(ctx, b, symm.kMaxSlots if b % 2 == 0 else 2)
+                for b in range(4)
             ]
             try:
                 with self.assertRaisesRegex(RuntimeError, "min_slot_bytes overflows"):
@@ -155,9 +198,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 init_win = bufs[0].ensure_capacity(64 * 1024)
                 self.assertGreaterEqual(init_win, 2 * 1024 * 1024)
                 self.assertGreaterEqual(bufs[0].slot_stride_bytes, 64 * 1024)
-                # Smaller request is a monotonic no-op returning the same window size.
                 self.assertEqual(bufs[0].ensure_capacity(16 * 1024), init_win)
-                # Larger request grows the window and increases slot_stride_bytes.
                 grown_win = bufs[0].ensure_capacity(1024 * 1024)
                 self.assertGreater(grown_win, init_win)
                 self.assertGreaterEqual(bufs[0].slot_stride_bytes, 1024 * 1024)
@@ -166,14 +207,15 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 for b in range(3):
                     _verify_ring_cast(bufs[b], b, tag=1)
 
-                # Allocating the 4th comm stream would make active_streams == 4, requiring
-                # CUDA_DEVICE_MAX_CONNECTIONS > 5 (rejected at 5).
-                with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "5"):
-                    with self.assertRaisesRegex(
+                # Allocating the 4th comm stream requires CUDA_DEVICE_MAX_CONNECTIONS > 5.
+                with (
+                    switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "5"),
+                    self.assertRaisesRegex(
                         RuntimeError,
                         r"must exceed active_device_symm_streams \+ 1 \(5\)",
-                    ):
-                        bufs[3].upload_plan_descriptors(cast_plan)
+                    ),
+                ):
+                    bufs[3].upload_plan_descriptors(cast_plan)
 
                 # Exhaust 31 entries of PyTorch's 32-entry high-priority stream pool before
                 # acquiring comm_stream(3) and reduce_stream() (active_streams == 5).
@@ -185,67 +227,51 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 _verify_ring_cast(bufs[3], 3, tag=1)
                 _verify_ring_reduce(bufs[3], 3, tag=2)
 
-                # Regression check: back-to-back user symmetric window allocations (potentially
-                # contiguous in virtual address space) both resolve cleanly for 2-group direct
-                # symmetric-output group_reduce, and explicit input_ready_event fences cross-stream producers.
+                # Regression check: back-to-back user symmetric window allocations resolve
+                # cleanly for 2-group direct symmetric-output group_reduce.
                 adj_t0 = ctx.allocate_symm_tensor([4, 32], torch.float32)
                 adj_t1 = ctx.allocate_symm_tensor([4, 32], torch.float32)
                 adj_t0.fill_(10.0)
                 adj_t1.fill_(20.0)
-                reduce_2g_plan = symm.compile_group_reduce_plan(
-                    rank=rank,
-                    world_size=ws,
-                    input_split_sizes_per_rank=[[4]] * ws,
-                    output_split_sizes_per_rank=[[4]] * ws,
-                    dst_index_per_rank=[[(r + 1) % ws] for r in range(ws)],
-                    src_indices_per_rank=[[[(r - 1) % ws]] for r in range(ws)],
-                    input_tb=[128, 128],
-                )
-                in_g0 = torch.full(
-                    (4, 32), float(rank + 1), dtype=torch.float32, device=dev
-                )
-                in_g1 = torch.full(
-                    (4, 32), float((rank + 1) * 3), dtype=torch.float32, device=dev
-                )
-                bufs[3].group_reduce(
-                    inputs=[in_g0, in_g1],
-                    plan=reduce_2g_plan,
-                    outputs=[adj_t0, adj_t1],
-                    reduce_op="sum",
-                    acc_reduce=True,
-                    async_op=False,
-                )[2].release()
+                _, reduce_2g_plan = _make_ring_plans(rank, ws, input_tb=(128, 128))
+                in_g0 = _full_cell(float(rank + 1))
+                in_g1 = _full_cell(float((rank + 1) * 3))
                 prev_rank_1 = float(((rank - 1) % ws) + 1)
-                self.assertTrue(
-                    torch.equal(
-                        adj_t0,
-                        torch.full(
-                            (4, 32), 10.0 + prev_rank_1, dtype=torch.float32, device=dev
-                        ),
+
+                def _assert_2g_acc(out0: torch.Tensor, out1: torch.Tensor) -> None:
+                    self.assertTrue(torch.equal(out0, _full_cell(10.0 + prev_rank_1)))
+                    self.assertTrue(
+                        torch.equal(out1, _full_cell(20.0 + prev_rank_1 * 3.0))
                     )
-                )
-                self.assertTrue(
-                    torch.equal(
-                        adj_t1,
-                        torch.full(
-                            (4, 32),
-                            20.0 + prev_rank_1 * 3.0,
-                            dtype=torch.float32,
-                            device=dev,
-                        ),
-                    )
-                )
+
+                def _run_2g_reduce(
+                    outs: list[torch.Tensor],
+                    async_op: bool = True,
+                    defer: bool = False,
+                ) -> Any:
+                    return bufs[3].group_reduce(
+                        inputs=[in_g0, in_g1],
+                        plan=reduce_2g_plan,
+                        outputs=outs,
+                        reduce_op="sum",
+                        acc_reduce=True,
+                        async_op=async_op,
+                        defer_epilogue=defer,
+                    )[2]
+
+                _run_2g_reduce([adj_t0, adj_t1], async_op=False).release()
+                _assert_2g_acc(adj_t0, adj_t1)
                 ctx.clear_symm_tensors()
 
                 # Verify monotonic per-buffer direct_out_windows_ pool lifecycle:
                 # validation, initial allocation, zero-sync smaller reuse, monotonic growth,
                 # deferred-reduce draining on growth, and 1-hop group_reduce into sliced views.
-                with self.assertRaisesRegex(
-                    RuntimeError, "ensure_direct_output_pool|min_bytes"
+                for bad_bytes, pat in (
+                    (0, "ensure_direct_output_pool|min_bytes"),
+                    ((1 << 64) - 100, "min_bytes overflows"),
                 ):
-                    bufs[3].ensure_direct_output_pool(0)
-                with self.assertRaisesRegex(RuntimeError, "min_bytes overflows"):
-                    bufs[3].ensure_direct_output_pool((1 << 64) - 100)
+                    with self.assertRaisesRegex(RuntimeError, pat):
+                        bufs[3].ensure_direct_output_pool(bad_bytes)
 
                 pool_init = bufs[3].ensure_direct_output_pool(64 * 1024)
                 self.assertEqual(pool_init.dtype, torch.uint8)
@@ -266,72 +292,29 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertGreater(pool_grown.numel(), pool_init.numel())
                 self.assertEqual(pool_grown.data_ptr() % 4096, 0)
 
-                # Slice two 256B-aligned regions from the direct-output pool and run
-                # 1-hop direct-output 2-group group_reduce (both async non-deferred and deferred).
+                # Slice two 256B-aligned regions and run 1-hop 2-group group_reduce (non-deferred & deferred).
                 g0_bytes = 4 * 32 * 4
-                g1_off = 512
                 view_g0 = pool_grown[:g0_bytes].view(torch.float32).view(4, 32)
                 view_g1 = (
-                    pool_grown[g1_off : g1_off + g0_bytes]
-                    .view(torch.float32)
-                    .view(4, 32)
+                    pool_grown[512 : 512 + g0_bytes].view(torch.float32).view(4, 32)
                 )
                 for use_defer in (False, True):
                     view_g0.fill_(10.0)
                     view_g1.fill_(20.0)
-                    _, _, dir_done = bufs[3].group_reduce(
-                        inputs=[in_g0, in_g1],
-                        plan=reduce_2g_plan,
-                        outputs=[view_g0, view_g1],
-                        reduce_op="sum",
-                        acc_reduce=True,
-                        async_op=True,
-                        defer_epilogue=use_defer,
-                    )
+                    dir_done = _run_2g_reduce([view_g0, view_g1], defer=use_defer)
                     dir_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
                     dir_done.release()
-                    self.assertTrue(
-                        torch.equal(
-                            view_g0,
-                            torch.full(
-                                (4, 32),
-                                10.0 + prev_rank_1,
-                                dtype=torch.float32,
-                                device=dev,
-                            ),
-                        )
-                    )
-                    self.assertTrue(
-                        torch.equal(
-                            view_g1,
-                            torch.full(
-                                (4, 32),
-                                20.0 + prev_rank_1 * 3.0,
-                                dtype=torch.float32,
-                                device=dev,
-                            ),
-                        )
-                    )
+                    _assert_2g_acc(view_g0, view_g1)
 
-                # Growing the direct-output pool while a deferred reduce is still pending
-                # must flush all deferred reduces cleanly before reallocating.
+                # Growing direct-output pool while a deferred reduce is pending must flush cleanly.
                 view_g0.fill_(1.0)
                 view_g1.fill_(2.0)
-                _, _, pending_done = bufs[3].group_reduce(
-                    inputs=[in_g0, in_g1],
-                    plan=reduce_2g_plan,
-                    outputs=[view_g0, view_g1],
-                    reduce_op="sum",
-                    acc_reduce=True,
-                    async_op=True,
-                    defer_epilogue=True,
-                )
+                pending_done = _run_2g_reduce([view_g0, view_g1], defer=True)
                 pool_grown2 = bufs[3].ensure_direct_output_pool(2 * 1024 * 1024)
                 self.assertGreater(pool_grown2.numel(), pool_grown.numel())
                 pending_done.release()
 
-                # Growing a buffer's direct-output pool while a zero-copy slot lease is
-                # active on that same buf_idx must fail fast.
+                # Growing direct-output pool while a zero-copy slot lease is active on that buf_idx fails fast.
                 _, _, zc_slot, zc_epoch, zc_done = bufs[0].group_cast(
                     inputs=[in_g0], plan=cast_plan, zero_copy=True, async_op=False
                 )
@@ -346,6 +329,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         int(torch.cuda.current_stream(dev).cuda_stream),
                     )
 
+                # Verify explicit input_ready_event fences cross-stream producers.
                 prod_stream = torch.cuda.Stream(device=dev)
                 ev_in = torch.cuda.Event()
                 staged_in = torch.zeros((4, 32), dtype=torch.float32, device=dev)
@@ -362,13 +346,10 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 )
                 ev_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
                 ev_done.release()
-                exp_ev_val = float((((rank - 1) % ws) + 1) * 77)
                 self.assertTrue(
                     torch.equal(
                         ev_cast_outs[0],
-                        torch.full(
-                            (4, 32), exp_ev_val, dtype=torch.float32, device=dev
-                        ),
+                        _full_cell(float((((rank - 1) % ws) + 1) * 77)),
                     )
                 )
 
@@ -378,19 +359,20 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 for buf in bufs:
                     buf.destroy()
 
-            # 3. Verify a second ProcessGroup (configured with nonblocking NCCL config.blocking=0)
-            # having identical global rank membership succeeds under headroom > 6 and runs
-            # collectives on all 4 buffers while the 31 external high-priority streams remain live.
+            # 3. Verify a second ProcessGroup (nonblocking NCCL config.blocking=0) with identical
+            # global rank membership succeeds under headroom > 6 across all 4 buffers.
             nb_opts = dist.ProcessGroupNCCL.Options()
             nb_opts.config.blocking = 0
             dup_pg = dist.new_group(ranks=list(range(ws)), pg_options=nb_opts)
             assert dup_pg is not None
             dup_comm_ptr = extract_nccl_comm_ptr(dup_pg)
-            with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "6"):
-                with self.assertRaisesRegex(
+            with (
+                switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "6"),
+                self.assertRaisesRegex(
                     RuntimeError, r"must exceed active_device_symm_streams \+ 1 \(6\)"
-                ):
-                    symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
+                ),
+            ):
+                symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
             with switch_env("CUDA_DEVICE_MAX_CONNECTIONS", "7"):
                 ctx_dup = symm.SymmContext(dup_comm_ptr, rank, ws, group_ranks, dev)
             try:
@@ -414,77 +396,30 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             dist.destroy_process_group(dup_pg)
 
             # 4. Verify multiple heterogeneous intra-node ProcessGroups coexist simultaneously on
-            # the same physical GPU while sharing DeviceStreamPool (at most 5 streams total):
-            # single-rank [0], reversed-rank [ws-1..0], disjoint halves, and strided even/odd.
+            # the same physical GPU while sharing DeviceStreamPool: single-rank [0],
+            # reversed-rank [ws-1..0], disjoint halves, and strided even/odd.
             if ws >= 2:
 
-                def _make_ring_plans(local_rank: int, local_ws: int) -> tuple[Any, Any]:
-                    c_plan = symm.compile_group_cast_plan(
-                        rank=local_rank,
-                        world_size=local_ws,
-                        input_split_sizes_per_rank=[[4]] * local_ws,
-                        output_split_sizes_per_rank=[[4]] * local_ws,
-                        dst_indices_per_rank=[
-                            [[(r + 1) % local_ws]] for r in range(local_ws)
-                        ],
-                        src_index_per_rank=[
-                            [(r - 1) % local_ws] for r in range(local_ws)
-                        ],
-                        input_tb=[128],
+                def _open_pg_symm(
+                    pg: dist.ProcessGroup, buf_idx: int, num_slots: int
+                ) -> tuple[Any, Any, Any, Any]:
+                    g_ranks = dist.get_process_group_ranks(pg)
+                    l_rank, l_ws = pg.rank(), pg.size()
+                    s_ctx = symm.SymmContext(
+                        extract_nccl_comm_ptr(pg), l_rank, l_ws, g_ranks, dev
                     )
-                    r_plan = symm.compile_group_reduce_plan(
-                        rank=local_rank,
-                        world_size=local_ws,
-                        input_split_sizes_per_rank=[[4]] * local_ws,
-                        output_split_sizes_per_rank=[[4]] * local_ws,
-                        dst_index_per_rank=[
-                            [(r + 1) % local_ws] for r in range(local_ws)
-                        ],
-                        src_indices_per_rank=[
-                            [[(r - 1) % local_ws]] for r in range(local_ws)
-                        ],
-                        input_tb=[128],
-                    )
-                    return c_plan, r_plan
+                    s_buf = symm.SymmBuffer(s_ctx, buf_idx, num_slots)
+                    c_p, r_p = _make_ring_plans(l_rank, l_ws)
+                    return s_ctx, s_buf, c_p, r_p
 
-                def _verify_group_ring(
-                    buf: Any,
-                    local_rank: int,
-                    local_ws: int,
-                    c_plan: Any,
-                    r_plan: Any,
-                    tag: int,
+                def _verify_mgr_ring(
+                    pg: dist.ProcessGroup, buf_name: GrpCollBufferName, tag: int
                 ) -> None:
-                    c_src = float((local_rank + 1) * 3000 + tag)
-                    c_exp = float((((local_rank - 1) % local_ws) + 1) * 3000 + tag)
-                    x_c = torch.full((4, 32), c_src, dtype=torch.float32, device=dev)
-                    c_outs, _, _, _, c_ev = buf.group_cast(
-                        inputs=[x_c], plan=c_plan, zero_copy=False, async_op=False
-                    )
-                    c_ev.release()
-                    self.assertTrue(
-                        torch.equal(
-                            c_outs[0],
-                            torch.full((4, 32), c_exp, dtype=torch.float32, device=dev),
-                        )
-                    )
-
-                    r_src = float((local_rank + 1) * 4000 + tag)
-                    r_exp = float((((local_rank - 1) % local_ws) + 1) * 4000 + tag)
-                    x_r = torch.full((4, 32), r_src, dtype=torch.float32, device=dev)
-                    r_outs, _, r_ev = buf.group_reduce(
-                        inputs=[x_r],
-                        plan=r_plan,
-                        reduce_op="sum",
-                        acc_reduce=False,
-                        async_op=False,
-                    )
-                    r_ev.release()
-                    self.assertTrue(
-                        torch.equal(
-                            r_outs[0],
-                            torch.full((4, 32), r_exp, dtype=torch.float32, device=dev),
-                        )
+                    mgr_buf = grpcoll_buffer_mgr.get_symm_buffer(pg, buf_name)
+                    l_rank, l_ws = pg.rank(), pg.size()
+                    c_p, r_p = _make_ring_plans(l_rank, l_ws)
+                    _verify_group_ring(
+                        mgr_buf.native_buffer, l_rank, l_ws, c_p, r_p, tag=tag
                     )
 
                 primary_buf = symm.SymmBuffer(ctx, 0, symm.kMaxSlots)
@@ -498,12 +433,8 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                     try:
                         if rank == 0:
                             assert sub_pg is not None
-                            sub_ctx = symm.SymmContext(
-                                extract_nccl_comm_ptr(sub_pg), 0, 1, [0], dev
-                            )
+                            sub_ctx, sub_buf, c1, r1 = _open_pg_symm(sub_pg, 0, 2)
                             self.assertEqual(sub_ctx.group_size, 1)
-                            sub_buf = symm.SymmBuffer(sub_ctx, 0, 2)
-                            c1, r1 = _make_ring_plans(0, 1)
                             _verify_group_ring(sub_buf, 0, 1, c1, r1, tag=1)
 
                         _verify_ring_cast(primary_buf, 0, tag=21)
@@ -518,19 +449,14 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         if sub_ctx is not None:
                             sub_ctx.close()
                         dist.barrier(self.process_group, device_ids=[dev])
-                        if (
-                            sub_pg is not None
-                            and sub_pg is not dist.GroupMember.NON_GROUP_MEMBER
-                        ):
-                            dist.destroy_process_group(sub_pg)
+                        _destroy_pgs(sub_pg)
 
                     # 4b. Reversed-rank group [ws-1..0] plus disjoint halves and strided even/odd
                     # subgroups (ws >= 4) coexisting simultaneously with primary ctx [0..ws-1].
                     rev_ranks = list(reversed(range(ws)))
                     rev_pg = dist.new_group(ranks=rev_ranks, sort_ranks=False)
                     assert rev_pg is not None
-                    rev_group_ranks = dist.get_process_group_ranks(rev_pg)
-                    self.assertEqual(rev_group_ranks, rev_ranks)
+                    self.assertEqual(dist.get_process_group_ranks(rev_pg), rev_ranks)
 
                     half_pgs: list[Any] = []
                     stride_pgs: list[Any] = []
@@ -538,116 +464,57 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                     my_stride_pg: Any = None
                     if ws >= 4:
                         mid = ws // 2
-                        left_ranks = list(range(0, mid))
-                        right_ranks = list(range(mid, ws))
-                        left_pg = dist.new_group(ranks=left_ranks)
-                        right_pg = dist.new_group(ranks=right_ranks)
-                        half_pgs = [left_pg, right_pg]
-                        my_half_pg = left_pg if rank < mid else right_pg
+                        half_pgs = [
+                            dist.new_group(ranks=list(range(0, mid))),
+                            dist.new_group(ranks=list(range(mid, ws))),
+                        ]
+                        my_half_pg = half_pgs[0 if rank < mid else 1]
+                        stride_pgs = [
+                            dist.new_group(ranks=list(range(0, ws, 2))),
+                            dist.new_group(ranks=list(range(1, ws, 2))),
+                        ]
+                        my_stride_pg = stride_pgs[rank % 2]
 
-                        even_ranks = list(range(0, ws, 2))
-                        odd_ranks = list(range(1, ws, 2))
-                        even_pg = dist.new_group(ranks=even_ranks)
-                        odd_pg = dist.new_group(ranks=odd_ranks)
-                        stride_pgs = [even_pg, odd_pg]
-                        my_stride_pg = even_pg if rank % 2 == 0 else odd_pg
-
-                    rev_ctx: Any = None
-                    rev_buf: Any = None
-                    half_ctx: Any = None
-                    half_buf: Any = None
-                    stride_ctx: Any = None
-                    stride_buf: Any = None
+                    opened: list[tuple[Any, Any]] = []
                     try:
-                        rev_rank = rev_pg.rank()
-                        rev_ctx = symm.SymmContext(
-                            extract_nccl_comm_ptr(rev_pg),
-                            rev_rank,
-                            ws,
-                            rev_group_ranks,
-                            dev,
-                        )
-                        rev_buf = symm.SymmBuffer(rev_ctx, 1, 4)
-                        rev_c_plan, rev_r_plan = _make_ring_plans(rev_rank, ws)
-
+                        rev_ctx, rev_buf, rev_c, rev_r = _open_pg_symm(rev_pg, 1, 4)
+                        opened.append((rev_ctx, rev_buf))
                         if ws >= 4:
                             assert my_half_pg is not None and my_stride_pg is not None
-                            h_ranks = dist.get_process_group_ranks(my_half_pg)
-                            h_rank = my_half_pg.rank()
-                            h_ws = my_half_pg.size()
-                            half_ctx = symm.SymmContext(
-                                extract_nccl_comm_ptr(my_half_pg),
-                                h_rank,
-                                h_ws,
-                                h_ranks,
-                                dev,
+                            half_ctx, half_buf, half_c, half_r = _open_pg_symm(
+                                my_half_pg, 2, 2
                             )
-                            half_buf = symm.SymmBuffer(half_ctx, 2, 2)
-                            half_c_plan, half_r_plan = _make_ring_plans(h_rank, h_ws)
+                            opened.append((half_ctx, half_buf))
+                            stride_ctx, stride_buf, stride_c, stride_r = _open_pg_symm(
+                                my_stride_pg, 3, 2
+                            )
+                            opened.append((stride_ctx, stride_buf))
 
-                            s_ranks = dist.get_process_group_ranks(my_stride_pg)
-                            s_rank = my_stride_pg.rank()
-                            s_ws = my_stride_pg.size()
-                            stride_ctx = symm.SymmContext(
-                                extract_nccl_comm_ptr(my_stride_pg),
-                                s_rank,
-                                s_ws,
-                                s_ranks,
-                                dev,
-                            )
-                            stride_buf = symm.SymmBuffer(stride_ctx, 3, 2)
-                            stride_c_plan, stride_r_plan = _make_ring_plans(
-                                s_rank, s_ws
-                            )
-
-                        # Interleave operations across all open heterogeneous contexts.
                         _verify_ring_cast(primary_buf, 0, tag=31)
-                        _verify_group_ring(
-                            rev_buf, rev_rank, ws, rev_c_plan, rev_r_plan, tag=41
-                        )
+                        _verify_group_ring(rev_buf, rev_pg.rank(), ws, rev_c, rev_r, 41)
                         if ws >= 4:
-                            _verify_group_ring(
-                                half_buf,
-                                my_half_pg.rank(),
-                                my_half_pg.size(),
-                                half_c_plan,
-                                half_r_plan,
-                                tag=51,
-                            )
-                            _verify_group_ring(
-                                stride_buf,
-                                my_stride_pg.rank(),
-                                my_stride_pg.size(),
-                                stride_c_plan,
-                                stride_r_plan,
-                                tag=61,
-                            )
+                            for pg_i, buf_i, c_i, r_i, t_i in (
+                                (my_half_pg, half_buf, half_c, half_r, 51),
+                                (my_stride_pg, stride_buf, stride_c, stride_r, 61),
+                            ):
+                                _verify_group_ring(
+                                    buf_i, pg_i.rank(), pg_i.size(), c_i, r_i, t_i
+                                )
                         _verify_ring_reduce(primary_buf, 0, tag=32)
-                        _verify_group_ring(
-                            rev_buf, rev_rank, ws, rev_c_plan, rev_r_plan, tag=42
-                        )
+                        _verify_group_ring(rev_buf, rev_pg.rank(), ws, rev_c, rev_r, 42)
                         torch.cuda.synchronize(dev)
                         dist.barrier(self.process_group, device_ids=[dev])
                     finally:
-                        if stride_buf is not None:
-                            stride_buf.destroy()
-                        if half_buf is not None:
-                            half_buf.destroy()
-                        if rev_buf is not None:
-                            rev_buf.destroy()
-                        if stride_ctx is not None:
-                            stride_ctx.close()
-                        if half_ctx is not None:
-                            half_ctx.close()
-                        if rev_ctx is not None:
-                            rev_ctx.close()
+                        for s_ctx, s_buf in reversed(opened):
+                            s_buf.destroy()
+                        for s_ctx, _ in reversed(opened):
+                            s_ctx.close()
 
                     # Verify primary ctx remains healthy after heterogeneous contexts close.
                     _verify_ring_cast(primary_buf, 0, tag=33)
                     _verify_ring_reduce(primary_buf, 0, tag=34)
 
-                    # 4c. Verify grpcoll_buffer_mgr also manages heterogeneous ProcessGroups
-                    # concurrently while primary ctx remains open.
+                    # 4c. Verify grpcoll_buffer_mgr manages heterogeneous ProcessGroups concurrently.
                     with switch_env("MAGI_ATTENTION_NATIVE_GRPCOLL", "symm"):
                         grpcoll_buffer_mgr.initialize(
                             rev_pg, GrpCollConfig(symm_num_slots=2)
@@ -658,38 +525,17 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                                 my_half_pg, GrpCollConfig(symm_num_slots=4)
                             )
                         try:
-                            mgr_rev_buf = grpcoll_buffer_mgr.get_symm_buffer(
-                                rev_pg, GrpCollBufferName.GroupCastDefault
+                            _verify_mgr_ring(
+                                rev_pg, GrpCollBufferName.GroupCastDefault, tag=71
                             )
-                            mgr_rev_red_buf = grpcoll_buffer_mgr.get_symm_buffer(
-                                rev_pg, GrpCollBufferName.GroupReduceDefault
-                            )
-                            _verify_group_ring(
-                                mgr_rev_buf.native_buffer,
-                                rev_pg.rank(),
-                                ws,
-                                *_make_ring_plans(rev_pg.rank(), ws),
-                                tag=71,
-                            )
-                            _verify_group_ring(
-                                mgr_rev_red_buf.native_buffer,
-                                rev_pg.rank(),
-                                ws,
-                                *_make_ring_plans(rev_pg.rank(), ws),
-                                tag=72,
+                            _verify_mgr_ring(
+                                rev_pg, GrpCollBufferName.GroupReduceDefault, tag=72
                             )
                             if ws >= 4:
                                 assert my_half_pg is not None
-                                mgr_half_buf = grpcoll_buffer_mgr.get_symm_buffer(
-                                    my_half_pg, GrpCollBufferName.GroupCastDefault
-                                )
-                                _verify_group_ring(
-                                    mgr_half_buf.native_buffer,
-                                    my_half_pg.rank(),
-                                    my_half_pg.size(),
-                                    *_make_ring_plans(
-                                        my_half_pg.rank(), my_half_pg.size()
-                                    ),
+                                _verify_mgr_ring(
+                                    my_half_pg,
+                                    GrpCollBufferName.GroupCastDefault,
                                     tag=81,
                                 )
                             _verify_ring_cast(primary_buf, 0, tag=35)
@@ -702,12 +548,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                             grpcoll_buffer_mgr.release_group(rev_pg)
 
                     dist.barrier(self.process_group, device_ids=[dev])
-                    for pg in (*stride_pgs, *half_pgs, rev_pg):
-                        if (
-                            pg is not None
-                            and pg is not dist.GroupMember.NON_GROUP_MEMBER
-                        ):
-                            dist.destroy_process_group(pg)
+                    _destroy_pgs(*stride_pgs, *half_pgs, rev_pg)
                 finally:
                     primary_buf.destroy()
         finally:
@@ -728,11 +569,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertEqual(rebind_ctx.group_size, 1)
                 rebind_ctx.close()
             dist.barrier(self.process_group, device_ids=[dev])
-            if (
-                rebind_pg is not None
-                and rebind_pg is not dist.GroupMember.NON_GROUP_MEMBER
-            ):
-                dist.destroy_process_group(rebind_pg)
+            _destroy_pgs(rebind_pg)
 
         # 6. Verify GrpCollConfig.symm_num_slots propagates through grpcoll_buffer_mgr into
         # SymmGrpCollBuffer and drives slot wrap-around on the underlying SymmBuffer.
@@ -750,19 +587,11 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertEqual(cast_buf.num_slots, 2)
                 self.assertEqual(reduce_buf.num_slots, 2)
                 self.assertEqual(
-                    grpcoll_buffer_mgr.get_config(self.process_group).symm_num_slots,
-                    2,
+                    grpcoll_buffer_mgr.get_config(self.process_group).symm_num_slots, 2
                 )
 
-                x_slot = torch.full(
-                    (4, 32), float(rank + 1), dtype=torch.float32, device=dev
-                )
-                exp_slot = torch.full(
-                    (4, 32),
-                    float(((rank - 1) % ws) + 1),
-                    dtype=torch.float32,
-                    device=dev,
-                )
+                x_slot = _full_cell(float(rank + 1))
+                exp_slot = _full_cell(float(((rank - 1) % ws) + 1))
                 observed_slots: list[int] = []
                 stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
                 for _ in range(3):
@@ -773,10 +602,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         epoch,
                         done_ev,
                     ) = cast_buf.native_buffer.group_cast(
-                        inputs=[x_slot],
-                        plan=cast_plan,
-                        zero_copy=True,
-                        async_op=False,
+                        inputs=[x_slot], plan=cast_plan, zero_copy=True, async_op=False
                     )
                     done_ev.release()
                     self.assertTrue(torch.equal(recv_outs[0], exp_slot))
@@ -825,109 +651,37 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 flush=True,
             )
 
-    @skip_if_lt_x_gpu(1)
-    @skip_if_world_size_filtered
     @with_comms
     def test_symm_context_and_windows(self) -> None:
         self._run_context_and_window_suite()
 
 
 class TestGrpCollSymmContextWS2(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=2."""
-
-    @property
-    def world_size(self) -> int:
-        return 2
-
-    @skip_if_lt_x_gpu(2)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 2
 
 
 class TestGrpCollSymmContextWS3(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=3."""
-
-    @property
-    def world_size(self) -> int:
-        return 3
-
-    @skip_if_lt_x_gpu(3)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 3
 
 
 class TestGrpCollSymmContextWS4(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=4."""
-
-    @property
-    def world_size(self) -> int:
-        return 4
-
-    @skip_if_lt_x_gpu(4)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 4
 
 
 class TestGrpCollSymmContextWS5(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=5."""
-
-    @property
-    def world_size(self) -> int:
-        return 5
-
-    @skip_if_lt_x_gpu(5)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 5
 
 
 class TestGrpCollSymmContextWS6(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=6."""
-
-    @property
-    def world_size(self) -> int:
-        return 6
-
-    @skip_if_lt_x_gpu(6)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 6
 
 
 class TestGrpCollSymmContextWS7(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=7."""
-
-    @property
-    def world_size(self) -> int:
-        return 7
-
-    @skip_if_lt_x_gpu(7)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 7
 
 
 class TestGrpCollSymmContextWS8(TestGrpCollSymmContextBase):
-    """SymmContext distributed test suite at world_size=8."""
-
-    @property
-    def world_size(self) -> int:
-        return 8
-
-    @skip_if_lt_x_gpu(8)
-    @skip_if_world_size_filtered
-    @with_comms
-    def test_symm_context_and_windows(self) -> None:
-        self._run_context_and_window_suite()
+    _world_size = 8
 
 
 if __name__ == "__main__":
