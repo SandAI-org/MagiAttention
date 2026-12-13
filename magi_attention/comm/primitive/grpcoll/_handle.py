@@ -338,24 +338,72 @@ class GrpCollSymmHandle(GrpCollHandle):
         """Maximum local input token count across all ranks in the handle."""
         return max(self._cast_in_tokens_per_rank)
 
+    def _has_valid_table_lengths(self, rank: int, world_size: int) -> bool:
+        return (
+            0 <= rank < world_size
+            and len(self._route_snapshot[0]) == world_size
+            and len(self.input_split_sizes_per_rank) == world_size
+            and len(self.output_split_sizes_per_rank) == world_size
+            and len(self.dst_indices_per_rank) == world_size
+            and len(self.src_index_per_rank) == world_size
+        )
+
     def _public_lists_have_expected_shape(self, rank: int, world_size: int) -> bool:
-        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
-        if (
-            rank < 0
-            or rank >= world_size
-            or len(in_snap) != world_size
-            or len(self.input_split_sizes_per_rank) != world_size
-            or len(self.output_split_sizes_per_rank) != world_size
-            or len(self.dst_indices_per_rank) != world_size
-            or len(self.src_index_per_rank) != world_size
-        ):
+        if not self._has_valid_table_lengths(rank, world_size):
             return False
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
         return (
             len(self.input_split_sizes_per_rank[rank]) == len(in_snap[rank])
             and len(self.output_split_sizes_per_rank[rank]) == len(out_snap[rank])
             and len(self.dst_indices_per_rank[rank]) == len(dst_snap[rank])
             and len(self.src_index_per_rank[rank]) == len(src_snap[rank])
         )
+
+    def _check_cached_contract(
+        self,
+        slot_key: str,
+        rank: int,
+        world_size: int,
+        expected_cast_in_tokens: int | None,
+        num_cast_in_splits: int,
+        num_cast_dst_indices: int,
+        num_cast_out_splits: int,
+        num_cast_src_index: int,
+    ) -> tuple[int, int]:
+        if len(self._route_snapshot[0]) != world_size:
+            raise ValueError(
+                f"Cached GrpCollSymmHandle world_size ({self.world_size}) "
+                f"does not match group world_size ({world_size})"
+            )
+        unpadded_out = (
+            self._cast_out_unpadded_splits_per_rank[rank]
+            if 0 <= rank < world_size
+            else -1
+        )
+        cast_in_tokens = (
+            self._cast_in_tokens_per_rank[rank] if 0 <= rank < world_size else -1
+        )
+        if (
+            not self._public_lists_have_expected_shape(rank, world_size)
+            or self._canon_dst_sets_per_rank[rank] is None
+            or unpadded_out < 0
+            or (
+                expected_cast_in_tokens is not None
+                and cast_in_tokens != expected_cast_in_tokens
+            )
+            or self._num_tokens_snapshot != cast_in_tokens
+            or self.num_tokens != cast_in_tokens
+            or num_cast_in_splits != self._cast_in_num_splits_per_rank[rank]
+            or num_cast_dst_indices != num_cast_in_splits
+            or num_cast_out_splits != num_cast_src_index
+            or num_cast_out_splits < unpadded_out
+        ):
+            raise ValueError(
+                f"Cached GrpCollSymmHandle in native_grpcoll_handle_dict[{slot_key!r}] "
+                "does not match the supplied local routing arguments; pass a fresh "
+                "handle_dict when routing metadata changes"
+            )
+        return self._cast_out_tokens_per_rank[rank], cast_in_tokens
 
     def check_cached_cast_contract(
         self,
@@ -371,34 +419,17 @@ class GrpCollSymmHandle(GrpCollHandle):
         """Enforce O(1) structural invariants on the cached ``group_cast`` fast path
         and return ``actual_output_seqlen`` for ``rank``.
         """
-        if len(self._route_snapshot[0]) != world_size:
-            raise ValueError(
-                f"Cached GrpCollSymmHandle world_size ({self.world_size}) "
-                f"does not match group world_size ({world_size})"
-            )
-        unpadded_out = (
-            self._cast_out_unpadded_splits_per_rank[rank]
-            if 0 <= rank < world_size
-            else -1
+        out_tokens, _ = self._check_cached_contract(
+            "group_cast",
+            rank,
+            world_size,
+            in_tokens,
+            num_in_splits,
+            num_dst_indices,
+            num_out_splits,
+            num_src_index,
         )
-        if (
-            not self._public_lists_have_expected_shape(rank, world_size)
-            or self._canon_dst_sets_per_rank[rank] is None
-            or unpadded_out < 0
-            or self._num_tokens_snapshot != in_tokens
-            or self.num_tokens != in_tokens
-            or self._cast_in_tokens_per_rank[rank] != in_tokens
-            or num_in_splits != self._cast_in_num_splits_per_rank[rank]
-            or num_dst_indices != num_in_splits
-            or num_out_splits != num_src_index
-            or num_out_splits < unpadded_out
-        ):
-            raise ValueError(
-                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_cast'] "
-                "does not match the supplied local routing arguments; pass a fresh "
-                "handle_dict when routing metadata changes"
-            )
-        return self._cast_out_tokens_per_rank[rank]
+        return out_tokens
 
     def check_cached_reduce_contract(
         self,
@@ -413,54 +444,21 @@ class GrpCollSymmHandle(GrpCollHandle):
         """Enforce O(1) structural invariants on the cached ``group_reduce`` fast path
         and return ``(actual_input_seqlen, actual_output_seqlen)`` for ``rank``.
         """
-        if len(self._route_snapshot[0]) != world_size:
-            raise ValueError(
-                f"Cached GrpCollSymmHandle world_size ({self.world_size}) "
-                f"does not match group world_size ({world_size})"
-            )
-        unpadded_in = (
-            self._cast_out_unpadded_splits_per_rank[rank]
-            if 0 <= rank < world_size
-            else -1
+        return self._check_cached_contract(
+            "group_reduce",
+            rank,
+            world_size,
+            None,
+            num_out_splits,
+            num_src_indices,
+            num_in_splits,
+            num_dst_index,
         )
-        if (
-            not self._public_lists_have_expected_shape(rank, world_size)
-            or self._canon_dst_sets_per_rank[rank] is None
-            or unpadded_in < 0
-        ):
-            raise ValueError(
-                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_reduce'] "
-                "does not match the supplied local routing arguments; pass a fresh "
-                "handle_dict when routing metadata changes"
-            )
-        actual_out_tokens = self._cast_in_tokens_per_rank[rank]
-        if (
-            self._num_tokens_snapshot != actual_out_tokens
-            or self.num_tokens != actual_out_tokens
-            or num_out_splits != self._cast_in_num_splits_per_rank[rank]
-            or num_src_indices != num_out_splits
-            or num_in_splits != num_dst_index
-            or num_in_splits < unpadded_in
-        ):
-            raise ValueError(
-                "Cached GrpCollSymmHandle in native_grpcoll_handle_dict['group_reduce'] "
-                "does not match the supplied local routing arguments; pass a fresh "
-                "handle_dict when routing metadata changes"
-            )
-        return self._cast_out_tokens_per_rank[rank], actual_out_tokens
 
     def _public_lists_match_snapshot(self, rank: int, world_size: int) -> bool:
-        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
-        if (
-            rank < 0
-            or rank >= world_size
-            or len(in_snap) != world_size
-            or len(self.input_split_sizes_per_rank) != world_size
-            or len(self.output_split_sizes_per_rank) != world_size
-            or len(self.dst_indices_per_rank) != world_size
-            or len(self.src_index_per_rank) != world_size
-        ):
+        if not self._has_valid_table_lengths(rank, world_size):
             return False
+        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
         return (
             tuple(self.input_split_sizes_per_rank[rank]) == in_snap[rank]
             and tuple(self.output_split_sizes_per_rank[rank]) == out_snap[rank]
@@ -484,10 +482,8 @@ class GrpCollSymmHandle(GrpCollHandle):
             self._num_tokens_snapshot != num_tokens
             or self.num_tokens != num_tokens
             or not self._public_lists_match_snapshot(rank, world_size)
+            or self._route_snapshot[0][rank] != tuple(in_splits)
         ):
-            return False
-        in_snap = self._route_snapshot[0]
-        if in_snap[rank] != tuple(in_splits):
             return False
         snap_dst = self._canon_dst_sets_per_rank[rank]
         cur_dst = _canonicalize_peer_sets(dst_indices, world_size)
@@ -495,9 +491,7 @@ class GrpCollSymmHandle(GrpCollHandle):
             return False
         snap_out = self._canon_out_splits_per_rank[rank]
         cur_out = _canonicalize_indexed_splits(out_splits, src_index, world_size)
-        if snap_out is None or cur_out is None or snap_out != cur_out:
-            return False
-        return True
+        return snap_out is not None and cur_out is not None and snap_out == cur_out
 
     def matches_local_reduce_route(
         self,
@@ -510,24 +504,9 @@ class GrpCollSymmHandle(GrpCollHandle):
         src_indices: list[list[int]],
     ) -> bool:
         """Check whether the immutable route snapshot matches the transposed local reduce route."""
-        if (
-            self._num_tokens_snapshot != out_tokens
-            or self.num_tokens != out_tokens
-            or not self._public_lists_match_snapshot(rank, world_size)
-        ):
-            return False
-        in_snap = self._route_snapshot[0]
-        if in_snap[rank] != tuple(out_splits):
-            return False
-        snap_srcs = self._canon_dst_sets_per_rank[rank]
-        cur_srcs = _canonicalize_peer_sets(src_indices, world_size)
-        if snap_srcs is None or cur_srcs is None or snap_srcs != cur_srcs:
-            return False
-        snap_in = self._canon_out_splits_per_rank[rank]
-        cur_in = _canonicalize_indexed_splits(in_splits, dst_index, world_size)
-        if snap_in is None or cur_in is None or snap_in != cur_in:
-            return False
-        return True
+        return self.matches_local_cast_route(
+            rank, world_size, out_tokens, out_splits, in_splits, src_indices, dst_index
+        )
 
     def snapshot_cast_routing_tables(
         self,
@@ -555,45 +534,29 @@ class GrpCollSymmHandle(GrpCollHandle):
         list[list[list[int]]],
     ]:
         """Materialize fresh nested group-reduce routing lists transposed from the immutable snapshot."""
-        in_snap, out_snap, dst_snap, src_snap = self._route_snapshot
-        return (
-            [list(splits) for splits in out_snap],
-            [list(splits) for splits in in_snap],
-            [list(srcs) for srcs in src_snap],
-            [[list(dsts) for dsts in rank_dsts] for rank_dsts in dst_snap],
-        )
+        in_s, out_s, dst_s, src_s = self.snapshot_cast_routing_tables()
+        return out_s, in_s, src_s, dst_s
+
+    def _validate_rank(self, rank: int) -> None:
+        ws = self.world_size
+        if rank < 0 or rank >= ws:
+            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
 
     def _cast_sender_targets(self, rank: int) -> set[int]:
-        ws = self.world_size
-        if rank < 0 or rank >= ws:
-            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
-        in_snap, _, dst_snap, _ = self._route_snapshot
-        in_splits = in_snap[rank]
-        dst_lists = dst_snap[rank]
-        if len(in_splits) != len(dst_lists):
-            raise ValueError(
-                f"input_split_sizes_per_rank[{rank}] and dst_indices_per_rank[{rank}] "
-                "must have equal length"
-            )
-        canon_dsts = _canonicalize_peer_sets(dst_lists, ws)
+        self._validate_rank(rank)
+        canon_dsts = self._canon_dst_sets_per_rank[rank]
         if canon_dsts is None:
-            raise ValueError(
-                f"dst_indices_per_rank[{rank}] contains out-of-range or duplicate rank"
-            )
-        targets: set[int] = set()
-        for sz, dsts in zip(in_splits, canon_dsts):
-            if sz < 0:
-                raise ValueError(f"input_split_size must be >= 0, got {sz}")
-            if sz > 0:
-                targets.update(dsts)
-        return targets
+            raise ValueError(f"Invalid sender routing tables at rank {rank}")
+        return {
+            d
+            for sz, dsts in zip(self._route_snapshot[0][rank], canon_dsts)
+            if sz > 0
+            for d in dsts
+        }
 
     def _cast_receiver_sources(self, rank: int) -> set[int]:
-        ws = self.world_size
-        if rank < 0 or rank >= ws:
-            raise ValueError(f"rank must be in [0, {ws}), got {rank}")
-        _, out_snap, _, src_snap = self._route_snapshot
-        canon_out = _canonicalize_indexed_splits(out_snap[rank], src_snap[rank], ws)
+        self._validate_rank(rank)
+        canon_out = self._canon_out_splits_per_rank[rank]
         if canon_out is None:
             raise ValueError(
                 f"Invalid output_split_sizes_per_rank[{rank}] or src_index_per_rank[{rank}]"

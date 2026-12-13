@@ -32,10 +32,7 @@ from magi_attention.comm.primitive.grpcoll._group_collective_hier import (
 )
 from magi_attention.comm.primitive.grpcoll._handle import GrpCollSymmHandle
 from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
-from magi_attention.comm.primitive.grpcoll._symm_buffer import (
-    GrpCollSymmCastResult,
-    SymmGrpCollBuffer,
-)
+from magi_attention.comm.primitive.grpcoll._symm_buffer import GrpCollSymmCastResult
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import (
@@ -78,6 +75,27 @@ _SYMM_DIRECT_REGION_ALIGN_BYTES = 256
 
 def _align_up_bytes(nbytes: int, align: int = _SYMM_DIRECT_REGION_ALIGN_BYTES) -> int:
     return ((nbytes + align - 1) // align) * align
+
+
+def _first_tensor_dtype(x: "FusedOrTupleTensor") -> torch.dtype:
+    return x.dtype if isinstance(x, torch.Tensor) else x[0].dtype
+
+
+def _finalize_direct_grad(
+    tensor: torch.Tensor, target_dtype: torch.dtype, isolate: bool
+) -> torch.Tensor:
+    out = tensor.to(target_dtype)
+    return out.clone() if (isolate and tensor.dtype == target_dtype) else out
+
+
+def _wrap_list_to_tuple_post_process(work: WorkWithPostProcessFn) -> None:
+    inner_pp = work.post_process_fn
+
+    def _tuple_post_process(*args: Any, _inner: Any = inner_pp, **kwargs: Any) -> Any:
+        ready = _inner(*args, **kwargs)
+        return tuple(ready) if isinstance(ready, list) else ready
+
+    work.post_process_fn = _tuple_post_process
 
 
 FusedOrTupleTensor: TypeAlias = torch.Tensor | tuple[torch.Tensor, ...]
@@ -174,10 +192,7 @@ class DistAttnRuntime:
 
         # NOTE: native FFA supports accumulating into the preceding stage's dQ
         # to avoid an additional explicit `add_`
-        self.bwd_dq_use_acc = (
-            not self.enable_qo_comm
-            and self.kernel_backend == MagiAttentionKernelBackend.FFA
-        )
+        self.bwd_dq_use_acc = not self.enable_qo_comm and self._backend_emits_hp()
 
         # ----------    internal temporary work list   --------- #
 
@@ -319,22 +334,9 @@ class DistAttnRuntime:
                 local_kv=local_kv,
             )
             local_kv = self._maybe_concat(*local_kv, need_concat=self.concat_kv)
-            kv_dtype = (
-                local_kv.dtype
-                if isinstance(local_kv, torch.Tensor)
-                else local_kv[0].dtype
+            self._fwd_input_ready_event = self._maybe_record_symm_input_ready_event(
+                local_kv
             )
-            if (
-                self.use_symm_grpcoll
-                and not self.skip_comm
-                and (
-                    self.enable_qo_comm
-                    or not self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
-                )
-            ):
-                ev = torch.cuda.Event()
-                ev.record()
-                self._fwd_input_ready_event = ev
             curr_q, curr_kv = local_q, local_kv
         else:
             curr_remote_stage = self.get_curr_remote_stage(overlap_stage)
@@ -359,9 +361,7 @@ class DistAttnRuntime:
             next_stage_zero_copy = self.use_symm_grpcoll and not (
                 self.save_tail_stage and self.is_last_remote_stage(next_stage)
             )
-            (
-                self.remote_q_work_with_buffer_per_stage[next_stage]
-            ) = self._fetch_remote_q(
+            self.remote_q_work_with_buffer_per_stage[next_stage] = self._fetch_remote_q(
                 local_q=local_q,
                 overlap_stage=next_stage,
                 buffer_name=GrpCollBufferName.GroupCastQO,
@@ -369,9 +369,9 @@ class DistAttnRuntime:
                 zero_copy=next_stage_zero_copy,
                 input_ready_event=self._fwd_input_ready_event,
             )
-            (
-                self.remote_kv_work_with_buffer_per_stage[next_stage]
-            ) = self._fetch_remote_kv(
+            self.remote_kv_work_with_buffer_per_stage[
+                next_stage
+            ] = self._fetch_remote_kv(
                 local_kv=local_kv,
                 overlap_stage=next_stage,
                 buffer_name=GrpCollBufferName.GroupCastDefault,
@@ -710,22 +710,9 @@ class DistAttnRuntime:
             local_qo_do = self._maybe_concat(
                 *local_qo_do, need_concat=self.concat_qo_do
             )
-            kv_dtype = (
-                local_kv.dtype
-                if isinstance(local_kv, torch.Tensor)
-                else local_kv[0].dtype
+            self._bwd_input_ready_event = self._maybe_record_symm_input_ready_event(
+                local_kv
             )
-            if (
-                self.use_symm_grpcoll
-                and not self.skip_comm
-                and (
-                    self.enable_qo_comm
-                    or not self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
-                )
-            ):
-                ev = torch.cuda.Event()
-                ev.record()
-                self._bwd_input_ready_event = ev
             curr_qo_do, curr_kv, curr_lse = local_qo_do, local_kv, local_lse
         else:
             curr_remote_stage = self.get_curr_remote_stage(overlap_stage)
@@ -751,9 +738,9 @@ class DistAttnRuntime:
             if self.save_tail_stage and self.is_penultimate_stage(overlap_stage):
                 return curr_qo_do, curr_kv, curr_lse
 
-            (
-                self.remote_kv_work_with_buffer_per_stage[next_stage]
-            ) = self._fetch_remote_kv(
+            self.remote_kv_work_with_buffer_per_stage[
+                next_stage
+            ] = self._fetch_remote_kv(
                 local_kv=local_kv,
                 overlap_stage=next_stage,
                 buffer_name=GrpCollBufferName.GroupCastDefault,
@@ -761,9 +748,9 @@ class DistAttnRuntime:
                 zero_copy=self.use_symm_grpcoll,
                 input_ready_event=self._bwd_input_ready_event,
             )
-            (
-                self.remote_qo_do_lse_work_with_buffer_per_stage[next_stage]
-            ) = self._fetch_remote_qo_do_lse(
+            self.remote_qo_do_lse_work_with_buffer_per_stage[
+                next_stage
+            ] = self._fetch_remote_qo_do_lse(
                 local_qo_do=local_qo_do,
                 local_lse=local_lse,
                 overlap_stage=next_stage,
@@ -848,9 +835,9 @@ class DistAttnRuntime:
         )
 
         # reduce ith partial dkv
-        (
-            self.partial_dkv_reduce_work_per_stage[overlap_stage]
-        ) = self._reduce_partial_dkv(
+        self.partial_dkv_reduce_work_per_stage[
+            overlap_stage
+        ] = self._reduce_partial_dkv(
             partial_remote_dkv=partial_remote_dkv,
             partial_local_dkv=partial_local_dkv,
             ref_remote_dkv=ref_remote_kv,
@@ -861,9 +848,7 @@ class DistAttnRuntime:
 
         # reduce ith partial dq
         ref_remote_q, _, _ = self._maybe_chunk(ref_remote_qo_do, num_chunks=3)
-        (
-            self.partial_dq_reduce_work_per_stage[overlap_stage]
-        ) = self._reduce_partial_dq(
+        self.partial_dq_reduce_work_per_stage[overlap_stage] = self._reduce_partial_dq(
             partial_remote_dq=partial_remote_dq,
             partial_local_dq=partial_local_dq,
             ref_remote_dq=ref_remote_q,
@@ -932,20 +917,16 @@ class DistAttnRuntime:
             self._resolve_symm_direct_grad_dtype(ref_local_dq.dtype, is_dkv=False)
             is not None
         )
-        local_dq = partial_local_dq.to(ref_local_dq.dtype)
-        if direct_dq_active and partial_local_dq.dtype == ref_local_dq.dtype:
-            local_dq = local_dq.clone()
+        local_dq = _finalize_direct_grad(
+            partial_local_dq, ref_local_dq.dtype, direct_dq_active
+        )
         if direct_dq_active:
             grpcoll_buffer_mgr.get_symm_buffer(
                 self.cp_group_gr, GrpCollBufferName.GroupReduceQO
             ).mark_direct_output_pool_consumed()
 
         # cast final local dkv to kv dtype and chunk to dk and dv
-        if self.concat_kv:  # ref_local_dkv is a fused tensor
-            kv_dtype = ref_local_dkv.dtype
-        else:  # ref_local_dkv are tupled tensors
-            kv_dtype = ref_local_dkv[0].dtype
-
+        kv_dtype = _first_tensor_dtype(ref_local_dkv)
         fuse_asym_kv = self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
         # wait for all partial dkv reduced before post-processing
         for partial_dkv_reduce_work in self.partial_dkv_reduce_work_per_stage:
@@ -971,17 +952,13 @@ class DistAttnRuntime:
             self._resolve_symm_direct_grad_dtype(kv_dtype, is_dkv=True) is not None
         )
         if self.concat_dkv:
-            local_dkv = partial_local_dkv.to(kv_dtype)
-            local_dk, local_dv = self._maybe_chunk(local_dkv, num_chunks=2)
+            local_dk, local_dv = self._maybe_chunk(
+                partial_local_dkv.to(kv_dtype), num_chunks=2
+            )
         else:
             partial_dk, partial_dv = self._maybe_chunk(partial_local_dkv, num_chunks=2)
-            local_dk = partial_dk.to(kv_dtype)
-            local_dv = partial_dv.to(kv_dtype)
-            if isolate_symm_dkv:
-                if partial_dk.dtype == kv_dtype:
-                    local_dk = local_dk.clone()
-                if partial_dv.dtype == kv_dtype:
-                    local_dv = local_dv.clone()
+            local_dk = _finalize_direct_grad(partial_dk, kv_dtype, isolate_symm_dkv)
+            local_dv = _finalize_direct_grad(partial_dv, kv_dtype, isolate_symm_dkv)
         if isolate_symm_dkv:
             grpcoll_buffer_mgr.get_symm_buffer(
                 self.cp_group_gr, GrpCollBufferName.GroupReduceDefault
@@ -1117,6 +1094,27 @@ class DistAttnRuntime:
         """True when asymmetric K/V (d_qk != d_v) must be concatenated along head_dim for comm."""
         return self.is_asymmetric_kv and not self.use_symm_grpcoll
 
+    def _backend_emits_hp(self) -> bool:
+        return self.kernel_backend == MagiAttentionKernelBackend.FFA
+
+    def _maybe_record_symm_input_ready_event(
+        self, local_kv: FusedOrTupleTensor
+    ) -> torch.cuda.Event | None:
+        if (
+            self.use_symm_grpcoll
+            and not self.skip_comm
+            and (
+                self.enable_qo_comm
+                or not self._should_fuse_asymmetric_kv_on_head_dim(
+                    _first_tensor_dtype(local_kv)
+                )
+            )
+        ):
+            ev = torch.cuda.Event()
+            ev.record()
+            return ev
+        return None
+
     def _use_multigroup_asymmetric_kv(self, kv_dtype: torch.dtype) -> bool:
         if not self.is_asymmetric_kv or not self.use_symm_grpcoll:
             return False
@@ -1158,13 +1156,10 @@ class DistAttnRuntime:
             or self.skip_comm
             or self.no_overlap
             or self.overlap_degree <= 0
+            or (not is_dkv and not self.enable_qo_comm)
+            or (is_dkv and self._should_fuse_asymmetric_kv_on_head_dim(input_dtype))
+            or self._is_symm_direct_deterministic(is_dkv=is_dkv)
         ):
-            return None
-        if not is_dkv and not self.enable_qo_comm:
-            return None
-        if is_dkv and self._should_fuse_asymmetric_kv_on_head_dim(input_dtype):
-            return None
-        if self._is_symm_direct_deterministic(is_dkv=is_dkv):
             return None
 
         comm_dtype = self._maybe_hp_dtype(input_dtype, self.bwd_hp_reduce)
@@ -1172,24 +1167,49 @@ class DistAttnRuntime:
             return None
 
         backend = self.kernel_backend
-        if backend == MagiAttentionKernelBackend.FFA:
+        if self._backend_emits_hp():
             expected_local_dtype = self._maybe_hp_dtype(input_dtype, True)
         elif backend == MagiAttentionKernelBackend.FA4:
             expected_local_dtype = input_dtype
-        elif backend in (
-            MagiAttentionKernelBackend.SDPA,
-            MagiAttentionKernelBackend.SDPA_OL,
+        elif (
+            backend
+            in (MagiAttentionKernelBackend.SDPA, MagiAttentionKernelBackend.SDPA_OL)
+            and input_dtype == torch.float32
         ):
-            if input_dtype == torch.float32:
-                expected_local_dtype = torch.float32
-            else:
-                # Active SDPA stages emit input_dtype while skipped stages may emit fp32,
-                # so direct symmetric gradient pooling cannot assume uniform local dtypes.
-                return None
+            # Active SDPA stages emit input_dtype while skipped stages may emit fp32,
+            # so direct symmetric gradient pooling requires fp32 input under SDPA.
+            expected_local_dtype = torch.float32
         else:
             return None
 
         return comm_dtype if expected_local_dtype == comm_dtype else None
+
+    def _alloc_symm_direct_pool_views(
+        self,
+        buf_name: GrpCollBufferName,
+        shapes: tuple[tuple[int, ...], ...],
+        dtype: torch.dtype,
+        zero_init: bool,
+    ) -> tuple[torch.Tensor, ...]:
+        itemsize = dtype.itemsize
+        spans: list[tuple[int, int, tuple[int, ...]]] = []
+        offset = 0
+        for idx, shape in enumerate(shapes):
+            if idx > 0:
+                offset = _align_up_bytes(offset)
+            nbytes = math.prod(shape) * itemsize
+            spans.append((offset, offset + nbytes, shape))
+            offset += nbytes
+        pool = grpcoll_buffer_mgr.get_symm_buffer(
+            self.cp_group_gr, buf_name
+        ).ensure_direct_output_pool(max(1, offset))
+        views = tuple(
+            pool[start:end].view(dtype).view(shape) for start, end, shape in spans
+        )
+        if zero_init:
+            for v in views:
+                v.zero_()
+        return views
 
     def _alloc_symm_direct_dkv_views(
         self,
@@ -1199,20 +1219,9 @@ class DistAttnRuntime:
         zero_init: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert int(v_shape[0]) == int(k_shape[0])
-        dk_bytes = math.prod(k_shape) * dtype.itemsize
-        dv_bytes = math.prod(v_shape) * dtype.itemsize
-        dv_offset = _align_up_bytes(dk_bytes)
-        min_bytes = max(1, dv_offset + dv_bytes)
-
-        dkv_buf = grpcoll_buffer_mgr.get_symm_buffer(
-            self.cp_group_gr, GrpCollBufferName.GroupReduceDefault
+        dk, dv = self._alloc_symm_direct_pool_views(
+            GrpCollBufferName.GroupReduceDefault, (k_shape, v_shape), dtype, zero_init
         )
-        pool = dkv_buf.ensure_direct_output_pool(min_bytes)
-        dk = pool[:dk_bytes].view(dtype).view(k_shape)
-        dv = pool[dv_offset : dv_offset + dv_bytes].view(dtype).view(v_shape)
-        if zero_init:
-            dk.zero_()
-            dv.zero_()
         return dk, dv
 
     def _alloc_symm_direct_dq_view(
@@ -1221,17 +1230,9 @@ class DistAttnRuntime:
         dtype: torch.dtype,
         zero_init: bool,
     ) -> torch.Tensor:
-        dq_bytes = math.prod(q_shape) * dtype.itemsize
-        min_bytes = max(1, dq_bytes)
-
-        dq_buf = grpcoll_buffer_mgr.get_symm_buffer(
-            self.cp_group_gr, GrpCollBufferName.GroupReduceQO
-        )
-        pool = dq_buf.ensure_direct_output_pool(min_bytes)
-        dq = pool[:dq_bytes].view(dtype).view(q_shape)
-        if zero_init:
-            dq.zero_()
-        return dq
+        return self._alloc_symm_direct_pool_views(
+            GrpCollBufferName.GroupReduceQO, (q_shape,), dtype, zero_init
+        )[0]
 
     def _track_consumed_symm_result(self, work: WorkWithPostProcessFn) -> None:
         if isinstance(work, GrpCollSymmCastResult) and work.zero_copy:
@@ -1271,6 +1272,109 @@ class DistAttnRuntime:
         if prev is None or slot_bytes > prev:
             req_bytes[key] = slot_bytes
 
+    def _compile_cast_and_record(
+        self,
+        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+        grp: dist.ProcessGroup,
+        buf_name: GrpCollBufferName,
+        handle: GrpCollSymmHandle,
+        input_tb: tuple[int, ...],
+        num_heads: int = 0,
+        lse_elem_bytes: int = 0,
+    ) -> None:
+        buf = grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name)
+        plan, _ = buf._get_or_compile_cast_plan(
+            handle, input_tb, num_heads, lse_elem_bytes
+        )
+        self._record_symm_req_bytes(req_bytes, grp, buf_name, int(plan.max_slot_bytes))
+
+    def _compile_reduce_and_record(
+        self,
+        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+        grp: dist.ProcessGroup,
+        buf_name: GrpCollBufferName,
+        handle: GrpCollSymmHandle,
+        input_tb: tuple[int, ...],
+        comm_tb: tuple[int, ...],
+        output_tb: tuple[int, ...],
+        requires_dtype_cast: bool,
+        num_heads: int = 0,
+        lse_elem_bytes: int = 0,
+    ) -> None:
+        buf = grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name)
+        plan, _ = buf._get_or_compile_reduce_plan(
+            handle,
+            input_tb,
+            comm_tb,
+            output_tb,
+            num_heads,
+            lse_elem_bytes,
+            requires_dtype_cast,
+        )
+        self._record_symm_req_bytes(req_bytes, grp, buf_name, int(plan.max_slot_bytes))
+
+    def _precompile_stage_cast_plans(
+        self,
+        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+        buf_name: GrpCollBufferName,
+        args_list: list[GroupCollectiveArg],
+        input_tb: tuple[int, ...],
+        num_heads: int = 0,
+        lse_elem_bytes: int = 0,
+    ) -> None:
+        for stage in range(self.overlap_degree):
+            self._compile_cast_and_record(
+                req_bytes,
+                self.cp_group_gc,
+                buf_name,
+                self._get_symm_handle(args_list[stage]),
+                input_tb,
+                num_heads,
+                lse_elem_bytes,
+            )
+
+    def _precompile_stage_reduce_plans(
+        self,
+        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+        buf_name: GrpCollBufferName,
+        args_list: list[GroupCollectiveArg],
+        input_tb: tuple[int, ...],
+        comm_tb: tuple[int, ...],
+        output_tb: tuple[int, ...],
+        requires_dtype_cast: bool,
+    ) -> None:
+        for stage in range(self.overlap_degree):
+            self._compile_reduce_and_record(
+                req_bytes,
+                self.cp_group_gr,
+                buf_name,
+                self._get_symm_handle(args_list[stage]),
+                input_tb,
+                comm_tb,
+                output_tb,
+                requires_dtype_cast,
+            )
+
+    def _ensure_direct_grad_pool(
+        self,
+        buf_name: GrpCollBufferName,
+        args_list: list[GroupCollectiveArg],
+        base_dtype: torch.dtype,
+        is_dkv: bool,
+        elem_counts: tuple[int, ...],
+    ) -> None:
+        direct_dtype = self._resolve_symm_direct_grad_dtype(base_dtype, is_dkv=is_dkv)
+        if direct_dtype is None:
+            return
+        max_tokens = max(1, self._get_symm_handle(args_list[0]).max_cast_in_tokens)
+        min_bytes = sum(
+            _align_up_bytes(max_tokens * elems * direct_dtype.itemsize)
+            for elems in elem_counts
+        )
+        grpcoll_buffer_mgr.get_symm_buffer(
+            self.cp_group_gr, buf_name
+        ).ensure_direct_output_pool(min_bytes)
+
     def _ensure_hier_symm_window_capacity(
         self,
         *,
@@ -1283,33 +1387,20 @@ class DistAttnRuntime:
         req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
     ) -> None:
         d_kv = (d_qk + d_v) if self.is_asymmetric_kv else d_qk
-        kv_cast_tb: tuple[int, ...] = (eff_nhk * d_kv * kv_dtype.itemsize,)
+        kv_cast_tb = (eff_nhk * d_kv * kv_dtype.itemsize,)
+        kv_args = self.comm_meta.kv_group_collective_args_list
 
         for stage in range(self.overlap_degree):
-            kv_arg = self.comm_meta.kv_group_collective_args_list[stage]
+            kv_arg = kv_args[stage]
             assert isinstance(kv_arg, A2AVBasedGroupCollectiveArg)
-            intra_group = kv_arg.intra_group
             cast_solver = kv_arg.to_group_cast_args()["hier_group_cast_meta_solver"]
             assert isinstance(cast_solver, HierGroupCastMetaSolver)
-
             for buf_name, handle in (
-                (
-                    GrpCollBufferName.GroupCastDefault,
-                    cast_solver.symm_handle_pre_intra,
-                ),
+                (GrpCollBufferName.GroupCastDefault, cast_solver.symm_handle_pre_intra),
                 (GrpCollBufferName.GroupCastQO, cast_solver.symm_handle_post_intra),
             ):
-                gc_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-                    intra_group, buf_name
-                )
-                cast_plan, _ = gc_buf._get_or_compile_cast_plan(
-                    handle=handle,
-                    input_tb=kv_cast_tb,
-                    num_heads=0,
-                    lse_elem_bytes=0,
-                )
-                self._record_symm_req_bytes(
-                    req_bytes, intra_group, buf_name, int(cast_plan.max_slot_bytes)
+                self._compile_cast_and_record(
+                    req_bytes, kv_arg.intra_group, buf_name, handle, kv_cast_tb
                 )
 
         if need_bwd:
@@ -1319,20 +1410,17 @@ class DistAttnRuntime:
                 if self.bwd_hp_reduce
                 else kv_dtype
             )
-
-            dkv_in_tb: tuple[int, ...] = (eff_nhk * d_kv * remote_dkv_dtype.itemsize,)
-            dkv_comm_tb: tuple[int, ...] = (eff_nhk * d_kv * dkv_comm_dtype.itemsize,)
-            requires_dtype_cast = dkv_comm_dtype != remote_dkv_dtype
+            dkv_in_tb = (eff_nhk * d_kv * remote_dkv_dtype.itemsize,)
+            dkv_comm_tb = (eff_nhk * d_kv * dkv_comm_dtype.itemsize,)
+            requires_cast = dkv_comm_dtype != remote_dkv_dtype
 
             for stage in range(self.overlap_degree):
-                kv_arg = self.comm_meta.kv_group_collective_args_list[stage]
+                kv_arg = kv_args[stage]
                 assert isinstance(kv_arg, A2AVBasedGroupCollectiveArg)
-                intra_group = kv_arg.intra_group
                 reduce_solver = kv_arg.to_group_reduce_args()[
                     "hier_group_reduce_meta_solver"
                 ]
                 assert isinstance(reduce_solver, HierGroupReduceMetaSolver)
-
                 for buf_name, handle in (
                     (
                         GrpCollBufferName.GroupReduceDefault,
@@ -1343,23 +1431,15 @@ class DistAttnRuntime:
                         reduce_solver.symm_handle_post_intra,
                     ),
                 ):
-                    gr_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-                        intra_group, buf_name
-                    )
-                    reduce_plan, _ = gr_buf._get_or_compile_reduce_plan(
-                        handle=handle,
-                        input_tb=dkv_in_tb,
-                        comm_tb=dkv_comm_tb,
-                        output_tb=dkv_comm_tb,
-                        num_heads=0,
-                        lse_elem_bytes=0,
-                        requires_dtype_cast=requires_dtype_cast,
-                    )
-                    self._record_symm_req_bytes(
+                    self._compile_reduce_and_record(
                         req_bytes,
-                        intra_group,
+                        kv_arg.intra_group,
                         buf_name,
-                        int(reduce_plan.max_slot_bytes),
+                        handle,
+                        dkv_in_tb,
+                        dkv_comm_tb,
+                        dkv_comm_tb,
+                        requires_cast,
                     )
 
         for (grp, buf_name), min_slot_bytes in req_bytes.items():
@@ -1383,20 +1463,16 @@ class DistAttnRuntime:
         ):
             return
 
-        q_dtype = local_q.dtype
-        kv_dtype = local_k.dtype
-        d_qk = int(local_q.size(-1))
-        d_v = int(local_v.size(-1))
-        if self.flatten_head_groups:
-            eff_nhq = self.comm_meta.num_heads_per_group
-            eff_nhk = 1
-        else:
-            eff_nhq = int(local_q.size(1))
-            eff_nhk = int(local_k.size(1))
-
-        backend_emits_hp = self.kernel_backend == MagiAttentionKernelBackend.FFA
+        q_dtype, kv_dtype = local_q.dtype, local_k.dtype
+        d_qk, d_v = int(local_q.size(-1)), int(local_v.size(-1))
+        eff_nhq = (
+            self.comm_meta.num_heads_per_group
+            if self.flatten_head_groups
+            else int(local_q.size(1))
+        )
+        eff_nhk = 1 if self.flatten_head_groups else int(local_k.size(1))
+        backend_emits_hp = self._backend_emits_hp()
         skipped_bwd_hp = self.kernel_backend != MagiAttentionKernelBackend.FA4
-
         req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int] = {}
 
         if self.use_hier_symm_grpcoll:
@@ -1414,153 +1490,85 @@ class DistAttnRuntime:
         fuse_asym_kv = self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
 
         def _kv_tb(dtype: torch.dtype) -> tuple[int, ...]:
-            elem_bytes = dtype.itemsize
-            if fuse_asym_kv:
-                return (eff_nhk * (d_qk + d_v) * elem_bytes,)
-            return (eff_nhk * d_qk * elem_bytes, eff_nhk * d_v * elem_bytes)
+            eb = dtype.itemsize
+            return (
+                (eff_nhk * (d_qk + d_v) * eb,)
+                if fuse_asym_kv
+                else (eff_nhk * d_qk * eb, eff_nhk * d_v * eb)
+            )
 
-        kv_cast_tb = _kv_tb(kv_dtype)
-
-        gc_def_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-            self.cp_group_gc, GrpCollBufferName.GroupCastDefault
+        kv_args = self.comm_meta.kv_group_collective_args_list
+        self._precompile_stage_cast_plans(
+            req_bytes, GrpCollBufferName.GroupCastDefault, kv_args, _kv_tb(kv_dtype)
         )
-        for stage in range(self.overlap_degree):
-            kv_handle = self._get_symm_handle(
-                self.comm_meta.kv_group_collective_args_list[stage]
-            )
-            cast_plan, _ = gc_def_buf._get_or_compile_cast_plan(
-                handle=kv_handle,
-                input_tb=kv_cast_tb,
-                num_heads=0,
-                lse_elem_bytes=0,
-            )
-            self._record_symm_req_bytes(
-                req_bytes,
-                self.cp_group_gc,
-                GrpCollBufferName.GroupCastDefault,
-                int(cast_plan.max_slot_bytes),
-            )
 
         if need_bwd:
-            dkv_buf_name = GrpCollBufferName.GroupReduceDefault
-            dkv_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-                self.cp_group_gr, dkv_buf_name
-            )
-            dkv_comm_dtype = self._maybe_hp_dtype(kv_dtype, self.bwd_hp_reduce)
-
             if self.no_overlap:
                 merged_arg = self.calc_meta.merged_attn_arg
                 host_bwd_skipped = merged_arg is not None and merged_arg.can_skip(
                     is_bwd=True
                 )
-                local_dkv_dtype = self._maybe_hp_dtype(
-                    kv_dtype,
-                    skipped_bwd_hp if host_bwd_skipped else backend_emits_hp,
-                )
             elif self.save_tail_stage:
-                local_dkv_dtype = self._maybe_hp_dtype(kv_dtype, skipped_bwd_hp)
+                host_bwd_skipped = True
             else:
                 host_bwd_skipped = self.calc_meta.local_attn_arg.can_skip(is_bwd=True)
-                local_dkv_dtype = self._maybe_hp_dtype(
-                    kv_dtype,
-                    skipped_bwd_hp if host_bwd_skipped else backend_emits_hp,
-                )
 
-            remote_dkv_dtype = self._maybe_hp_dtype(kv_dtype, backend_emits_hp)
-            dkv_in_tb = _kv_tb(remote_dkv_dtype)
-            dkv_comm_tb = _kv_tb(dkv_comm_dtype)
-            dkv_out_tb = _kv_tb(local_dkv_dtype)
-            dkv_requires_cast = dkv_comm_dtype != remote_dkv_dtype
-
-            for stage in range(self.overlap_degree):
-                kv_handle = self._get_symm_handle(
-                    self.comm_meta.kv_group_collective_args_list[stage]
-                )
-                reduce_plan, _ = dkv_buf._get_or_compile_reduce_plan(
-                    handle=kv_handle,
-                    input_tb=dkv_in_tb,
-                    comm_tb=dkv_comm_tb,
-                    output_tb=dkv_out_tb,
-                    num_heads=0,
-                    lse_elem_bytes=0,
-                    requires_dtype_cast=dkv_requires_cast,
-                )
-                self._record_symm_req_bytes(
-                    req_bytes,
-                    self.cp_group_gr,
-                    dkv_buf_name,
-                    int(reduce_plan.max_slot_bytes),
-                )
-
-            direct_dkv_dtype = self._resolve_symm_direct_grad_dtype(
-                kv_dtype, is_dkv=True
+            dkv_comm_dtype = self._maybe_hp_dtype(kv_dtype, self.bwd_hp_reduce)
+            local_dkv_dtype = self._maybe_hp_dtype(
+                kv_dtype, skipped_bwd_hp if host_bwd_skipped else backend_emits_hp
             )
-            if direct_dkv_dtype is not None:
-                kv_handle_0 = self._get_symm_handle(
-                    self.comm_meta.kv_group_collective_args_list[0]
-                )
-                max_kv_tokens = max(1, kv_handle_0.max_cast_in_tokens)
-                dkv_pool_min_bytes = _align_up_bytes(
-                    max_kv_tokens * eff_nhk * d_qk * direct_dkv_dtype.itemsize
-                ) + _align_up_bytes(
-                    max_kv_tokens * eff_nhk * d_v * direct_dkv_dtype.itemsize
-                )
-                dkv_buf.ensure_direct_output_pool(dkv_pool_min_bytes)
+            remote_dkv_dtype = self._maybe_hp_dtype(kv_dtype, backend_emits_hp)
+            self._precompile_stage_reduce_plans(
+                req_bytes,
+                GrpCollBufferName.GroupReduceDefault,
+                kv_args,
+                _kv_tb(remote_dkv_dtype),
+                _kv_tb(dkv_comm_dtype),
+                _kv_tb(local_dkv_dtype),
+                dkv_comm_dtype != remote_dkv_dtype,
+            )
+            self._ensure_direct_grad_pool(
+                GrpCollBufferName.GroupReduceDefault,
+                kv_args,
+                kv_dtype,
+                is_dkv=True,
+                elem_counts=(eff_nhk * d_qk, eff_nhk * d_v),
+            )
 
         if self.enable_qo_comm and not self.no_overlap:
+            qo_args = self.comm_meta.qo_group_collective_args_list
             lse_elem_bytes = self._maybe_hp_dtype(q_dtype, True).itemsize
-            gc_qo_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-                self.cp_group_gc, GrpCollBufferName.GroupCastQO
-            )
-            gr_qo_buf: SymmGrpCollBuffer = grpcoll_buffer_mgr.get_symm_buffer(
-                self.cp_group_gr, GrpCollBufferName.GroupReduceQO
+            self._precompile_stage_cast_plans(
+                req_bytes,
+                GrpCollBufferName.GroupCastQO,
+                qo_args,
+                (eff_nhq * d_qk * q_dtype.itemsize,),
             )
 
-            q_cast_tb = (eff_nhq * d_qk * q_dtype.itemsize,)
             host_fwd_skipped = self.calc_meta.local_attn_arg.can_skip(is_bwd=False)
             local_out_dtype = self._maybe_hp_dtype(
                 q_dtype, True if host_fwd_skipped else backend_emits_hp
             )
             out_comm_dtype = self._maybe_hp_dtype(q_dtype, self.fwd_hp_reduce)
             out_elems = eff_nhq * d_v
-
             for stage in range(self.overlap_degree):
-                qo_handle = self._get_symm_handle(
-                    self.comm_meta.qo_group_collective_args_list[stage]
-                )
-                q_cast_plan, _ = gc_qo_buf._get_or_compile_cast_plan(
-                    handle=qo_handle,
-                    input_tb=q_cast_tb,
-                    num_heads=0,
-                    lse_elem_bytes=0,
-                )
-                self._record_symm_req_bytes(
-                    req_bytes,
-                    self.cp_group_gc,
-                    GrpCollBufferName.GroupCastQO,
-                    int(q_cast_plan.max_slot_bytes),
-                )
-
                 stage_fwd_skipped = self.calc_meta.remote_attn_args_list[
                     stage
                 ].can_skip(is_bwd=False)
                 remote_out_dtype = self._maybe_hp_dtype(
                     q_dtype, True if stage_fwd_skipped else backend_emits_hp
                 )
-                out_reduce_plan, _ = gr_qo_buf._get_or_compile_reduce_plan(
-                    handle=qo_handle,
-                    input_tb=(out_elems * remote_out_dtype.itemsize,),
-                    comm_tb=(out_elems * out_comm_dtype.itemsize,),
-                    output_tb=(out_elems * local_out_dtype.itemsize,),
-                    num_heads=eff_nhq,
-                    lse_elem_bytes=lse_elem_bytes,
-                    requires_dtype_cast=(out_comm_dtype != remote_out_dtype),
-                )
-                self._record_symm_req_bytes(
+                self._compile_reduce_and_record(
                     req_bytes,
                     self.cp_group_gr,
                     GrpCollBufferName.GroupReduceQO,
-                    int(out_reduce_plan.max_slot_bytes),
+                    self._get_symm_handle(qo_args[stage]),
+                    (out_elems * remote_out_dtype.itemsize,),
+                    (out_elems * out_comm_dtype.itemsize,),
+                    (out_elems * local_out_dtype.itemsize,),
+                    out_comm_dtype != remote_out_dtype,
+                    eff_nhq,
+                    lse_elem_bytes,
                 )
 
             if need_bwd:
@@ -1569,6 +1577,15 @@ class DistAttnRuntime:
                     eff_nhq * d_v * q_dtype.itemsize,
                     eff_nhq * d_v * q_dtype.itemsize,
                 )
+                self._precompile_stage_cast_plans(
+                    req_bytes,
+                    GrpCollBufferName.GroupCastQO,
+                    qo_args,
+                    qo_do_cast_tb,
+                    eff_nhq,
+                    lse_elem_bytes,
+                )
+
                 host_qo_bwd_skipped = self.calc_meta.local_attn_arg.can_skip(
                     is_bwd=True
                 )
@@ -1579,56 +1596,22 @@ class DistAttnRuntime:
                 dq_comm_dtype = self._maybe_hp_dtype(q_dtype, self.bwd_hp_reduce)
                 remote_dq_dtype = self._maybe_hp_dtype(q_dtype, backend_emits_hp)
                 dq_elems = eff_nhq * d_qk
-                dq_in_tb = (dq_elems * remote_dq_dtype.itemsize,)
-                dq_comm_tb = (dq_elems * dq_comm_dtype.itemsize,)
-                dq_out_tb = (dq_elems * local_dq_dtype.itemsize,)
-                dq_requires_cast = dq_comm_dtype != remote_dq_dtype
-
-                for stage in range(self.overlap_degree):
-                    qo_handle = self._get_symm_handle(
-                        self.comm_meta.qo_group_collective_args_list[stage]
-                    )
-                    qo_do_plan, _ = gc_qo_buf._get_or_compile_cast_plan(
-                        handle=qo_handle,
-                        input_tb=qo_do_cast_tb,
-                        num_heads=eff_nhq,
-                        lse_elem_bytes=lse_elem_bytes,
-                    )
-                    self._record_symm_req_bytes(
-                        req_bytes,
-                        self.cp_group_gc,
-                        GrpCollBufferName.GroupCastQO,
-                        int(qo_do_plan.max_slot_bytes),
-                    )
-
-                    dq_reduce_plan, _ = gr_qo_buf._get_or_compile_reduce_plan(
-                        handle=qo_handle,
-                        input_tb=dq_in_tb,
-                        comm_tb=dq_comm_tb,
-                        output_tb=dq_out_tb,
-                        num_heads=0,
-                        lse_elem_bytes=0,
-                        requires_dtype_cast=dq_requires_cast,
-                    )
-                    self._record_symm_req_bytes(
-                        req_bytes,
-                        self.cp_group_gr,
-                        GrpCollBufferName.GroupReduceQO,
-                        int(dq_reduce_plan.max_slot_bytes),
-                    )
-
-                direct_dq_dtype = self._resolve_symm_direct_grad_dtype(
-                    q_dtype, is_dkv=False
+                self._precompile_stage_reduce_plans(
+                    req_bytes,
+                    GrpCollBufferName.GroupReduceQO,
+                    qo_args,
+                    (dq_elems * remote_dq_dtype.itemsize,),
+                    (dq_elems * dq_comm_dtype.itemsize,),
+                    (dq_elems * local_dq_dtype.itemsize,),
+                    dq_comm_dtype != remote_dq_dtype,
                 )
-                if direct_dq_dtype is not None:
-                    qo_handle_0 = self._get_symm_handle(
-                        self.comm_meta.qo_group_collective_args_list[0]
-                    )
-                    max_qo_tokens = max(1, qo_handle_0.max_cast_in_tokens)
-                    dq_pool_min_bytes = _align_up_bytes(
-                        max_qo_tokens * eff_nhq * d_qk * direct_dq_dtype.itemsize
-                    )
-                    gr_qo_buf.ensure_direct_output_pool(dq_pool_min_bytes)
+                self._ensure_direct_grad_pool(
+                    GrpCollBufferName.GroupReduceQO,
+                    qo_args,
+                    q_dtype,
+                    is_dkv=False,
+                    elem_counts=(dq_elems,),
+                )
 
         for (grp, buf_name), min_slot_bytes in req_bytes.items():
             grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name).ensure_window_capacity(
@@ -1719,49 +1702,30 @@ class DistAttnRuntime:
             "avg": ReduceOp.AVG,
         }[op]
 
+    def _native_kb_target(self, qo_target: int, kv_only_target: int) -> int:
+        if self.cp_group_gc.size() == 1 or not self.use_native_grpcoll:
+            return 0
+        return qo_target if self.enable_qo_comm else kv_only_target
+
     @property
     def fwd_kernel_barrier_fetch_target(self) -> int:
         """The target number the kernel barrier should wait for during forward fetch"""
-        if self.cp_group_gc.size() == 1 or not self.use_native_grpcoll:
-            return 0
-
-        if self.enable_qo_comm:
-            return 2
-
-        return 1
+        return self._native_kb_target(2, 1)
 
     @property
     def fwd_kernel_barrier_reduce_target(self) -> int:
         """The target number the kernel barrier should wait for during forward reduce"""
-        if self.cp_group_gc.size() == 1 or not self.use_native_grpcoll:
-            return 0
-
-        if self.enable_qo_comm:
-            return 1
-
-        return 0
+        return self._native_kb_target(1, 0)
 
     @property
     def bwd_kernel_barrier_fetch_target(self) -> int:
         """The target number the kernel barrier should wait for during backward fetch"""
-        if self.cp_group_gc.size() == 1 or not self.use_native_grpcoll:
-            return 0
-
-        if self.enable_qo_comm:
-            return 2
-
-        return 1
+        return self._native_kb_target(2, 1)
 
     @property
     def bwd_kernel_barrier_reduce_target(self) -> int:
         """The target number the kernel barrier should wait for during backward reduce"""
-        if self.cp_group_gc.size() == 1 or not self.use_native_grpcoll:
-            return 0
-
-        if self.enable_qo_comm:
-            return 2
-
-        return 1
+        return self._native_kb_target(2, 1)
 
     @property
     def save_tail_stage(self) -> bool:
@@ -1976,6 +1940,13 @@ class DistAttnRuntime:
         )
         use_fused_dkv = False
         partial_dkv: FusedOrTupleTensor | None = None
+        eff_dq_acc = (
+            self._alloc_symm_direct_dq_view(
+                q.shape, dtype=direct_dq_dtype, zero_init=True
+            )
+            if (direct_dq_dtype is not None and self._backend_emits_hp())
+            else dq_acc
+        )
         nvtx.start(attn_arg.get_nvtx_event_name(is_bwd=True))
         match backend:
             case MagiAttentionKernelBackend.SDPA_OL:
@@ -2059,13 +2030,6 @@ class DistAttnRuntime:
                         partial_dk, partial_dv = self._maybe_chunk(
                             partial_dkv, num_chunks=2
                         )
-                eff_dq_acc = (
-                    self._alloc_symm_direct_dq_view(
-                        q.shape, dtype=direct_dq_dtype, zero_init=True
-                    )
-                    if direct_dq_dtype is not None
-                    else dq_acc
-                )
                 (
                     partial_dq,
                     partial_dk,
@@ -2119,7 +2083,7 @@ class DistAttnRuntime:
                 )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
-        if direct_dq_dtype is not None and backend != MagiAttentionKernelBackend.FFA:
+        if direct_dq_dtype is not None and not self._backend_emits_hp():
             assert (
                 partial_dq.dtype == direct_dq_dtype
             ), f"Expected host-stage partial_dq dtype {direct_dq_dtype}, got {partial_dq.dtype}"
@@ -2190,10 +2154,9 @@ class DistAttnRuntime:
         # function flows through the existing fused-buffer logic — only the
         # entry (cat), the comm args (packed_times=1 — pre-baked in CommMeta),
         # and the returned work (split-on-receive) differ.
-        kv_dtype = (
-            local_kv.dtype if isinstance(local_kv, torch.Tensor) else local_kv[0].dtype
+        asymmetric_kv = self._should_fuse_asymmetric_kv_on_head_dim(
+            _first_tensor_dtype(local_kv)
         )
-        asymmetric_kv = self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
         if asymmetric_kv:
             assert (
                 isinstance(local_kv, tuple) and len(local_kv) == 2
@@ -2277,9 +2240,11 @@ class DistAttnRuntime:
             zero_copy=zero_copy,
             buffer_name=buffer_name,
             kernel_barrier=kernel_barrier if self.use_native_grpcoll else None,
-            input_ready_event=input_ready_event
-            if (self.use_symm_grpcoll and not asymmetric_kv)
-            else None,
+            input_ready_event=(
+                input_ready_event
+                if (self.use_symm_grpcoll and not asymmetric_kv)
+                else None
+            ),
         )
         nvtx.stop()
 
@@ -2296,13 +2261,7 @@ class DistAttnRuntime:
 
             remote_kv_work.post_process_fn = _split_post_process
         elif not is_fused and self.use_symm_grpcoll:
-            inner_pp = remote_kv_work.post_process_fn
-
-            def _tuple_kv_post_process(buf, _inner=inner_pp):
-                ready = _inner(buf)
-                return tuple(ready) if isinstance(ready, list) else ready
-
-            remote_kv_work.post_process_fn = _tuple_kv_post_process
+            _wrap_list_to_tuple_post_process(remote_kv_work)
 
         return remote_kv_work, remote_kv_buffer
 
@@ -2628,6 +2587,20 @@ class DistAttnRuntime:
 
         return remote_qo_do_lse_work, remote_qo_do_lse_buffer
 
+    def _native_reduce_kwargs(
+        self, comm_dtype: torch.dtype, reduce_op: str = "sum"
+    ) -> dict[str, Any]:
+        if not self.use_native_grpcoll:
+            return {}
+        kwargs: dict[str, Any] = {
+            "acc_reduce": True,
+            "reduce_op": reduce_op,
+            "comm_dtype": comm_dtype,
+        }
+        if self.use_symm_grpcoll and not self.no_overlap:
+            kwargs["defer_epilogue"] = True
+        return kwargs
+
     @nvtx.instrument
     def _reduce_partial_out_lse(
         self,
@@ -2696,18 +2669,10 @@ class DistAttnRuntime:
                 # if using non-native grpcoll and not reduce in high-precision
                 partial_remote_out = partial_remote_out.to(ref_remote_out.dtype)
 
-            # Init some additional kwargs for native grpcoll
-            partial_out_lse_reduce_kwargs: dict[str, Any] = {}
-            if self.use_native_grpcoll:
-                partial_out_lse_reduce_kwargs.update(
-                    acc_reduce=True,
-                    reduce_op="lse",
-                    comm_dtype=self._maybe_hp_dtype(
-                        ref_remote_out.dtype, self.fwd_hp_reduce
-                    ),
-                )
-                if self.use_symm_grpcoll and not self.no_overlap:
-                    partial_out_lse_reduce_kwargs["defer_epilogue"] = True
+            partial_out_lse_reduce_kwargs = self._native_reduce_kwargs(
+                self._maybe_hp_dtype(ref_remote_out.dtype, self.fwd_hp_reduce),
+                reduce_op="lse",
+            )
 
             nvtx.start(
                 self._grpcoll_nvtx_event_name(
@@ -2781,12 +2746,9 @@ class DistAttnRuntime:
         # MLA-style asymmetric K/V (d_qk != d_v): for non-symm backends, concat dK
         # and dV along the head_dim (last) axis into a single fused tensor.
         # Under symm grpcoll, pass (dK, dV) as a 2-group tuple directly when aligned.
-        ref_kv_dtype = (
-            ref_remote_dkv.dtype
-            if isinstance(ref_remote_dkv, torch.Tensor)
-            else ref_remote_dkv[0].dtype
+        asymmetric_kv = self._should_fuse_asymmetric_kv_on_head_dim(
+            _first_tensor_dtype(ref_remote_dkv)
         )
-        asymmetric_kv = self._should_fuse_asymmetric_kv_on_head_dim(ref_kv_dtype)
         if asymmetric_kv:
             assert isinstance(ref_remote_dkv, tuple) and len(ref_remote_dkv) == 2
             asym_d_k = ref_remote_dkv[0].shape[-1]
@@ -2837,7 +2799,7 @@ class DistAttnRuntime:
         # Init remote dkv buffer(s)
         if partial_remote_dkv is None:
             # skipped for this rank, but still reduced from other ranks
-            backend_emits_hp = self.kernel_backend == MagiAttentionKernelBackend.FFA
+            backend_emits_hp = self._backend_emits_hp()
             remote_dkv_dtype = self._maybe_hp_dtype(
                 dtype,
                 # Under symm grpcoll (or hier symm with bwd_hp_reduce), match the dtype emitted
@@ -2845,10 +2807,12 @@ class DistAttnRuntime:
                 need_hp_dtype=(
                     backend_emits_hp
                     if self.use_symm_grpcoll
-                    else (backend_emits_hp and self.bwd_hp_reduce)
-                    if self.use_hier_symm_grpcoll
-                    else (self.kernel_backend != MagiAttentionKernelBackend.FA4)
-                    and (self.use_native_grpcoll or self.bwd_hp_reduce)
+                    else (
+                        (backend_emits_hp and self.bwd_hp_reduce)
+                        if self.use_hier_symm_grpcoll
+                        else (self.kernel_backend != MagiAttentionKernelBackend.FA4)
+                        and (self.use_native_grpcoll or self.bwd_hp_reduce)
+                    )
                 ),
             )
             if not is_fused and self.is_asymmetric_kv:
@@ -2879,17 +2843,14 @@ class DistAttnRuntime:
             )
             partial_remote_dkv = partial_remote_dkv.to(dtype)
 
-        # Init some additional kwargs for native grpcoll
-        partial_dkv_reduce_kwargs: dict[str, Any] = {}
-        if self.use_native_grpcoll:
-            partial_dkv_reduce_kwargs.update(
-                acc_reduce=True,
-                reduce_op="sum",
-                comm_dtype=self._maybe_hp_dtype(dtype, self.bwd_hp_reduce),
-            )
-            if self.use_symm_grpcoll and not self.no_overlap:
-                partial_dkv_reduce_kwargs["defer_epilogue"] = True
-        elif self.use_hier_symm_grpcoll and self.bwd_hp_reduce:
+        partial_dkv_reduce_kwargs = self._native_reduce_kwargs(
+            self._maybe_hp_dtype(dtype, self.bwd_hp_reduce)
+        )
+        if (
+            not self.use_native_grpcoll
+            and self.use_hier_symm_grpcoll
+            and self.bwd_hp_reduce
+        ):
             partial_dkv_reduce_kwargs["comm_dtype"] = self._maybe_hp_dtype(
                 dtype, self.bwd_hp_reduce
             )
@@ -2935,13 +2896,7 @@ class DistAttnRuntime:
 
             partial_dkv_reduce_work.post_process_fn = _split_post_process
         elif not is_fused and self.use_symm_grpcoll:
-            inner_pp = partial_dkv_reduce_work.post_process_fn
-
-            def _tuple_dkv_post_process(*args, _inner=inner_pp, **kwargs):
-                ready = _inner(*args, **kwargs)
-                return tuple(ready) if isinstance(ready, list) else ready
-
-            partial_dkv_reduce_work.post_process_fn = _tuple_dkv_post_process
+            _wrap_list_to_tuple_post_process(partial_dkv_reduce_work)
 
         return partial_dkv_reduce_work
 
@@ -2979,7 +2934,7 @@ class DistAttnRuntime:
             # Init remote dq buffer
             if partial_remote_dq is None:
                 # skipped for this rank, but still reduced from other ranks
-                backend_emits_hp = self.kernel_backend == MagiAttentionKernelBackend.FFA
+                backend_emits_hp = self._backend_emits_hp()
                 partial_remote_dq = torch.empty_like(
                     ref_remote_dq,
                     dtype=self._maybe_hp_dtype(
@@ -3001,18 +2956,9 @@ class DistAttnRuntime:
                 )
                 partial_remote_dq = partial_remote_dq.to(ref_remote_dq.dtype)
 
-            # Init some additional kwargs for native grpcoll
-            partial_dq_reduce_kwargs: dict[str, Any] = {}
-            if self.use_native_grpcoll:
-                partial_dq_reduce_kwargs.update(
-                    acc_reduce=True,
-                    reduce_op="sum",
-                    comm_dtype=self._maybe_hp_dtype(
-                        ref_remote_dq.dtype, self.bwd_hp_reduce
-                    ),
-                )
-                if self.use_symm_grpcoll and not self.no_overlap:
-                    partial_dq_reduce_kwargs["defer_epilogue"] = True
+            partial_dq_reduce_kwargs = self._native_reduce_kwargs(
+                self._maybe_hp_dtype(ref_remote_dq.dtype, self.bwd_hp_reduce)
+            )
 
             nvtx.start(
                 self._grpcoll_nvtx_event_name(
@@ -3437,14 +3383,11 @@ class DistAttnRuntime:
                 partial_dq_reduce_work._wait_work()
             partial_local_dq.add_(partial_host_dq)
         if partial_host_dkv is not None:
-            kv_dtype = (
-                local_kv.dtype
-                if isinstance(local_kv, torch.Tensor)
-                else local_kv[0].dtype
-            )
             if self.concat_dkv:
                 partial_local_dkv.add_(partial_host_dkv)
-            elif self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype):
+            elif self._should_fuse_asymmetric_kv_on_head_dim(
+                _first_tensor_dtype(local_kv)
+            ):
                 assert self._asym_fused_local_dkv is not None
                 assert isinstance(partial_host_dkv, tuple)
                 self._asym_fused_local_dkv.add_(torch.cat(partial_host_dkv, dim=-1))

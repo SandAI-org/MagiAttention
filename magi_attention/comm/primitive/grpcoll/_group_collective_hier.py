@@ -33,7 +33,11 @@ from magi_attention.utils.dtype import max_fp_dtype
 from .._all2all_v import all2all_v
 from ._handle import GrpCollHandle, GrpCollSymmHandle
 from ._mgr import grpcoll_buffer_mgr
-from ._symm_grpcoll_impl import symm_group_cast_impl, symm_group_reduce_impl
+from ._symm_grpcoll_impl import (
+    _gather_symm_handle,
+    symm_group_cast_impl,
+    symm_group_reduce_impl,
+)
 from .utils import (
     _calc_group_cast_a2a_input_meta_args,
     _calc_group_cast_a2a_output_meta_args,
@@ -78,6 +82,68 @@ def _normalize_split_rank_pairs(
         norm_splits.append(sz)
         norm_ranks.append(rank_idx)
     return norm_splits, norm_ranks
+
+
+def _detach_symm_pre_intra_work(res: WorkWithPostProcessFn) -> Any:
+    work = res.work
+    res.work = None
+    res.post_process_fn = lambda *args, **kwargs: None
+    return work
+
+
+def _check_hier_flags_and_pop_groups(
+    op_label: str,
+    group: dist.ProcessGroup,
+    async_op: bool,
+    has_lse: bool,
+    kwargs: dict[str, Any],
+) -> tuple[bool, int, int, dist.ProcessGroup, dist.ProcessGroup]:
+    native_impl = env.comm.native_grpcoll_impl()
+    assert (
+        native_impl != NativeGrpCollImpl.V1
+    ), f"Hierarchical {op_label} is not compatible with native grpcoll V1 implementation"
+    use_symm_intra = native_impl == NativeGrpCollImpl.SYMM
+    if not use_symm_intra:
+        assert async_op, f"A2A-based hierarchical {op_label} only supports async_op"
+    assert not has_lse, f"Hierarchical {op_label} does not support lse tensors"
+    assert (
+        kwargs.pop("kernel_barrier", None) is None
+    ), f"Hierarchical {op_label} does not support kernel_barrier"
+    kwargs.pop("buffer_name", None)
+    kwargs.pop("native_grpcoll_handle_dict", None)
+
+    rank = kwargs.pop("rank", dist.get_rank(group))
+    world_size = kwargs.pop("world_size", dist.get_world_size(group))
+    intra_group = kwargs.pop("intra_group", None)
+    inter_group = kwargs.pop("inter_group", None)
+    assert intra_group is not None and inter_group is not None
+    return use_symm_intra, rank, world_size, intra_group, inter_group
+
+
+def _check_hier_split_shapes(
+    in_x: torch.Tensor,
+    out_x: torch.Tensor,
+    in_splits: Any,
+    out_splits: Any,
+    in_peers: Any,
+    out_peers: Any,
+) -> None:
+    assert len(in_splits) == len(in_peers), (
+        f"input_split_sizes and peer list should have the same length, "
+        f"but got {len(in_splits)=} and {len(in_peers)=}"
+    )
+    assert len(out_splits) == len(out_peers), (
+        f"output_split_sizes and peer list should have the same length, "
+        f"but got {len(out_splits)=} and {len(out_peers)=}"
+    )
+    assert in_x.shape[0] == sum(in_splits), (
+        f"The sum of input_split_sizes should be equal to input_seqlen, "
+        f"but got {sum(in_splits)=} and {in_x.shape[0]=}"
+    )
+    assert out_x.shape[0] == sum(out_splits), (
+        f"The sum of output_split_sizes should be equal to output_seqlen, "
+        f"but got {sum(out_splits)=} and {out_x.shape[0]=}"
+    )
 
 
 # ------------------        hierarchical a2av group cast       ------------------ #
@@ -379,9 +445,11 @@ class HierGroupCastMetaSolver:
             list(
                 set(
                     map(
-                        self._to_local_rank_inter_node
-                        if return_local_rank
-                        else lambda r: r,
+                        (
+                            self._to_local_rank_inter_node
+                            if return_local_rank
+                            else lambda r: r
+                        ),
                         map(
                             self._to_rank_with_same_local_rank_intra_node,
                             filter(
@@ -418,8 +486,8 @@ class HierGroupCastMetaSolver:
         src_index_list_inter = []
         output_split_size_list_inter = []
         dst_indices_list_post_intra = []
-        is_this_rank_in_dst_indices_inter = (  # noqa: E731
-            lambda dst_indices: (self.local_rank_inter_node in dst_indices)
+        is_this_rank_in_dst_indices_inter = lambda dst_indices: (  # noqa: E731
+            (self.local_rank_inter_node in dst_indices)
             if return_local_rank
             else (self.rank in dst_indices)
         )
@@ -515,8 +583,8 @@ class HierGroupCastMetaSolver:
         # within this intra node
         src_index_list_post_intra = []
         output_split_size_list_post_intra = []
-        is_this_rank_in_dst_indices_post_intra = (  # noqa: E731
-            lambda dst_indices: (self.local_rank_intra_node in dst_indices)
+        is_this_rank_in_dst_indices_post_intra = lambda dst_indices: (  # noqa: E731
+            (self.local_rank_intra_node in dst_indices)
             if return_local_rank
             else (self.rank in dst_indices)
         )
@@ -577,47 +645,37 @@ class HierGroupCastMetaSolver:
         dst_indices: list[list[int]],
         src_index: list[int],
     ) -> GrpCollSymmHandle:
-        in_tokens = sum(in_splits)
-        out_tokens = sum(out_splits)
         local_meta = (
             list(in_splits),
             list(out_splits),
             [list(dsts) for dsts in dst_indices],
             list(src_index),
         )
-        ws = self.world_size_intra_node
-        if ws == 1:
-            gathered: list[Any] = [local_meta]
-        else:
-            gathered = [None] * ws
-            dist.all_gather_object(gathered, local_meta, group=self.intra_group)
-        return GrpCollSymmHandle(
-            num_tokens=in_tokens,
-            num_recv_tokens=out_tokens,
-            input_split_sizes_per_rank=[item[0] for item in gathered],
-            output_split_sizes_per_rank=[item[1] for item in gathered],
-            dst_indices_per_rank=[item[2] for item in gathered],
-            src_index_per_rank=[item[3] for item in gathered],
+        return _gather_symm_handle(
+            self.intra_group,
+            self.world_size_intra_node,
+            sum(in_splits),
+            sum(out_splits),
+            local_meta,
         )
 
     def _build_group_cast_symm_handles_intra(self) -> None:
         self.symm_handle_pre_intra = self._build_symm_handle_on_intra_group(
-            in_splits=self.input_split_size_list_pre_intra,
-            out_splits=self.symm_cast_output_split_size_list_pre_intra,
-            dst_indices=self.dst_indices_list_pre_intra,
-            src_index=self.symm_cast_src_index_list_pre_intra,
+            self.input_split_size_list_pre_intra,
+            self.symm_cast_output_split_size_list_pre_intra,
+            self.dst_indices_list_pre_intra,
+            self.symm_cast_src_index_list_pre_intra,
+        )
+        self.symm_handle_post_intra = self._build_symm_handle_on_intra_group(
+            self.input_split_size_list_post_intra,
+            self.output_split_size_list_post_intra,
+            self.dst_indices_list_post_intra,
+            self.src_index_list_post_intra,
         )
         self.symm_handle_dict_pre_intra: dict[str, GrpCollHandle | None] = {
             "group_cast": self.symm_handle_pre_intra,
             "group_reduce": self.symm_handle_pre_intra,
         }
-
-        self.symm_handle_post_intra = self._build_symm_handle_on_intra_group(
-            in_splits=self.input_split_size_list_post_intra,
-            out_splits=self.output_split_size_list_post_intra,
-            dst_indices=self.dst_indices_list_post_intra,
-            src_index=self.src_index_list_post_intra,
-        )
         self.symm_handle_dict_post_intra: dict[str, GrpCollHandle | None] = {
             "group_cast": self.symm_handle_post_intra,
             "group_reduce": self.symm_handle_post_intra,
@@ -748,59 +806,37 @@ def hier_group_cast_impl(
 ) -> WorkWithPostProcessFn:
     """Hierarchical group-cast implementation using all2all_v inter-node and
     either all2all_v or grpcoll_symm intra-node."""
-    native_impl = env.comm.native_grpcoll_impl()
-    assert (
-        native_impl != NativeGrpCollImpl.V1
-    ), "Hierarchical group-cast is not compatible with native grpcoll V1 implementation"
-    use_symm_intra = native_impl == NativeGrpCollImpl.SYMM
-
-    if not use_symm_intra:
-        assert async_op, "A2A-based hierarchical group-cast only supports async_op"
     assert (
         output_tensor is not None
     ), "Hierarchical group-cast only supports output is given"
+    assert not cast_lse, "Hierarchical group-cast does not support lse cast"
     assert is_list_type_all(
         [input_split_sizes, output_split_sizes, dst_indices, src_index], list
     ), (
         "Hierarchical group-cast only supports host meta interface, "
         "thus the input_split_sizes, output_split_sizes, dst_indices, src_index should all be list type"
     )
-    assert not cast_lse, "Hierarchical group-cast does not support lse cast"
-    assert (
-        input_lse is None and output_lse is None
-    ), "Hierarchical group-cast does not support lse tensors"
-
-    kernel_barrier = kwargs.pop("kernel_barrier", None)
-    assert (
-        kernel_barrier is None
-    ), "Hierarchical group-cast does not support kernel_barrier"
-    kwargs.pop("buffer_name", None)
-    kwargs.pop("native_grpcoll_handle_dict", None)
-
-    # check shapes
-    assert len(input_split_sizes) == len(dst_indices), (
-        f"The length of input_split_sizes and dst_indices should be the same, "
-        f"but got {len(input_split_sizes)=} and {len(dst_indices)=}"
+    (
+        use_symm_intra,
+        rank,
+        world_size,
+        intra_group,
+        inter_group,
+    ) = _check_hier_flags_and_pop_groups(
+        "group-cast",
+        group,
+        async_op,
+        input_lse is not None or output_lse is not None,
+        kwargs,
     )
-    assert len(output_split_sizes) == len(src_index), (
-        f"The length of output_split_sizes and src_index should be the same, "
-        f"but got {len(output_split_sizes)=} and {len(src_index)=}"
+    _check_hier_split_shapes(
+        input_tensor,
+        output_tensor,
+        input_split_sizes,
+        output_split_sizes,
+        dst_indices,
+        src_index,
     )
-    assert input_tensor.shape[0] == sum(input_split_sizes), (
-        f"The sum of input_split_sizes should be equal to input_seqlen, "
-        f"but got {sum(input_split_sizes)=} and {input_tensor.shape[0]=}"
-    )
-    assert output_tensor.shape[0] == sum(output_split_sizes), (
-        f"The sum of output_split_sizes should be equal to output_seqlen, "
-        f"but got {sum(output_split_sizes)=} and {output_tensor.shape[0]=}"
-    )
-
-    rank = kwargs.pop("rank", dist.get_rank(group))
-    world_size = kwargs.pop("world_size", dist.get_world_size(group))
-
-    intra_group = kwargs.pop("intra_group", None)
-    inter_group = kwargs.pop("inter_group", None)
-    assert intra_group is not None and inter_group is not None
 
     # ----    get hier group-cast meta solver     ---- #
 
@@ -885,9 +921,7 @@ def hier_group_cast_impl(
             buffer_name=GrpCollBufferName.GroupCastDefault,
             native_grpcoll_handle_dict=meta_solver.symm_handle_dict_pre_intra,
         )
-        work_pre_intra = symm_cast_pre_intra.work
-        symm_cast_pre_intra.work = None
-        symm_cast_pre_intra.post_process_fn = lambda *args, **kwargs: None
+        work_pre_intra = _detach_symm_pre_intra_work(symm_cast_pre_intra)
 
         side_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side_stream):
@@ -1042,37 +1076,34 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
         instance._build(deterministic)
         return instance
 
+    def _calc_reduce_a2a_output_meta(self, output_splits, src_indices, ws):
+        return _calc_group_reduce_a2a_output_meta_args(
+            output_split_size_list=output_splits,
+            src_indices_list=src_indices,
+            world_size=ws,
+            device=self.device,
+            deterministic=self.deterministic,
+        )
+
     def _rebuild_deterministic(self, deterministic: bool) -> None:
         # Avoid re-running _build on an already-constructed HierGroupReduceMetaSolver
         # because _build swaps pre/post/inter input and output split lists in place.
         self.deterministic = deterministic
         if self.use_a2av_impl:
-            (
-                _,
-                self.range_reduce_kwargs_pre_intra,
-            ) = _calc_group_reduce_a2a_output_meta_args(
-                output_split_size_list=self.output_split_size_list_pre_intra,
-                src_indices_list=self.src_indices_list_pre_intra,
-                world_size=self.world_size_intra_node,
-                device=self.device,
-                deterministic=self.deterministic,
+            _, self.range_reduce_kwargs_pre_intra = self._calc_reduce_a2a_output_meta(
+                self.output_split_size_list_pre_intra,
+                self.src_indices_list_pre_intra,
+                self.world_size_intra_node,
             )
-            (
-                _,
-                self.range_reduce_kwargs_post_intra,
-            ) = _calc_group_reduce_a2a_output_meta_args(
-                output_split_size_list=self.output_split_size_list_post_intra,
-                src_indices_list=self.src_indices_list_post_intra,
-                world_size=self.world_size_intra_node,
-                device=self.device,
-                deterministic=self.deterministic,
+            _, self.range_reduce_kwargs_post_intra = self._calc_reduce_a2a_output_meta(
+                self.output_split_size_list_post_intra,
+                self.src_indices_list_post_intra,
+                self.world_size_intra_node,
             )
-        _, self.range_reduce_kwargs_inter = _calc_group_reduce_a2a_output_meta_args(
-            output_split_size_list=self.output_split_size_list_inter,
-            src_indices_list=self.src_indices_list_inter,
-            world_size=self.world_size_inter_node,
-            device=self.device,
-            deterministic=self.deterministic,
+        _, self.range_reduce_kwargs_inter = self._calc_reduce_a2a_output_meta(
+            self.output_split_size_list_inter,
+            self.src_indices_list_inter,
+            self.world_size_inter_node,
         )
 
     def get_group_reduce_meta_pre_intra(self):
@@ -1130,14 +1161,11 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
 
         def post_process_fn_hier(output_tensor: torch.Tensor) -> torch.Tensor:
             try:
-                if acc_output is None:
-                    if post_process_fn_pre_intra is not None:
-                        post_process_fn_pre_intra(output_tensor)
-                    post_process_fn_inter(output_tensor)
-                else:
-                    if post_process_fn_pre_intra is not None:
-                        post_process_fn_pre_intra(acc_output)
-                    post_process_fn_inter(acc_output)
+                target = output_tensor if acc_output is None else acc_output
+                if post_process_fn_pre_intra is not None:
+                    post_process_fn_pre_intra(target)
+                post_process_fn_inter(target)
+                if acc_output is not None:
                     merge_dtype = max_fp_dtype(output_tensor.dtype, acc_output.dtype)
                     if merge_dtype == output_tensor.dtype:
                         output_tensor.add_(acc_output.to(output_tensor.dtype))
@@ -1228,38 +1256,36 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
             self.dst_index_list_pre_intra,
         ) = self.get_group_cast_meta_pre_intra()
 
+    def _calc_reduce_a2a_stage_splits(
+        self, in_splits, dst_idx, out_splits, src_idxs, ws
+    ):
+        a2a_in_splits, _ = _calc_group_reduce_a2a_input_meta_args(
+            input_split_size_list=in_splits,
+            dst_index_list=dst_idx,
+            world_size=ws,
+            device=self.device,
+        )
+        a2a_out_splits, reduce_kwargs = self._calc_reduce_a2a_output_meta(
+            out_splits, src_idxs, ws
+        )
+        return a2a_in_splits, a2a_out_splits, reduce_kwargs
+
     def _build_group_reduce_a2a_meta_args_pre_intra(self):
-        # a2a input meta args
         (
             self.a2a_input_split_size_pre_intra,
-            _,  # perm_range_gather_kwargs_pre_intra,
-        ) = _calc_group_reduce_a2a_input_meta_args(
-            input_split_size_list=self.input_split_size_list_pre_intra,
-            dst_index_list=self.dst_index_list_pre_intra,
-            world_size=self.world_size_intra_node,
-            device=self.device,
-        )
-
-        # a2a output meta args
-        (
             self.a2a_output_split_size_pre_intra,
             self.range_reduce_kwargs_pre_intra,
-        ) = _calc_group_reduce_a2a_output_meta_args(
-            output_split_size_list=self.output_split_size_list_pre_intra,
-            src_indices_list=self.src_indices_list_pre_intra,
-            world_size=self.world_size_intra_node,
-            device=self.device,
-            deterministic=self.deterministic,
+        ) = self._calc_reduce_a2a_stage_splits(
+            self.input_split_size_list_pre_intra,
+            self.dst_index_list_pre_intra,
+            self.output_split_size_list_pre_intra,
+            self.src_indices_list_pre_intra,
+            self.world_size_intra_node,
         )
-
-        # get the pre-intra a2a input seqlen from the corr. a2a output seqlen for hier group-cast
         self.a2a_input_seqlen_pre_intra = self.a2a_output_seqlen_pre_intra
-        # sanity check
         assert self.a2a_input_seqlen_pre_intra == sum(
             self.a2a_input_split_size_pre_intra
         )
-
-        # reset the pre-intra a2a output seqlen
         self.a2a_output_seqlen_pre_intra = sum(self.a2a_output_split_size_pre_intra)
 
     def _build_group_reduce_meta_args_post_intra(self):
@@ -1272,39 +1298,21 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
         ) = self.get_group_cast_meta_post_intra()
 
     def _build_group_reduce_a2a_meta_args_post_intra(self):
-        # a2a input meta args
         (
             self.a2a_input_split_size_post_intra,
-            _,  # perm_range_gather_kwargs_post_intra,
-        ) = _calc_group_reduce_a2a_input_meta_args(
-            input_split_size_list=self.input_split_size_list_post_intra,
-            dst_index_list=self.dst_index_list_post_intra,
-            world_size=self.world_size_intra_node,
-            device=self.device,
-        )
-
-        # a2a output meta args
-        (
             self.a2a_output_split_size_post_intra,
             self.range_reduce_kwargs_post_intra,
-        ) = _calc_group_reduce_a2a_output_meta_args(
-            output_split_size_list=self.output_split_size_list_post_intra,
-            src_indices_list=self.src_indices_list_post_intra,
-            world_size=self.world_size_intra_node,
-            device=self.device,
-            deterministic=self.deterministic,
+        ) = self._calc_reduce_a2a_stage_splits(
+            self.input_split_size_list_post_intra,
+            self.dst_index_list_post_intra,
+            self.output_split_size_list_post_intra,
+            self.src_indices_list_post_intra,
+            self.world_size_intra_node,
         )
-
-        # get the post-intra a2a input/output seqlen from the corr. a2a output/input seqlen for hier group-cast
-        (
-            self.a2a_input_seqlen_post_intra,
-            self.a2a_output_seqlen_post_intra,
-        ) = (
+        self.a2a_input_seqlen_post_intra, self.a2a_output_seqlen_post_intra = (
             self.a2a_output_seqlen_post_intra,
             self.a2a_input_seqlen_post_intra,
         )
-
-        # sanity check
         assert self.a2a_input_seqlen_post_intra == sum(
             self.a2a_input_split_size_post_intra
         )
@@ -1322,35 +1330,19 @@ class HierGroupReduceMetaSolver(HierGroupCastMetaSolver):
         ) = self.get_group_cast_meta_inter()
 
     def _build_group_reduce_a2a_meta_args_inter(self):
-        # a2a input meta args
         (
             self.a2a_input_split_size_inter,
-            _,  # perm_range_gather_kwargs_inter
-        ) = _calc_group_reduce_a2a_input_meta_args(
-            input_split_size_list=self.input_split_size_list_inter,
-            dst_index_list=self.dst_index_list_inter,
-            world_size=self.world_size_inter_node,
-            device=self.device,
-        )
-
-        # a2a output meta args
-        (
             self.a2a_output_split_size_inter,
             self.range_reduce_kwargs_inter,
-        ) = _calc_group_reduce_a2a_output_meta_args(
-            output_split_size_list=self.output_split_size_list_inter,
-            src_indices_list=self.src_indices_list_inter,
-            world_size=self.world_size_inter_node,
-            device=self.device,
-            deterministic=self.deterministic,
+        ) = self._calc_reduce_a2a_stage_splits(
+            self.input_split_size_list_inter,
+            self.dst_index_list_inter,
+            self.output_split_size_list_inter,
+            self.src_indices_list_inter,
+            self.world_size_inter_node,
         )
-
-        # get the inter a2a input seqlen from the corr. a2a output seqlen for hier group-cast
         self.a2a_input_seqlen_inter = self.a2a_output_seqlen_inter
-        # sanity check
         assert self.a2a_input_seqlen_inter == sum(self.a2a_input_split_size_inter)
-
-        # reset the inter a2a output seqlen
         self.a2a_output_seqlen_inter = sum(self.a2a_output_split_size_inter)
 
     def _build_group_reduce_a2a_pre_process_fn(self):
@@ -1483,62 +1475,41 @@ def hier_group_reduce_impl(
 ) -> WorkWithPostProcessFn:
     """Hierarchical group-reduce implementation using all2all_v inter-node and
     either all2all_v or grpcoll_symm intra-node."""
-    native_impl = env.comm.native_grpcoll_impl()
-    assert (
-        native_impl != NativeGrpCollImpl.V1
-    ), "Hierarchical group-reduce is not compatible with native grpcoll V1 implementation"
-    use_symm_intra = native_impl == NativeGrpCollImpl.SYMM
-
     assert (
         acc_reduce and output_tensor is not None
     ), "Hierarchical group-reduce only supports acc_reduce=True and output is given"
-    if not use_symm_intra:
-        assert async_op, "A2A-based hierarchical group-reduce only supports async_op"
-        assert (
-            comm_dtype is None or comm_dtype == input_tensor.dtype
-        ), "A2A-based hierarchical group-reduce does not support comm_dtype different from input.dtype"
     assert reduce_op == "sum", "Hierarchical group-reduce only supports sum reduction"
-    assert (
-        input_lse is None and output_lse is None
-    ), "Hierarchical group-reduce does not support lse tensors"
     assert is_list_type_all(
         [input_split_sizes, output_split_sizes, dst_index, src_indices], list
     ), (
         "Hierarchical group-reduce only supports host meta interface, "
         "thus the input_split_sizes, output_split_sizes, dst_index, src_indices should all be list type"
     )
-
-    kernel_barrier = kwargs.pop("kernel_barrier", None)
-    assert (
-        kernel_barrier is None
-    ), "Hierarchical group-reduce does not support kernel_barrier"
-    kwargs.pop("buffer_name", None)
-    kwargs.pop("native_grpcoll_handle_dict", None)
-
-    # check shape
-    assert len(input_split_sizes) == len(dst_index), (
-        f"input_split_sizes and dst_index should have the same length, "
-        f"but got {len(input_split_sizes)=} and {len(dst_index)=}"
+    (
+        use_symm_intra,
+        rank,
+        world_size,
+        intra_group,
+        inter_group,
+    ) = _check_hier_flags_and_pop_groups(
+        "group-reduce",
+        group,
+        async_op,
+        input_lse is not None or output_lse is not None,
+        kwargs,
     )
-    assert len(output_split_sizes) == len(src_indices), (
-        f"output_split_sizes and src_indices should have the same length, "
-        f"but got {len(output_split_sizes)=} and {len(src_indices)=}"
+    _check_hier_split_shapes(
+        input_tensor,
+        output_tensor,
+        input_split_sizes,
+        output_split_sizes,
+        dst_index,
+        src_indices,
     )
-    assert input_tensor.shape[0] == sum(input_split_sizes), (
-        f"The sum of input_split_sizes should be equal to input_seqlen, "
-        f"but got {sum(input_split_sizes)=} and {input_tensor.shape[0]=}"
-    )
-    assert output_tensor.shape[0] == sum(output_split_sizes), (
-        f"The sum of output_split_sizes should be equal to output_seqlen, "
-        f"but got {sum(output_split_sizes)=} and {output_tensor.shape[0]=}"
-    )
-
-    rank = kwargs.pop("rank", dist.get_rank(group))
-    world_size = kwargs.pop("world_size", dist.get_world_size(group))
-
-    intra_group = kwargs.pop("intra_group", None)
-    inter_group = kwargs.pop("inter_group", None)
-    assert intra_group is not None and inter_group is not None
+    if not use_symm_intra:
+        assert (
+            comm_dtype is None or comm_dtype == input_tensor.dtype
+        ), "A2A-based hierarchical group-reduce does not support comm_dtype different from input.dtype"
 
     eff_deterministic = (
         bool(deterministic)
@@ -1662,9 +1633,7 @@ def hier_group_reduce_impl(
             deterministic=eff_deterministic,
             native_grpcoll_handle_dict=meta_solver.symm_handle_dict_pre_intra,
         )
-        work_pre_intra = symm_reduce_pre_intra.work
-        symm_reduce_pre_intra.work = None
-        symm_reduce_pre_intra.post_process_fn = lambda *args, **kwargs: None
+        work_pre_intra = _detach_symm_pre_intra_work(symm_reduce_pre_intra)
 
         stashed_tensors = [
             perm_input_tensor,

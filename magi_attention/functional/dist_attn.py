@@ -20,7 +20,6 @@ import torch
 
 from magi_attention import env
 from magi_attention.common import AttnForwardMeta
-from magi_attention.common.enum import MagiAttentionKernelBackend
 
 from .dist_attn_runtime import DistAttnRuntime
 from .dist_attn_utils import (
@@ -491,9 +490,7 @@ class DistAttnFunc(torch.autograd.Function):
         ):
             # Keep skipped remote dKV slices matched to active senders' emitted dtype
             # so rank-uniform protocol selection agrees across active and skipped ranks.
-            backend_emits_hp = (
-                dist_attn_runtime.kernel_backend == MagiAttentionKernelBackend.FFA
-            )
+            backend_emits_hp = dist_attn_runtime._backend_emits_hp()
             target_remote_dtype = dist_attn_runtime._maybe_hp_dtype(
                 local_k_t.dtype,
                 backend_emits_hp
