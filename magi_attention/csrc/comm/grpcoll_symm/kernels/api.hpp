@@ -23,6 +23,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#ifdef __CUDACC__
+#include <mutex>
+#include <string>
+#include <type_traits>
+#endif
 
 #include <grpcoll_symm/common/config.cuh>
 #include <grpcoll_symm/common/exception.cuh>
@@ -35,6 +40,90 @@
 #endif
 
 namespace magi_attn_comm::grpcoll_symm {
+
+#ifdef __CUDACC__
+namespace kernel_launch_detail {
+
+constexpr size_t kMaxTrackedCudaDevices = 64;
+
+template <auto KernelPtr, size_t kSmemBytes>
+inline void ensure_kernel_max_dynamic_smem(const char* caller) {
+  if constexpr (kSmemBytes > 48 * 1024) {
+    int dev = -1;
+    CUDA_RUNTIME_CHECK(cudaGetDevice(&dev));
+    SYMM_HOST_ASSERT(dev >= 0 && static_cast<size_t>(dev) < kMaxTrackedCudaDevices, std::string("Invalid CUDA device ordinal in ") + caller);
+
+    static std::array<std::once_flag, kMaxTrackedCudaDevices> once_flags{};
+    std::call_once(once_flags[static_cast<size_t>(dev)], []() {
+      CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(KernelPtr, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)));
+    });
+  }
+}
+
+template <typename Fn>
+inline void dispatch_bool(bool flag, Fn&& fn) {
+  if (flag) {
+    fn(std::true_type{});
+  } else {
+    fn(std::false_type{});
+  }
+}
+
+template <bool kAllowFloat64 = true, typename Fn>
+inline void dispatch_symm_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
+  if (dtype == SymmDType::kBFloat16) {
+    fn(std::type_identity<__nv_bfloat16>{});
+    return;
+  }
+  if (dtype == SymmDType::kFloat16) {
+    fn(std::type_identity<__half>{});
+    return;
+  }
+  if (dtype == SymmDType::kFloat32) {
+    fn(std::type_identity<float>{});
+    return;
+  }
+  if constexpr (kAllowFloat64) {
+    if (dtype == SymmDType::kFloat64) {
+      fn(std::type_identity<double>{});
+      return;
+    }
+  }
+  SYMM_HOST_ASSERT(false, err_msg);
+}
+
+template <typename Fn>
+inline void dispatch_symm_lse_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
+  if (dtype == SymmDType::kFloat32) {
+    fn(std::type_identity<float>{});
+    return;
+  }
+  if (dtype == SymmDType::kFloat64) {
+    fn(std::type_identity<double>{});
+    return;
+  }
+  SYMM_HOST_ASSERT(false, err_msg);
+}
+
+inline ReduceSendInputPtrs make_reduce_send_input_ptrs(const std::array<const void*, kMaxDataGroups>& input_ptrs) noexcept {
+  ReduceSendInputPtrs dev_input_ptrs{};
+  for (int g = 0; g < kMaxDataGroups; ++g) {
+    dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
+  }
+  return dev_input_ptrs;
+}
+
+inline ReduceOutputPtrs make_reduce_output_ptrs(const std::array<void*, kMaxDataGroups>& output_ptrs, int num_groups, const char* null_err_msg) {
+  ReduceOutputPtrs dev_output_ptrs{};
+  for (int g = 0; g < num_groups; ++g) {
+    SYMM_HOST_ASSERT(output_ptrs[static_cast<size_t>(g)] != nullptr, null_err_msg);
+    dev_output_ptrs.ptr[g] = output_ptrs[static_cast<size_t>(g)];
+  }
+  return dev_output_ptrs;
+}
+
+} // namespace kernel_launch_detail
+#endif
 
 constexpr int kDefaultCastSendMaxCtas = 8;
 constexpr int kSyncCastSendMaxCtas = 8;

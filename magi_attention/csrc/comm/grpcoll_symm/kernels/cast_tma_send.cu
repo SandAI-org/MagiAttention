@@ -18,32 +18,11 @@
 
 #include <algorithm>
 #include <array>
-#include <mutex>
 
 #include <grpcoll_symm/common/math.cuh>
 #include <grpcoll_symm/impls/cast_tma_send.cuh>
 
 namespace magi_attn_comm::grpcoll_symm {
-
-namespace {
-
-constexpr size_t kMaxTrackedCudaDevices = 64;
-
-void ensure_cast_tma_smem_attribute() {
-  int dev = -1;
-  CUDA_RUNTIME_CHECK(cudaGetDevice(&dev));
-  SYMM_HOST_ASSERT(dev >= 0 && static_cast<size_t>(dev) < kMaxTrackedCudaDevices, "Invalid CUDA device ordinal in launch_cast_tma_send");
-
-  static std::array<std::once_flag, kMaxTrackedCudaDevices> once_flags{};
-  std::call_once(once_flags[static_cast<size_t>(dev)], []() {
-    CUDA_RUNTIME_CHECK(
-        cudaFuncSetAttribute(cast_tma_send_kernel<kCastTmaSendThreads, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(CastTmaSmem))));
-    CUDA_RUNTIME_CHECK(
-        cudaFuncSetAttribute(cast_tma_send_kernel<kCastTmaSendThreads, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(CastTmaSmem))));
-  });
-}
-
-} // namespace
 
 void launch_cast_tma_send(
     cudaStream_t stream,
@@ -58,6 +37,7 @@ void launch_cast_tma_send(
     const SendControlArgs& ctrl,
     bool macro_chunk_notify,
     int max_ctas) {
+  using namespace kernel_launch_detail;
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_cast_tma_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
   SYMM_HOST_ASSERT(
@@ -66,10 +46,6 @@ void launch_cast_tma_send(
   SYMM_HOST_ASSERT(!macro_chunk_notify || num_macro_chunks <= kMaxReduceMacroChunks, "num_macro_chunks exceeds kMaxReduceMacroChunks");
 
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(CastTmaSmem) : 0;
-  if (dynamic_smem_bytes > 0) {
-    ensure_cast_tma_smem_attribute();
-  }
-
   const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kCastTmaWarps));
   const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
 
@@ -78,13 +54,14 @@ void launch_cast_tma_send(
     dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
   }
 
-  if (macro_chunk_notify) {
-    cast_tma_send_kernel<kCastTmaSendThreads, true><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
-        d_tasks, num_tasks, d_macro_chunks, num_macro_chunks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
-  } else {
-    cast_tma_send_kernel<kCastTmaSendThreads, false><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
-        d_tasks, num_tasks, nullptr, 0, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
-  }
+  dispatch_bool(macro_chunk_notify, [&](auto notify_tag) {
+    constexpr bool kNotify = decltype(notify_tag)::value;
+    if (dynamic_smem_bytes > 0) {
+      ensure_kernel_max_dynamic_smem<&cast_tma_send_kernel<kCastTmaSendThreads, kNotify>, sizeof(CastTmaSmem)>("launch_cast_tma_send");
+    }
+    cast_tma_send_kernel<kCastTmaSendThreads, kNotify><<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(
+        d_tasks, num_tasks, kNotify ? d_macro_chunks : nullptr, kNotify ? num_macro_chunks : 0, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
+  });
   CUDA_KERNEL_LAUNCH_CHECK();
 }
 

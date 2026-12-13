@@ -91,6 +91,40 @@ void check_connection_headroom(int next_active) {
       "CUDA_DEVICE_MAX_CONNECTIONS (" + std::to_string(max_connections) + ") must exceed active_device_symm_streams + 1 (" + std::to_string(next_active + 1) + ")");
 }
 
+void destroy_cuda_event_noexcept(cudaEvent_t ev) noexcept {
+  if (ev == nullptr) {
+    return;
+  }
+  const cudaError_t err = cudaEventDestroy(ev);
+  if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+    (void)cudaGetLastError();
+  }
+}
+
+template <typename Fn>
+void with_cuda_device_noexcept(int target_dev, Fn&& fn) noexcept {
+  int prev_dev = -1;
+  const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (has_ctx && target_dev >= 0 && prev_dev != target_dev) {
+    (void)cudaSetDevice(target_dev);
+  }
+  fn(has_ctx);
+  if (has_ctx && target_dev >= 0 && prev_dev != target_dev) {
+    (void)cudaSetDevice(prev_dev);
+  }
+}
+
+template <typename AcquireFn>
+at::cuda::CUDAStream ensure_pool_stream_slot(std::optional<at::cuda::CUDAStream>& slot, int& active_streams, AcquireFn&& acquire_fn) {
+  if (!slot.has_value()) {
+    const int next_active = active_streams + 1;
+    check_connection_headroom(next_active);
+    slot.emplace(acquire_fn());
+    active_streams = next_active;
+  }
+  return *slot;
+}
+
 } // namespace
 
 PooledCudaEvent::PooledCudaEvent(PooledCudaEvent&& other) noexcept
@@ -204,19 +238,11 @@ void PooledCudaEvent::release() noexcept {
   if (auto locked_pool = pool_.lock()) {
     locked_pool->recycle(ev);
   } else {
-    int prev_dev = -1;
-    if (cudaGetDevice(&prev_dev) == cudaSuccess) {
-      if (dev >= 0 && prev_dev != dev) {
-        (void)cudaSetDevice(dev);
+    with_cuda_device_noexcept(dev, [&](bool has_ctx) {
+      if (has_ctx) {
+        destroy_cuda_event_noexcept(ev);
       }
-      const cudaError_t err = cudaEventDestroy(ev);
-      if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
-        (void)cudaGetLastError();
-      }
-      if (dev >= 0 && prev_dev != dev) {
-        (void)cudaSetDevice(prev_dev);
-      }
-    }
+    });
   }
   pool_.reset();
 }
@@ -226,23 +252,12 @@ EventPool::~EventPool() noexcept {
   if (free_events_.empty()) {
     return;
   }
-  int prev_dev = -1;
-  const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
-  if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-    (void)cudaSetDevice(device_id_);
-  }
-  for (cudaEvent_t ev : free_events_) {
-    if (ev != nullptr) {
-      const cudaError_t err = cudaEventDestroy(ev);
-      if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
-        (void)cudaGetLastError();
-      }
+  with_cuda_device_noexcept(device_id_, [&](bool) {
+    for (cudaEvent_t ev : free_events_) {
+      destroy_cuda_event_noexcept(ev);
     }
-  }
-  free_events_.clear();
-  if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-    (void)cudaSetDevice(prev_dev);
-  }
+    free_events_.clear();
+  });
 }
 
 PooledCudaEvent EventPool::acquire() {
@@ -336,29 +351,12 @@ at::cuda::CUDAStream DeviceStreamPool::acquire_unique_pool_stream_locked() const
 at::cuda::CUDAStream DeviceStreamPool::comm_stream(int buf_idx) {
   SYMM_HOST_ASSERT(buf_idx >= 0 && buf_idx < kNumBuffers, "comm_stream buf_idx out of range [0, kNumBuffers)");
   std::lock_guard<std::mutex> lock(mutex_);
-  auto& slot = comm_streams_[static_cast<size_t>(buf_idx)];
-  if (!slot.has_value()) {
-    const int next_active = active_streams_ + 1;
-    check_connection_headroom(next_active);
-
-    at::cuda::CUDAStream stream = acquire_unique_pool_stream_locked();
-    slot.emplace(stream);
-    active_streams_ = next_active;
-  }
-  return *slot;
+  return ensure_pool_stream_slot(comm_streams_[static_cast<size_t>(buf_idx)], active_streams_, [this]() { return acquire_unique_pool_stream_locked(); });
 }
 
 at::cuda::CUDAStream DeviceStreamPool::reduce_stream() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!reduce_stream_.has_value()) {
-    const int next_active = active_streams_ + 1;
-    check_connection_headroom(next_active);
-
-    at::cuda::CUDAStream stream = acquire_unique_pool_stream_locked();
-    reduce_stream_.emplace(stream);
-    active_streams_ = next_active;
-  }
-  return *reduce_stream_;
+  return ensure_pool_stream_slot(reduce_stream_, active_streams_, [this]() { return acquire_unique_pool_stream_locked(); });
 }
 
 int DeviceStreamPool::active_symm_streams() const {
@@ -412,6 +410,49 @@ void drain_nccl_comm_noexcept(ncclComm_t comm) noexcept {
       std::this_thread::yield();
     }
   } while (async_state == ncclInProgress);
+}
+
+void deregister_window_list(std::vector<std::shared_ptr<SymmWindow>>& windows) {
+  while (!windows.empty()) {
+    std::shared_ptr<SymmWindow> user_win = std::move(windows.back());
+    windows.pop_back();
+    if (user_win != nullptr && user_win->is_registered()) {
+      user_win->deregister();
+    }
+  }
+}
+
+size_t grow_or_register_buffer_window(
+    SymmWindow& win,
+    ncclComm* comm,
+    size_t min_bytes,
+    int group_size,
+    int device_id,
+    int buf_idx,
+    int active_leases,
+    bool enable_multimem,
+    bool is_direct_pool) {
+  const char* fn_name = is_direct_pool ? "ensure_direct_output_pool" : "ensure_data_window";
+  const char* window_label = is_direct_pool ? "symmetric direct output pool" : "symmetric data window";
+  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, std::string(fn_name) + " requires min_bytes in (0, SIZE_MAX - (kSlotAlignBytes - 1)]");
+
+  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id));
+  const size_t target_bytes = align_up(min_bytes, kSlotAlignBytes);
+  if (!win.is_registered() || win.size() < target_bytes) {
+    SYMM_HOST_ASSERT(
+        active_leases == 0,
+        "Cannot grow or register " + std::string(window_label) + " for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_leases) +
+            " zero-copy slot lease(s) are active");
+    if (win.is_registered()) {
+      CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+      SymmWindow new_win(comm, target_bytes, group_size, device_id, /*init_stream=*/nullptr, /*enable_multimem=*/enable_multimem);
+      win.deregister();
+      win = std::move(new_win);
+    } else {
+      win = SymmWindow(comm, target_bytes, group_size, device_id, /*init_stream=*/nullptr, /*enable_multimem=*/enable_multimem);
+    }
+  }
+  return win.size();
 }
 
 void deregister_buffer_window(SymmWindow& win, int buf_idx, int active_leases, int device_id, const char* window_label) {
@@ -485,15 +526,7 @@ SymmAllocation::SymmAllocation(SymmAllocation&& other) noexcept
 SymmAllocation& SymmAllocation::operator=(SymmAllocation&& other) noexcept {
   if (this != &other) {
     if (ptr_ != nullptr) {
-      int prev_dev = -1;
-      const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
-      if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-        (void)cudaSetDevice(device_id_);
-      }
-      (void)ncclMemFree(ptr_);
-      if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-        (void)cudaSetDevice(prev_dev);
-      }
+      with_cuda_device_noexcept(device_id_, [&](bool) { (void)ncclMemFree(ptr_); });
     }
     ptr_ = std::exchange(other.ptr_, nullptr);
     size_ = std::exchange(other.size_, 0);
@@ -504,15 +537,7 @@ SymmAllocation& SymmAllocation::operator=(SymmAllocation&& other) noexcept {
 
 SymmAllocation::~SymmAllocation() noexcept {
   if (ptr_ != nullptr) {
-    int prev_dev = -1;
-    const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
-    if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-      (void)cudaSetDevice(device_id_);
-    }
-    (void)ncclMemFree(ptr_);
-    if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-      (void)cudaSetDevice(prev_dev);
-    }
+    with_cuda_device_noexcept(device_id_, [&](bool) { (void)ncclMemFree(ptr_); });
     ptr_ = nullptr;
     size_ = 0;
   }
@@ -579,16 +604,10 @@ SymmWindow::SymmWindow(SymmWindow&& other) noexcept
 SymmWindow& SymmWindow::operator=(SymmWindow&& other) noexcept {
   if (this != &other) {
     if (win_ != nullptr) {
-      int prev_dev = -1;
-      const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
-      if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-        (void)cudaSetDevice(device_id_);
-      }
-      (void)ncclCommWindowDeregister(comm_, win_);
-      drain_nccl_comm_noexcept(comm_);
-      if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-        (void)cudaSetDevice(prev_dev);
-      }
+      with_cuda_device_noexcept(device_id_, [&](bool) {
+        (void)ncclCommWindowDeregister(comm_, win_);
+        drain_nccl_comm_noexcept(comm_);
+      });
       win_ = nullptr;
     }
     allocation_ = std::move(other.allocation_);
@@ -605,16 +624,10 @@ SymmWindow& SymmWindow::operator=(SymmWindow&& other) noexcept {
 
 SymmWindow::~SymmWindow() noexcept {
   if (win_ != nullptr) {
-    int prev_dev = -1;
-    const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
-    if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-      (void)cudaSetDevice(device_id_);
-    }
-    (void)ncclCommWindowDeregister(comm_, win_);
-    drain_nccl_comm_noexcept(comm_);
-    if (has_ctx && device_id_ >= 0 && prev_dev != device_id_) {
-      (void)cudaSetDevice(prev_dev);
-    }
+    with_cuda_device_noexcept(device_id_, [&](bool) {
+      (void)ncclCommWindowDeregister(comm_, win_);
+      drain_nccl_comm_noexcept(comm_);
+    });
     win_ = nullptr;
     comm_ = nullptr;
     n_ranks_ = 0;
@@ -756,13 +769,7 @@ void SymmContext::close_impl(bool from_dtor) {
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
 
-  while (!user_windows_.empty()) {
-    std::shared_ptr<SymmWindow> user_win = std::move(user_windows_.back());
-    user_windows_.pop_back();
-    if (user_win != nullptr && user_win->is_registered()) {
-      user_win->deregister();
-    }
-  }
+  deregister_window_list(user_windows_);
   for (int b = 0; b < kNumBuffers; ++b) {
     if (direct_out_windows_[static_cast<size_t>(b)].is_registered()) {
       direct_out_windows_[static_cast<size_t>(b)].deregister();
@@ -787,34 +794,9 @@ void SymmContext::close_impl(bool from_dtor) {
 size_t SymmContext::ensure_data_window(int buf_idx, size_t min_bytes) {
   check_open();
   check_buf_idx(buf_idx);
-  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, "ensure_data_window requires min_bytes in (0, SIZE_MAX - (kSlotAlignBytes - 1)]");
-
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
-  const size_t target_bytes = align_up(min_bytes, kSlotAlignBytes);
-  SymmWindow& slot_win = data_windows_[static_cast<size_t>(buf_idx)];
-
-  if (slot_win.is_registered() && slot_win.size() >= target_bytes) {
-    return slot_win.size();
-  }
-
-  const int leases = active_slot_leases_[static_cast<size_t>(buf_idx)];
-  SYMM_HOST_ASSERT(
-      leases == 0,
-      "Cannot grow or register symmetric data window for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(leases) +
-          " zero-copy slot lease(s) are active");
-
-  if (slot_win.is_registered()) {
-    // Synchronize local device work before collective registration of the enlarged window;
-    // the collective ncclCommWindowRegister barrier ensures all peers have drained old-window
-    // operations before any rank deregisters and frees its previous window.
-    CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-    SymmWindow new_win(comm_, target_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/multimem_enabled_);
-    slot_win.deregister();
-    slot_win = std::move(new_win);
-  } else {
-    slot_win = SymmWindow(comm_, target_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/multimem_enabled_);
-  }
-  return slot_win.size();
+  const size_t idx = static_cast<size_t>(buf_idx);
+  return grow_or_register_buffer_window(
+      data_windows_[idx], comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], multimem_enabled_, /*is_direct_pool=*/false);
 }
 
 bool SymmContext::has_data_window(int buf_idx) const {
@@ -861,37 +843,14 @@ void SymmContext::deregister_data_window(int buf_idx) {
 at::Tensor SymmContext::ensure_direct_output_pool(int buf_idx, size_t min_bytes) {
   check_open();
   check_buf_idx(buf_idx);
-  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, "ensure_direct_output_pool requires min_bytes in (0, SIZE_MAX - (kSlotAlignBytes - 1)]");
+  const size_t idx = static_cast<size_t>(buf_idx);
+  SymmWindow& pool_win = direct_out_windows_[idx];
+  const size_t win_bytes =
+      grow_or_register_buffer_window(pool_win, comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], false, /*is_direct_pool=*/true);
 
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
-  const size_t target_bytes = align_up(min_bytes, kSlotAlignBytes);
-  SymmWindow& pool_win = direct_out_windows_[static_cast<size_t>(buf_idx)];
-
-  if (!pool_win.is_registered() || pool_win.size() < target_bytes) {
-    const int leases = active_slot_leases_[static_cast<size_t>(buf_idx)];
-    SYMM_HOST_ASSERT(
-        leases == 0,
-        "Cannot grow or register symmetric direct output pool for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(leases) +
-            " zero-copy slot lease(s) are active");
-
-    if (pool_win.is_registered()) {
-      // Synchronize local device work before collective registration of the enlarged pool;
-      // the collective ncclCommWindowRegister barrier ensures all peers have drained old-pool
-      // operations before any rank deregisters and frees its previous window.
-      CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-      SymmWindow new_win(comm_, target_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/false);
-      pool_win.deregister();
-      pool_win = std::move(new_win);
-    } else {
-      pool_win = SymmWindow(comm_, target_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/false);
-    }
-  }
-
-  // Growing the pool deregisters and frees the previous window, invalidating any tensor views
-  // returned by earlier smaller ensure_direct_output_pool calls.
-  SYMM_HOST_ASSERT(pool_win.size() <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "ensure_direct_output_pool window size exceeds int64_t");
+  SYMM_HOST_ASSERT(win_bytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "ensure_direct_output_pool window size exceeds int64_t");
   const auto opts = torch::TensorOptions().dtype(at::kByte).device(torch::kCUDA, device_id_);
-  return torch::from_blob(pool_win.local_ptr(), {static_cast<int64_t>(pool_win.size())}, opts);
+  return torch::from_blob(pool_win.local_ptr(), {static_cast<int64_t>(win_bytes)}, opts);
 }
 
 bool SymmContext::has_direct_output_pool(int buf_idx) const {
@@ -952,13 +911,7 @@ void SymmContext::clear_symm_tensors() {
   }
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-  while (!user_windows_.empty()) {
-    std::shared_ptr<SymmWindow> user_win = std::move(user_windows_.back());
-    user_windows_.pop_back();
-    if (user_win != nullptr && user_win->is_registered()) {
-      user_win->deregister();
-    }
-  }
+  deregister_window_list(user_windows_);
 }
 
 bool SymmContext::resolve_symm_tensor(const void* ptr, size_t min_bytes, LsaPeerAddrs& out_peer_bases, uint64_t& out_self_byte_off) const noexcept {
