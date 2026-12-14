@@ -42,7 +42,6 @@ struct CeSegment {
   uint64_t nbytes = 0;
   uint16_t dst_lsa_rank = 0;
   uint8_t group_idx = 0;
-  uint8_t flags = 0;
 };
 
 struct PeerSet {
@@ -101,7 +100,6 @@ struct TransferPlan {
   // NVSwitch LSA multimem single-hop sum-reduction descriptors on this rank
   // (populated when kind == TransferPlanKind::kReduce && can_use_multimem).
   bool can_use_multimem = false;
-  bool mm_can_use_ce = false;
   bool mm_defer_prefer_unicast_ce = false;
   // True when 1-hop direct remote TMA atomic reduction (all_outputs_symm) has <= per-rank
   // unidirectional full-duplex NVLink wire bottleneck max(TX, RX) compared to multimem.
@@ -114,7 +112,6 @@ struct TransferPlan {
   std::array<uint32_t, kMaxDataGroups> mm_group_base_units = {0, 0, 0};
   std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units = {0, 0, 0};
   PeerSet mm_peers{};
-  std::vector<CeSegment> mm_ce_segments;
   std::vector<ChunkTask> mm_chunk_tasks;
   std::vector<MultimemReduceSplitDesc> mm_reduce_splits;
 };

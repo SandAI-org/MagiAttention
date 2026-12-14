@@ -51,7 +51,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes)
       .def_readonly("requires_dtype_cast", &TransferPlan::requires_dtype_cast)
       .def_readonly("can_use_multimem", &TransferPlan::can_use_multimem)
-      .def_readonly("mm_can_use_ce", &TransferPlan::mm_can_use_ce)
       .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
       .def_readonly("mm_prefer_direct_symm_out", &TransferPlan::mm_prefer_direct_symm_out)
       .def_readonly("mm_prefer_two_hop_pt2pt", &TransferPlan::mm_prefer_two_hop_pt2pt)

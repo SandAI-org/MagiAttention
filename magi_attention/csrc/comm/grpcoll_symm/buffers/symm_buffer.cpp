@@ -251,9 +251,10 @@ int select_sync_cast_send_max_ctas(const TransferPlan& plan, int device_num_sms)
   return std::min(device_num_sms, kSyncCastSendMaxCtas);
 }
 
-// Single authoritative selector for the 7 legal (ReduceBackend, SendBackend) combinations:
-// Owner x {CopyEngine, Tma, TmaCast}, Multimem x {CopyEngine, Tma, TmaCast},
-// DirectAtomic x {TmaAtomic}.
+// Single authoritative selector for the 6 legal (ReduceBackend, SendBackend) combinations:
+// Owner x {CopyEngine, Tma, TmaCast}, Multimem x {Tma, TmaCast}, DirectAtomic x {TmaAtomic}.
+// Multimem staging copies predominantly into local HBM (dst == self_rank), where SM TMA
+// achieves TB/s bandwidth while DMA Copy Engine with PreferOverlapWithCompute runs ~85 GB/s.
 ReduceExecution select_reduce_execution(
     const TransferPlan& plan,
     SymmReduceOp symm_op,
@@ -287,7 +288,7 @@ ReduceExecution select_reduce_execution(
   }
 
   const bool use_mm = (reduce == ReduceBackend::kMultimem);
-  if (!force_sm_send && same_in_comm_dtype && async_op && (use_mm ? plan.mm_can_use_ce : plan.can_use_ce)) {
+  if (!use_mm && !force_sm_send && same_in_comm_dtype && async_op && plan.can_use_ce) {
     return ReduceExecution{reduce, SendBackend::kCopyEngine, 0};
   }
   if (same_in_comm_dtype) {
@@ -980,12 +981,7 @@ void SymmBuffer::emit_ce_send(
     ce_dsts_.clear();
     ce_srcs_.clear();
     ce_sizes_.clear();
-    bool has_zero_fill = false;
     for (const CeSegment& seg : segs) {
-      if ((seg.flags & kChunkTaskFlagZeroFill) != 0u) {
-        has_zero_fill = true;
-        continue;
-      }
       const auto* src_base = static_cast<const uint8_t*>(seg.group_idx < kMaxDataGroups ? in_ptrs[seg.group_idx] : lse);
       ce_srcs_.push_back(src_base + seg.src_byte_off);
       ce_dsts_.push_back(reinterpret_cast<void*>(slot_addrs.addr[seg.dst_lsa_rank] + seg.dst_byte_off));
@@ -993,14 +989,6 @@ void SymmBuffer::emit_ce_send(
     }
     if (!ce_dsts_.empty()) {
       copy_engine_push(raw_stream, ce_dsts_.data(), ce_srcs_.data(), ce_sizes_.data(), ce_dsts_.size());
-    }
-    if (has_zero_fill) {
-      for (const CeSegment& seg : segs) {
-        if ((seg.flags & kChunkTaskFlagZeroFill) != 0u) {
-          CUDA_RUNTIME_CHECK(
-              cudaMemsetAsync(reinterpret_cast<void*>(slot_addrs.addr[seg.dst_lsa_rank] + seg.dst_byte_off), 0, static_cast<size_t>(seg.nbytes), raw_stream));
-        }
-      }
     }
   }
 
@@ -1399,11 +1387,10 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   at::cuda::CUDAStream send_cuda_stream = async_op ? comm_stream : caller_stream;
   cudaStream_t raw_send_stream = send_cuda_stream.stream();
 
-  const auto& ce_segments = is_multimem ? plan.mm_ce_segments : plan.ce_segments;
   if (exec.send == SendBackend::kCopyEngine) {
-    ce_dsts_.reserve(ce_segments.size());
-    ce_srcs_.reserve(ce_segments.size());
-    ce_sizes_.reserve(ce_segments.size());
+    ce_dsts_.reserve(plan.ce_segments.size());
+    ce_srcs_.reserve(plan.ce_segments.size());
+    ce_sizes_.reserve(plan.ce_segments.size());
   }
   prepared_plan->ensure_ready_on_stream(send_cuda_stream);
 
@@ -1498,7 +1485,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
 
   switch (exec.send) {
     case SendBackend::kCopyEngine:
-      emit_ce_send(send_cuda_stream, step, eff_notify_mask, ce_segments, in_ptrs, nullptr);
+      emit_ce_send(send_cuda_stream, step, eff_notify_mask, plan.ce_segments, in_ptrs, nullptr);
       break;
     case SendBackend::kTmaAtomic: {
       SendControlArgs ctrl = make_send_ctrl(step, remote_notify_mask, phase_d_wait_mask, async_op ? 0u : incoming_peers_mask, 1u);

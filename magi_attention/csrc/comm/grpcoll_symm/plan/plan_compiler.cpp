@@ -285,8 +285,7 @@ void emit_lse_transfers(
     const std::vector<TokenTransferInterval>& intervals,
     size_t dst_lse_offset,
     size_t lse_row_bytes,
-    bool emit_ce,
-    std::vector<CeSegment>& ce_segments,
+    std::vector<CeSegment>* ce_segments,
     std::vector<ChunkTask>& chunk_tasks) {
   for (const auto& iv : intervals) {
     const uint64_t src_byte_off = static_cast<uint64_t>(iv.src_tok_off) * lse_row_bytes;
@@ -296,8 +295,8 @@ void emit_lse_transfers(
     SYMM_HOST_ASSERT(
         src_byte_off <= kMaxLseOffsetBytes - seg_bytes && dst_byte_off <= kMaxLseOffsetBytes - seg_bytes,
         "LSE transfer offset exceeds 16 GiB uint32_t 4-byte offset limit");
-    if (emit_ce) {
-      ce_segments.push_back(CeSegment{src_byte_off, dst_byte_off, seg_bytes, static_cast<uint16_t>(dst_rank), kLseGroupIdx, 0});
+    if (ce_segments != nullptr) {
+      ce_segments->push_back(CeSegment{src_byte_off, dst_byte_off, seg_bytes, static_cast<uint16_t>(dst_rank), kLseGroupIdx});
     }
     for (uint64_t rel = 0; rel < seg_bytes;) {
       const uint64_t chunk_bytes = std::min<uint64_t>(seg_bytes - rel, kMaxTmaChunkBytes);
@@ -319,8 +318,7 @@ void emit_data_group_transfers(
     size_t dst_group_offset,
     size_t in_tb,
     size_t dst_tb,
-    bool emit_ce,
-    std::vector<CeSegment>& ce_segments,
+    std::vector<CeSegment>* ce_segments,
     std::vector<ChunkTask>& chunk_tasks) {
   const size_t g_tb = std::gcd(in_tb, dst_tb);
   const uint64_t in_ratio = in_tb / g_tb, comm_ratio = dst_tb / g_tb;
@@ -337,9 +335,9 @@ void emit_data_group_transfers(
     SYMM_HOST_ASSERT(
         src_byte_off <= kMaxDataOffsetBytes - seg_src_bytes && dst_byte_off <= kMaxDataOffsetBytes - seg_dst_bytes,
         "Data transfer offset exceeds 64 GiB uint32_t 16-byte offset limit");
-    if (emit_ce) {
+    if (ce_segments != nullptr) {
       SYMM_HOST_ASSERT(in_tb == dst_tb, "Copy Engine path requires identical input and comm byte widths");
-      ce_segments.push_back(CeSegment{src_byte_off, dst_byte_off, seg_dst_bytes, static_cast<uint16_t>(dst_rank), group_idx, 0});
+      ce_segments->push_back(CeSegment{src_byte_off, dst_byte_off, seg_dst_bytes, static_cast<uint16_t>(dst_rank), group_idx});
     }
     for (uint64_t dst_rel = 0; dst_rel < seg_dst_bytes;) {
       const uint64_t chunk_dst_bytes = std::min<uint64_t>(seg_dst_bytes - dst_rel, max_chunk_dst_bytes);
@@ -361,15 +359,14 @@ void emit_all_data_groups(
     const size_t* group_offsets,
     size_t base_offset,
     const std::array<size_t, kMaxDataGroups>& dst_tb,
-    bool emit_ce,
-    std::vector<CeSegment>& ce_segments,
+    std::vector<CeSegment>* ce_segments,
     std::vector<ChunkTask>& chunk_tasks) {
   if (intervals.empty()) {
     return;
   }
   for (int g = 0; g < plan.num_groups; ++g) {
     const size_t off = base_offset + (group_offsets != nullptr ? group_offsets[g] : 0);
-    emit_data_group_transfers(dst_rank, static_cast<uint8_t>(g), intervals, off, plan.input_tb[g], dst_tb[g], emit_ce, ce_segments, chunk_tasks);
+    emit_data_group_transfers(dst_rank, static_cast<uint8_t>(g), intervals, off, plan.input_tb[g], dst_tb[g], ce_segments, chunk_tasks);
   }
 }
 
@@ -379,8 +376,6 @@ void emit_zero_fill_all_groups(
     const ReduceSlotLayout& mm_layout,
     int num_groups,
     const std::array<size_t, kMaxDataGroups>& dst_tb,
-    bool emit_ce,
-    std::vector<CeSegment>& ce_segments,
     std::vector<ChunkTask>& chunk_tasks) {
   if (zero_spans.empty()) {
     return;
@@ -391,9 +386,6 @@ void emit_zero_fill_all_groups(
       const uint64_t seg_dst_bytes = static_cast<uint64_t>(sp.num_tokens) * dst_tb[g];
       SYMM_HOST_ASSERT(seg_dst_bytes > 0, "Zero-fill segment must be non-empty");
       SYMM_HOST_ASSERT(dst_byte_off <= kMaxDataOffsetBytes - seg_dst_bytes, "Zero-fill offset exceeds 64 GiB uint32_t 16-byte offset limit");
-      if (emit_ce) {
-        ce_segments.push_back(CeSegment{0ULL, dst_byte_off, seg_dst_bytes, static_cast<uint16_t>(self_rank), static_cast<uint8_t>(g), kChunkTaskFlagZeroFill});
-      }
       for (uint64_t dst_rel = 0; dst_rel < seg_dst_bytes;) {
         const uint64_t chunk_dst_bytes = std::min<uint64_t>(seg_dst_bytes - dst_rel, kMaxTmaChunkBytes);
         const uint64_t c_dst = dst_byte_off + dst_rel;
@@ -414,13 +406,12 @@ void emit_target_lse_and_data(
     const std::vector<TokenTransferInterval>& intervals,
     const SlotLayoutT& dst_layout,
     size_t lse_row_bytes,
-    bool emit_ce,
-    std::vector<CeSegment>& ce_segments,
+    std::vector<CeSegment>* ce_segments,
     std::vector<ChunkTask>& chunk_tasks) {
   if (plan.has_lse) {
-    emit_lse_transfers(dst, intervals, dst_layout.lse_offset, lse_row_bytes, emit_ce, ce_segments, chunk_tasks);
+    emit_lse_transfers(dst, intervals, dst_layout.lse_offset, lse_row_bytes, ce_segments, chunk_tasks);
   }
-  emit_all_data_groups(plan, dst, intervals, dst_layout.group_offset, 0, plan.comm_tb, emit_ce, ce_segments, chunk_tasks);
+  emit_all_data_groups(plan, dst, intervals, dst_layout.group_offset, 0, plan.comm_tb, ce_segments, chunk_tasks);
 }
 
 void record_outgoing_target(TransferPlan& plan, int dst, const std::vector<TokenTransferInterval>& coalesced) {
@@ -434,18 +425,14 @@ void record_outgoing_target(TransferPlan& plan, int dst, const std::vector<Token
   }
 }
 
-bool finalize_ce_segments(bool candidate, std::vector<CeSegment>& segs, size_t max_zero_segs = std::numeric_limits<size_t>::max()) {
+bool finalize_ce_segments(bool candidate, std::vector<CeSegment>& segs) {
   bool can_use = false;
   if (candidate && !segs.empty() && segs.size() <= kMaxCeSegments) {
     uint64_t total_ce_bytes = 0;
-    size_t num_zero_segs = 0;
     for (const auto& seg : segs) {
       total_ce_bytes += seg.nbytes;
-      if ((seg.flags & kChunkTaskFlagZeroFill) != 0u) {
-        ++num_zero_segs;
-      }
     }
-    can_use = (num_zero_segs <= max_zero_segs) && (total_ce_bytes >= static_cast<uint64_t>(segs.size()) * kMinAvgCeSegmentBytes);
+    can_use = (total_ce_bytes >= static_cast<uint64_t>(segs.size()) * kMinAvgCeSegmentBytes);
   }
   if (!can_use) {
     std::vector<CeSegment>().swap(segs);
@@ -553,7 +540,7 @@ TransferPlan compile_group_cast_plan(
       continue;
     }
     record_outgoing_target(plan, dst, coalesced);
-    emit_target_lse_and_data(plan, dst, coalesced, cast_layouts[dst], lse_row_bytes, /*emit_ce=*/true, plan.ce_segments, plan.chunk_tasks);
+    emit_target_lse_and_data(plan, dst, coalesced, cast_layouts[dst], lse_row_bytes, &plan.ce_segments, plan.chunk_tasks);
     SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "chunk_tasks count overflows uint32_t");
   }
 
@@ -717,7 +704,7 @@ TransferPlan compile_group_reduce_plan(
       continue;
     }
     record_outgoing_target(plan, dst, coalesced);
-    emit_target_lse_and_data(plan, dst, coalesced, reduce_layouts[dst], lse_row_bytes, candidate_for_ce, plan.ce_segments, plan.chunk_tasks);
+    emit_target_lse_and_data(plan, dst, coalesced, reduce_layouts[dst], lse_row_bytes, candidate_for_ce ? &plan.ce_segments : nullptr, plan.chunk_tasks);
     SYMM_HOST_ASSERT(plan.chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "chunk_tasks count overflows uint32_t");
   }
 
@@ -725,11 +712,10 @@ TransferPlan compile_group_reduce_plan(
   populate_incoming_sources(recv_splits, plan);
 
   if (emit_direct_tasks) {
-    std::vector<CeSegment> unused_direct_ce;
     for (int dst_step = 0; dst_step < world_size; ++dst_step) {
       const int dst = (rank + 1 + dst_step) % world_size;
       const auto direct_coal = coalesce_token_intervals(send_splits[rank][dst], local_direct_out_splits[dst]);
-      emit_all_data_groups(plan, dst, direct_coal, nullptr, 0, plan.output_tb, false, unused_direct_ce, plan.direct_chunk_tasks);
+      emit_all_data_groups(plan, dst, direct_coal, nullptr, 0, plan.output_tb, nullptr, plan.direct_chunk_tasks);
     }
   }
 
@@ -920,23 +906,14 @@ TransferPlan compile_group_reduce_plan(
         SYMM_HOST_ASSERT(mm_tok_cursor == total_mm_tokens, "Multimem total token cursor mismatch");
         SYMM_HOST_ASSERT(local_mm_out_tokens == out_tokens_per_rank[rank], "Multimem output token count mismatch");
 
-        emit_all_data_groups(plan, rank, local_mm_copy_intervals, mm_layout.group_offset, 0, plan.comm_tb, candidate_for_ce, plan.mm_ce_segments, plan.mm_chunk_tasks);
-        emit_zero_fill_all_groups(rank, local_mm_zero_spans, mm_layout, num_groups, plan.comm_tb, candidate_for_ce, plan.mm_ce_segments, plan.mm_chunk_tasks);
+        emit_all_data_groups(plan, rank, local_mm_copy_intervals, mm_layout.group_offset, 0, plan.comm_tb, nullptr, plan.mm_chunk_tasks);
+        emit_zero_fill_all_groups(rank, local_mm_zero_spans, mm_layout, num_groups, plan.comm_tb, plan.mm_chunk_tasks);
         for (int dst_step = 0; dst_step < world_size; ++dst_step) {
           const int dst = (rank + 1 + dst_step) % world_size;
           emit_all_data_groups(
-              plan,
-              dst,
-              unicast_intervals_to_dst[dst],
-              unicast_layouts[dst].group_offset,
-              mm_layout.slot_bytes,
-              plan.comm_tb,
-              candidate_for_ce,
-              plan.mm_ce_segments,
-              plan.mm_chunk_tasks);
+              plan, dst, unicast_intervals_to_dst[dst], unicast_layouts[dst].group_offset, mm_layout.slot_bytes, plan.comm_tb, nullptr, plan.mm_chunk_tasks);
         }
         SYMM_HOST_ASSERT(plan.mm_chunk_tasks.size() <= std::numeric_limits<uint32_t>::max(), "mm_chunk_tasks count overflows uint32_t");
-        plan.mm_can_use_ce = finalize_ce_segments(candidate_for_ce, plan.mm_ce_segments, /*max_zero_segs=*/16);
 
         for (int peer = 0; peer < world_size; ++peer) {
           if (peer == rank) {

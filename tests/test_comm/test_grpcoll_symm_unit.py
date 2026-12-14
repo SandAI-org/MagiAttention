@@ -411,15 +411,12 @@ class TestGrpCollSymmUnit(TestCase):
         for r, p in enumerate(_all_ranks(ws, sym_in, sym_out, a2a_dst, sym_src)):
             flags = (
                 p.can_use_multimem,
-                p.mm_can_use_ce,
                 p.mm_defer_prefer_unicast_ce,
                 p.mm_prefer_direct_symm_out,
                 p.mm_prefer_two_hop_pt2pt,
                 p.total_mm_tokens,
             )
-            self.assertEqual(
-                flags, (True, True, True, True, False, ws * toks_64m), f"r={r}"
-            )
+            self.assertEqual(flags, (True, True, True, False, ws * toks_64m), f"r={r}")
 
         skew_in = [[] if r == 0 else [toks_64m] for r in range(ws)]
         skew_dst = [[] if r == 0 else [0] for r in range(ws)]
