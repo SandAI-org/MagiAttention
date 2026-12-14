@@ -60,7 +60,7 @@ inline void ensure_kernel_max_dynamic_smem(const char* caller) {
   }
 }
 
-template <bool kAllowFloat64 = true, typename Fn>
+template <typename Fn>
 inline void dispatch_symm_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
   if (dtype == SymmDType::kBFloat16) {
     fn(std::type_identity<__nv_bfloat16>{});
@@ -74,11 +74,9 @@ inline void dispatch_symm_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
     fn(std::type_identity<float>{});
     return;
   }
-  if constexpr (kAllowFloat64) {
-    if (dtype == SymmDType::kFloat64) {
-      fn(std::type_identity<double>{});
-      return;
-    }
+  if (dtype == SymmDType::kFloat64) {
+    fn(std::type_identity<double>{});
+    return;
   }
   SYMM_HOST_ASSERT(false, err_msg);
 }
@@ -138,16 +136,6 @@ void launch_reduce_cast_send(
     SymmDType input_dtype,
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
-    const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl);
-
-void launch_direct_reduce_send(
-    cudaStream_t stream,
-    const ChunkTask* d_tasks,
-    size_t num_tasks,
-    const std::array<const void*, kMaxDataGroups>& input_ptrs,
-    SymmDType dtype,
-    const DirectOutputPeerAddrs& out_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl);
 

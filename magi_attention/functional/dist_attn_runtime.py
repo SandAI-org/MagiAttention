@@ -13,7 +13,6 @@
 # limitations under the License.
 
 # mypy: disable-error-code="union-attr,list-item"
-import math
 import warnings
 from functools import cached_property
 from logging import getLogger
@@ -70,22 +69,9 @@ if TYPE_CHECKING:
 
 logger = getLogger(__name__)
 
-_SYMM_DIRECT_REGION_ALIGN_BYTES = 256
-
-
-def _align_up_bytes(nbytes: int, align: int = _SYMM_DIRECT_REGION_ALIGN_BYTES) -> int:
-    return ((nbytes + align - 1) // align) * align
-
 
 def _first_tensor_dtype(x: "FusedOrTupleTensor") -> torch.dtype:
     return x.dtype if isinstance(x, torch.Tensor) else x[0].dtype
-
-
-def _finalize_direct_grad(
-    tensor: torch.Tensor, target_dtype: torch.dtype, isolate: bool
-) -> torch.Tensor:
-    out = tensor.to(target_dtype)
-    return out.clone() if (isolate and tensor.dtype == target_dtype) else out
 
 
 def _wrap_list_to_tuple_post_process(work: WorkWithPostProcessFn) -> None:
@@ -631,7 +617,6 @@ class DistAttnRuntime:
                     kv=kv,
                     lse=lse,
                     sink=sink,
-                    allow_symm_direct_dkv=not self.save_tail_stage,
                 )
             return None, None, None
 
@@ -912,18 +897,8 @@ class DistAttnRuntime:
                 partial_local_dq
             )
 
-        # cast final local dq to ref dtype, cloning when aliasing the persistent symmetric pool
-        direct_dq_active = (
-            self._resolve_symm_direct_grad_dtype(ref_local_dq.dtype, is_dkv=False)
-            is not None
-        )
-        local_dq = _finalize_direct_grad(
-            partial_local_dq, ref_local_dq.dtype, direct_dq_active
-        )
-        if direct_dq_active:
-            grpcoll_buffer_mgr.get_symm_buffer(
-                self.cp_group_gr, GrpCollBufferName.GroupReduceQO
-            ).mark_direct_output_pool_consumed()
+        # cast final local dq to ref dtype
+        local_dq = partial_local_dq.to(ref_local_dq.dtype)
 
         # cast final local dkv to kv dtype and chunk to dk and dv
         kv_dtype = _first_tensor_dtype(ref_local_dkv)
@@ -948,21 +923,14 @@ class DistAttnRuntime:
                     partial_local_dkv
                 )
 
-        isolate_symm_dkv = (
-            self._resolve_symm_direct_grad_dtype(kv_dtype, is_dkv=True) is not None
-        )
         if self.concat_dkv:
             local_dk, local_dv = self._maybe_chunk(
                 partial_local_dkv.to(kv_dtype), num_chunks=2
             )
         else:
             partial_dk, partial_dv = self._maybe_chunk(partial_local_dkv, num_chunks=2)
-            local_dk = _finalize_direct_grad(partial_dk, kv_dtype, isolate_symm_dkv)
-            local_dv = _finalize_direct_grad(partial_dv, kv_dtype, isolate_symm_dkv)
-        if isolate_symm_dkv:
-            grpcoll_buffer_mgr.get_symm_buffer(
-                self.cp_group_gr, GrpCollBufferName.GroupReduceDefault
-            ).mark_direct_output_pool_consumed()
+            local_dk = partial_dk.to(kv_dtype)
+            local_dv = partial_dv.to(kv_dtype)
 
         # wait for partial global dsink reduced
         global_dsink = self.partial_dsink_reduce_work.wait_post_process(
@@ -1133,107 +1101,6 @@ class DistAttnRuntime:
             kv_dtype
         )
 
-    def _is_symm_direct_deterministic(self, is_dkv: bool) -> bool:
-        if self.deterministic or torch.are_deterministic_algorithms_enabled():
-            return True
-        args_list = (
-            self.comm_meta.kv_group_collective_args_list
-            if is_dkv
-            else self.comm_meta.qo_group_collective_args_list
-        )
-        return any(
-            arg is not None and arg.deterministic
-            for arg in args_list[: self.overlap_degree]
-        )
-
-    def _resolve_symm_direct_grad_dtype(
-        self,
-        input_dtype: torch.dtype,
-        is_dkv: bool,
-    ) -> torch.dtype | None:
-        if (
-            not self.use_symm_grpcoll
-            or self.skip_comm
-            or self.no_overlap
-            or self.overlap_degree <= 0
-            or (not is_dkv and not self.enable_qo_comm)
-            or (is_dkv and self._should_fuse_asymmetric_kv_on_head_dim(input_dtype))
-            or self._is_symm_direct_deterministic(is_dkv=is_dkv)
-        ):
-            return None
-
-        comm_dtype = self._maybe_hp_dtype(input_dtype, self.bwd_hp_reduce)
-        if comm_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            return None
-
-        backend = self.kernel_backend
-        if self._backend_emits_hp():
-            expected_local_dtype = self._maybe_hp_dtype(input_dtype, True)
-        elif backend == MagiAttentionKernelBackend.FA4:
-            expected_local_dtype = input_dtype
-        elif (
-            backend
-            in (MagiAttentionKernelBackend.SDPA, MagiAttentionKernelBackend.SDPA_OL)
-            and input_dtype == torch.float32
-        ):
-            # Active SDPA stages emit input_dtype while skipped stages may emit fp32,
-            # so direct symmetric gradient pooling requires fp32 input under SDPA.
-            expected_local_dtype = torch.float32
-        else:
-            return None
-
-        return comm_dtype if expected_local_dtype == comm_dtype else None
-
-    def _alloc_symm_direct_pool_views(
-        self,
-        buf_name: GrpCollBufferName,
-        shapes: tuple[tuple[int, ...], ...],
-        dtype: torch.dtype,
-        zero_init: bool,
-    ) -> tuple[torch.Tensor, ...]:
-        itemsize = dtype.itemsize
-        spans: list[tuple[int, int, tuple[int, ...]]] = []
-        offset = 0
-        for idx, shape in enumerate(shapes):
-            if idx > 0:
-                offset = _align_up_bytes(offset)
-            nbytes = math.prod(shape) * itemsize
-            spans.append((offset, offset + nbytes, shape))
-            offset += nbytes
-        pool = grpcoll_buffer_mgr.get_symm_buffer(
-            self.cp_group_gr, buf_name
-        ).ensure_direct_output_pool(max(1, offset))
-        views = tuple(
-            pool[start:end].view(dtype).view(shape) for start, end, shape in spans
-        )
-        if zero_init:
-            for v in views:
-                v.zero_()
-        return views
-
-    def _alloc_symm_direct_dkv_views(
-        self,
-        k_shape: tuple[int, ...],
-        v_shape: tuple[int, ...],
-        dtype: torch.dtype,
-        zero_init: bool,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        assert int(v_shape[0]) == int(k_shape[0])
-        dk, dv = self._alloc_symm_direct_pool_views(
-            GrpCollBufferName.GroupReduceDefault, (k_shape, v_shape), dtype, zero_init
-        )
-        return dk, dv
-
-    def _alloc_symm_direct_dq_view(
-        self,
-        q_shape: tuple[int, ...],
-        dtype: torch.dtype,
-        zero_init: bool,
-    ) -> torch.Tensor:
-        return self._alloc_symm_direct_pool_views(
-            GrpCollBufferName.GroupReduceQO, (q_shape,), dtype, zero_init
-        )[0]
-
     def _track_consumed_symm_result(self, work: WorkWithPostProcessFn) -> None:
         if isinstance(work, GrpCollSymmCastResult) and work.zero_copy:
             self._consumed_symm_results.append(work)
@@ -1358,26 +1225,6 @@ class DistAttnRuntime:
                 output_tb,
                 requires_dtype_cast,
             )
-
-    def _ensure_direct_grad_pool(
-        self,
-        buf_name: GrpCollBufferName,
-        args_list: list[GroupCollectiveArg],
-        base_dtype: torch.dtype,
-        is_dkv: bool,
-        elem_counts: tuple[int, ...],
-    ) -> None:
-        direct_dtype = self._resolve_symm_direct_grad_dtype(base_dtype, is_dkv=is_dkv)
-        if direct_dtype is None:
-            return
-        max_tokens = max(1, self._get_symm_handle(args_list[0]).max_cast_in_tokens)
-        min_bytes = sum(
-            _align_up_bytes(max_tokens * elems * direct_dtype.itemsize)
-            for elems in elem_counts
-        )
-        grpcoll_buffer_mgr.get_symm_buffer(
-            self.cp_group_gr, buf_name
-        ).ensure_direct_output_pool(min_bytes)
 
     def _ensure_hier_symm_window_capacity(
         self,
@@ -1531,13 +1378,6 @@ class DistAttnRuntime:
                 _kv_tb(local_dkv_dtype),
                 dkv_comm_dtype != remote_dkv_dtype,
             )
-            self._ensure_direct_grad_pool(
-                GrpCollBufferName.GroupReduceDefault,
-                kv_args,
-                kv_dtype,
-                is_dkv=True,
-                elem_counts=(eff_nhk * d_qk, eff_nhk * d_v),
-            )
 
         if self.enable_qo_comm and not self.no_overlap:
             qo_args = self.comm_meta.qo_group_collective_args_list
@@ -1608,13 +1448,6 @@ class DistAttnRuntime:
                     (dq_elems * dq_comm_dtype.itemsize,),
                     (dq_elems * local_dq_dtype.itemsize,),
                     dq_comm_dtype != remote_dq_dtype,
-                )
-                self._ensure_direct_grad_pool(
-                    GrpCollBufferName.GroupReduceQO,
-                    qo_args,
-                    q_dtype,
-                    is_dkv=False,
-                    elem_counts=(dq_elems,),
                 )
 
         for (grp, buf_name), min_slot_bytes in req_bytes.items():
@@ -1932,25 +1765,7 @@ class DistAttnRuntime:
         is_host_stage: bool,
     ) -> tuple[torch.Tensor, FusedOrTupleTensor, torch.Tensor | None]:
         backend = self.kernel_backend
-        direct_dkv_dtype = (
-            self._resolve_symm_direct_grad_dtype(k.dtype, is_dkv=True)
-            if (is_host_stage and not self.save_tail_stage)
-            else None
-        )
-        direct_dq_dtype = (
-            self._resolve_symm_direct_grad_dtype(q.dtype, is_dkv=False)
-            if is_host_stage
-            else None
-        )
-        use_fused_dkv = False
         partial_dkv: FusedOrTupleTensor | None = None
-        eff_dq_acc = (
-            self._alloc_symm_direct_dq_view(
-                q.shape, dtype=direct_dq_dtype, zero_init=True
-            )
-            if (direct_dq_dtype is not None and self._backend_emits_hp())
-            else dq_acc
-        )
         nvtx.start(attn_arg.get_nvtx_event_name(is_bwd=True))
         match backend:
             case MagiAttentionKernelBackend.SDPA_OL:
@@ -2018,22 +1833,14 @@ class DistAttnRuntime:
                         "The fused dKV buffer requires symmetric K/V shapes, "
                         f"but got {k.shape=} and {v.shape=}."
                     )
-                    if direct_dkv_dtype is not None:
-                        partial_dk, partial_dv = self._alloc_symm_direct_dkv_views(
-                            k.shape,
-                            v.shape,
-                            dtype=direct_dkv_dtype,
-                            zero_init=True,
-                        )
-                    else:
-                        partial_dkv = torch.zeros(
-                            (k.shape[0] * 2, *k.shape[1:]),
-                            dtype=grad_dtype,
-                            device=k.device,
-                        )
-                        partial_dk, partial_dv = self._maybe_chunk(
-                            partial_dkv, num_chunks=2
-                        )
+                    partial_dkv = torch.zeros(
+                        (k.shape[0] * 2, *k.shape[1:]),
+                        dtype=grad_dtype,
+                        device=k.device,
+                    )
+                    partial_dk, partial_dv = self._maybe_chunk(
+                        partial_dkv, num_chunks=2
+                    )
                 (
                     partial_dq,
                     partial_dk,
@@ -2046,7 +1853,7 @@ class DistAttnRuntime:
                     v=v,
                     out=o,
                     lse=lse,
-                    dq=eff_dq_acc,
+                    dq=dq_acc,
                     dk=partial_dk,
                     dv=partial_dv,
                     sink=sink if is_host_stage else None,
@@ -2087,29 +1894,6 @@ class DistAttnRuntime:
                 )
             case _:
                 raise ValueError(f"Unsupported attention backend: {backend}")
-        if direct_dq_dtype is not None and not self._backend_emits_hp():
-            assert (
-                partial_dq.dtype == direct_dq_dtype
-            ), f"Expected host-stage partial_dq dtype {direct_dq_dtype}, got {partial_dq.dtype}"
-            symm_dq = self._alloc_symm_direct_dq_view(
-                q.shape, dtype=direct_dq_dtype, zero_init=False
-            )
-            symm_dq.copy_(partial_dq)
-            partial_dq = symm_dq
-        if direct_dkv_dtype is not None and not use_fused_dkv:
-            assert (
-                partial_dk.dtype == direct_dkv_dtype
-                and partial_dv.dtype == direct_dkv_dtype
-            ), (
-                f"Expected host-stage partial_dk/dv dtype {direct_dkv_dtype}, "
-                f"got {partial_dk.dtype}/{partial_dv.dtype}"
-            )
-            symm_dk, symm_dv = self._alloc_symm_direct_dkv_views(
-                k.shape, v.shape, dtype=direct_dkv_dtype, zero_init=False
-            )
-            symm_dk.copy_(partial_dk)
-            symm_dv.copy_(partial_dv)
-            partial_dk, partial_dv = symm_dk, symm_dv
         if not self.concat_dkv:
             partial_dkv = (partial_dk, partial_dv)
         elif partial_dkv is None:
@@ -3117,16 +2901,13 @@ class DistAttnRuntime:
         kv: FusedOrTupleTensor,
         lse: torch.Tensor,
         sink: torch.Tensor | None,
-        allow_symm_direct_dkv: bool = True,
     ) -> tuple[torch.Tensor, FusedOrTupleTensor, torch.Tensor | None]:
         q, o, do = self._maybe_chunk(qo_do, num_chunks=3)
 
         # NOTE: if local_dq and local_dkv calculation are skipped,
         # we need to zero-initialize them since they might be reduced later
         dq = self._init_dq_skipped_host_stage(qo_do)
-        dkv = self._init_dkv_skipped_host_stage(
-            kv, allow_symm_direct=allow_symm_direct_dkv
-        )
+        dkv = self._init_dkv_skipped_host_stage(kv)
 
         # in skipped host stage,
         # we directly calculate dsink here
@@ -3157,19 +2938,11 @@ class DistAttnRuntime:
             need_hp_dtype=(self.kernel_backend != MagiAttentionKernelBackend.FA4)
             and not self.bwd_local_dq_lp_init,
         )
-        direct_dq_dtype = self._resolve_symm_direct_grad_dtype(q.dtype, is_dkv=False)
-        if direct_dq_dtype is not None:
-            return self._alloc_symm_direct_dq_view(
-                q.shape,
-                dtype=direct_dq_dtype,
-                zero_init=True,
-            )
         return torch.zeros_like(q, dtype=dq_dtype)
 
     def _init_dkv_skipped_host_stage(
         self,
         kv: FusedOrTupleTensor,
-        allow_symm_direct: bool = True,
     ) -> FusedOrTupleTensor:
         k, v = self._maybe_chunk(kv, num_chunks=2)
         dkv_dtype = self._maybe_hp_dtype(
@@ -3178,18 +2951,6 @@ class DistAttnRuntime:
             need_hp_dtype=(self.kernel_backend != MagiAttentionKernelBackend.FA4)
             and not self.bwd_local_dkv_lp_init,
         )
-        direct_dkv_dtype = (
-            self._resolve_symm_direct_grad_dtype(k.dtype, is_dkv=True)
-            if allow_symm_direct
-            else None
-        )
-        if direct_dkv_dtype is not None:
-            return self._alloc_symm_direct_dkv_views(
-                k.shape,
-                v.shape,
-                dtype=direct_dkv_dtype,
-                zero_init=True,
-            )
         if self.concat_dkv:  # fused dkv exists only for symmetric K/V
             return torch.zeros(
                 (k.shape[0] + v.shape[0], *k.shape[1:]),

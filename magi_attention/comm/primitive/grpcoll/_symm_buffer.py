@@ -333,39 +333,6 @@ class SymmGrpCollBuffer:
             raise ValueError(f"min_slot_bytes must be >= 0, got {min_slot_bytes}")
         return int(self._buffer.ensure_capacity(int(min_slot_bytes)))
 
-    def ensure_direct_output_pool(self, min_bytes: int) -> torch.Tensor:
-        """Ensure this buffer's direct symmetric output pool holds at least ``min_bytes`` bytes.
-
-        Growing the pool deregisters the previous window and invalidates tensor views returned by
-        earlier smaller calls.
-        """
-        if min_bytes <= 0:
-            raise ValueError(f"min_bytes must be > 0, got {min_bytes}")
-        return self._buffer.ensure_direct_output_pool(int(min_bytes))
-
-    def mark_direct_output_pool_consumed(
-        self, stream: torch.cuda.Stream | None = None
-    ) -> None:
-        """Record a completion event on ``stream`` after consumers finish reading the direct output pool."""
-        _resolve_stream_ptr_and_call(
-            stream,
-            self._device_id,
-            "mark_direct_output_pool_consumed",
-            self._buffer.mark_direct_output_pool_consumed,
-        )
-
-    def allocate_symm_tensor(
-        self,
-        shape: tuple[int, ...] | list[int],
-        dtype: torch.dtype = torch.bfloat16,
-    ) -> torch.Tensor:
-        """Collectively allocate a zero-initialized NCCL symmetric-window tensor across all group ranks."""
-        return self._ctx.allocate_symm_tensor([int(d) for d in shape], dtype)
-
-    def clear_symm_tensors(self) -> None:
-        """Collectively deregister and free all user symmetric tensors on this buffer's SymmContext."""
-        self._ctx.clear_symm_tensors()
-
     def release_slot(
         self,
         slot_idx: int,

@@ -50,10 +50,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   py::class_<TransferPlan>(m, "TransferPlan")
       .def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes)
       .def_readonly("can_use_ce", &TransferPlan::can_use_ce)
-      .def_readonly("all_senders_prefer_bulk_ce", &TransferPlan::all_senders_prefer_bulk_ce)
       .def_readonly("requires_dtype_cast", &TransferPlan::requires_dtype_cast)
-      .def_property_readonly("num_chunk_tasks", [](const TransferPlan& p) { return p.chunk_tasks.size(); })
-      .def_property_readonly("num_direct_chunk_tasks", [](const TransferPlan& p) { return p.direct_chunk_tasks.size(); });
+      .def_property_readonly("num_chunk_tasks", [](const TransferPlan& p) { return p.chunk_tasks.size(); });
 
   m.def(
       "compile_group_cast_plan",
@@ -158,9 +156,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("is_closed", &SymmContext::is_closed)
       .def_property_readonly("device_id", &SymmContext::device_id)
       .def_property_readonly("group_rank", &SymmContext::group_rank)
-      .def_property_readonly("group_size", &SymmContext::group_size)
-      .def("allocate_symm_tensor", &SymmContext::allocate_symm_tensor, py::arg("sizes"), py::arg("dtype"))
-      .def("clear_symm_tensors", &SymmContext::clear_symm_tensors);
+      .def_property_readonly("group_size", &SymmContext::group_size);
 
   py::class_<SymmBuffer, std::shared_ptr<SymmBuffer>>(m, "SymmBuffer")
       .def(py::init<std::shared_ptr<SymmContext>, int, int>(), py::arg("ctx"), py::arg("buf_idx"), py::arg("num_slots"))
@@ -169,17 +165,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("slot_stride_bytes", &SymmBuffer::slot_stride_bytes)
       .def("is_slot_in_use", &SymmBuffer::is_slot_in_use, py::arg("slot_idx"))
       .def("ensure_capacity", &SymmBuffer::ensure_capacity, py::arg("min_slot_bytes"))
-      .def("ensure_direct_output_pool", &SymmBuffer::ensure_direct_output_pool, py::arg("min_bytes"))
-      .def(
-          "mark_direct_output_pool_consumed",
-          [](SymmBuffer& self, std::optional<uintptr_t> stream) {
-            std::optional<cudaStream_t> target_stream = std::nullopt;
-            if (stream.has_value()) {
-              target_stream = reinterpret_cast<cudaStream_t>(*stream);
-            }
-            self.mark_direct_output_pool_consumed(target_stream);
-          },
-          py::arg("stream") = py::none())
       .def("prepare_plan", &SymmBuffer::prepare_plan, py::arg("plan"))
       .def(
           "group_cast",

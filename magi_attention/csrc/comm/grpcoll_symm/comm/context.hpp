@@ -16,17 +16,13 @@
 
 #pragma once
 
-#include <torch/extension.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 #include <grpcoll_symm/common/config.cuh>
 #include <grpcoll_symm/common/exception.cuh>
-#include <grpcoll_symm/layout/descriptors.cuh>
 #include <grpcoll_symm/layout/workspace.cuh>
 
 #include "stream_event.hpp"
@@ -104,21 +100,6 @@ class SymmContext {
   void* peer_data_ptr(int buf_idx, int lsa_rank) const;
   void deregister_data_window(int buf_idx);
 
-  // Per-buffer monotonic direct-output symmetric pool (buf_idx in [0, kNumBuffers))
-  // for 1-hop direct remote TMA atomic group_reduce without leaking user_windows_.
-  // Growing the pool deregisters the previous window and invalidates tensor views returned by
-  // earlier smaller calls.
-  at::Tensor ensure_direct_output_pool(int buf_idx, size_t min_bytes);
-  bool has_direct_output_pool(int buf_idx) const;
-  size_t direct_output_pool_size(int buf_idx) const;
-  void deregister_direct_output_pool(int buf_idx);
-
-  // Collective symmetric user tensor allocation and LSA peer pointer resolution for
-  // single-hop direct remote TMA atomic group_reduce accumulation.
-  at::Tensor allocate_symm_tensor(const std::vector<int64_t>& sizes, at::ScalarType dtype);
-  void clear_symm_tensors();
-  bool resolve_symm_tensor(const void* ptr, size_t min_bytes, LsaPeerAddrs& out_peer_bases, uint64_t& out_self_byte_off) const noexcept;
-
   // Per-buffer epoch continuity and active zero-copy slot lease tracking across SymmBuffer lifetimes.
   uint64_t attach_buffer(int buf_idx, int num_slots);
   void detach_buffer(int buf_idx, int num_slots, uint64_t last_epoch) noexcept;
@@ -169,8 +150,6 @@ class SymmContext {
   std::vector<int> group_ranks_;
   SymmWindow workspace_window_;
   std::array<SymmWindow, kNumBuffers> data_windows_{};
-  std::array<SymmWindow, kNumBuffers> direct_out_windows_{};
-  std::vector<std::shared_ptr<SymmWindow>> user_windows_;
   std::array<uint64_t, kNumBuffers> retired_epoch_{};
   std::array<int, kNumBuffers> retired_num_slots_{};
   std::array<bool, kNumBuffers> buffer_attached_{};

@@ -3197,161 +3197,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
     timeout: int = 900
     _scale_non_dyadic: bool = True
 
-    def _assert_bf16_reduce_by_split(
-        self,
-        got_outs: torch.Tensor | list[torch.Tensor],
-        ref: tuple[list[torch.Tensor], torch.Tensor | None],
-        out_splits: Sequence[int],
-        src_indices: Sequence[Sequence[int]],
-        is_direct_1hop: bool,
-        ctx: str,
-    ) -> None:
-        ref_outs, ref_lse = ref
-        self.assertIsNone(ref_lse, msg=ctx)
-        got_list = wrap_to_list(got_outs)
-        self.assertEqual(len(got_list), len(ref_outs), msg=ctx)
-        bf16_rtol = 1.6e-2
-        off = 0
-        for sp_idx, (sz, srcs) in enumerate(zip(out_splits, src_indices)):
-            if sz == 0:
-                continue
-            k = len(srcs)
-            if k == 0:
-                bw, atol, rtol = True, 0.0, 0.0
-            elif not is_direct_1hop:
-                bw, atol, rtol = False, 4e-2, bf16_rtol
-            elif k == 1:
-                bw, atol, rtol = False, 1e-2, bf16_rtol
-            else:
-                bw, atol, rtol = False, 1.5e-2 * k, bf16_rtol
-            for g_idx, (got_g, ref_g) in enumerate(zip(got_list, ref_outs)):
-                self._assert_tensor_eq(
-                    got_g[off : off + sz],
-                    ref_g[off : off + sz],
-                    f"{ctx}/sp={sp_idx}(k={k})/g={g_idx}",
-                    bw,
-                    True,
-                    atol,
-                    rtol,
-                )
-            off += sz
-        self.assertEqual(off, ref_outs[0].size(0), msg=ctx)
-
-    def _run_direct_symm_slice_matrix(
-        self,
-        gr_buf: SymmGrpCollBuffer,
-        routes: list[SymmReduceRouteCase],
-        cases: Sequence[
-            tuple[torch.dtype, torch.dtype, Sequence[tuple[int, ...]], float | None]
-        ],
-        layout: tuple[int, int, float],
-        seeds: tuple[int, int, int, int],
-        mixed_fb: bool = False,
-    ) -> None:
-        ws, rank = self.world_size, self.rank
-        row_pad, row_lead, sentinel = layout
-        seed_in, seed_out, seed_stride, rank_mul = seeds
-        max_out = max(
-            sum(rc.output_split_sizes_per_rank[r]) for rc in routes for r in range(ws)
-        )
-        stride = max_out + row_pad
-        total_rows, rank_off = stride * ws + row_pad, rank * stride + row_lead
-
-        for dt_idx, (in_dt, out_dt, shapes, tol) in enumerate(cases):
-            pools = [
-                gr_buf.allocate_symm_tensor((total_rows, *sh), dtype=out_dt)
-                for sh in shapes
-            ]
-            if mixed_fb:
-                for pt in pools:
-                    self.assertEqual(int(pt.count_nonzero().item()), 0)
-
-            for rc in routes:
-                _, out_sp, _, src_idxs, in_tok, out_tok = self._reduce_local_route(rc)
-                s_off = dt_idx * seed_stride + rank * rank_mul
-                inputs = self._seed_group(in_tok, shapes, in_dt, seed_in + s_off)
-                inits = self._seed_group(out_tok, shapes, out_dt, seed_out + s_off)
-                ref = self._exact_ref(inputs, rc, init_outs=inits, cd=out_dt)
-                hd: dict[str, GrpCollHandle | None] = {}
-
-                for ao in (False, True):
-                    views = []
-                    for g, pool_g in enumerate(pools):
-                        pool_g.fill_(sentinel)
-                        vg = pool_g[rank_off : rank_off + out_tok]
-                        vg.copy_(inits[g])
-                        views.append(vg)
-                    u_in, u_vw = _unwrap_single(inputs), _unwrap_single(views)
-                    if tol is None:
-                        got = self._run_reduce(
-                            u_in, rc, out=u_vw, ao=ao, cd=out_dt, hd=hd
-                        )
-                        assert not isinstance(got, tuple)
-                        self._assert_bf16_reduce_by_split(
-                            got,
-                            ref,
-                            out_sp,
-                            src_idxs,
-                            is_direct_1hop=(in_dt == _BF16),
-                            ctx=f"{rc.name}/ao={ao}/in={in_dt}",
-                        )
-                    else:
-                        self._verify_reduce(
-                            u_in,
-                            rc,
-                            ref,
-                            out=u_vw,
-                            ao=ao,
-                            cd=out_dt,
-                            hd=hd,
-                            bw=False,
-                            tol=tol,
-                        )
-                    for pg in pools:
-                        self.assertTrue(
-                            bool(torch.all(pg[:rank_off] == sentinel).item())
-                        )
-                        self.assertTrue(
-                            bool(torch.all(pg[rank_off + out_tok :] == sentinel).item())
-                        )
-
-                if mixed_fb and len(shapes) == 2:
-                    pools[0].fill_(0.0)
-                    mg0 = pools[0][rank_off : rank_off + out_tok]
-                    mg0.copy_(inits[0])
-                    if tol is None:
-                        got_fb = self._run_reduce(
-                            inputs,
-                            rc,
-                            out=[mg0, inits[1].clone()],
-                            ao=True,
-                            cd=out_dt,
-                            hd=hd,
-                        )
-                        assert not isinstance(got_fb, tuple)
-                        self._assert_bf16_reduce_by_split(
-                            got_fb,
-                            ref,
-                            out_sp,
-                            src_idxs,
-                            is_direct_1hop=False,
-                            ctx=f"{rc.name}/mixed_fb/in={in_dt}",
-                        )
-                    else:
-                        self._verify_reduce(
-                            inputs,
-                            rc,
-                            ref,
-                            out=[mg0, inits[1].clone()],
-                            ao=True,
-                            cd=out_dt,
-                            hd=hd,
-                            bw=False,
-                            tol=tol,
-                        )
-            del pools
-            gr_buf.clear_symm_tensors()
-
     def _run_fp64_bitwise_match_vs_a2av(
         self, route_cases: list[SymmReduceRouteCase]
     ) -> None:
@@ -4732,146 +4577,97 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 wu.wait_post_process()
                 torch.testing.assert_close(uo, u_ref, atol=1e-3, rtol=1e-3)
 
-    def _run_direct_symm_output_and_tma_bulk_optimizations(
-        self, mixed_case: SymmReduceRouteCase
-    ) -> None:
+    def _run_tma_bulk_and_slot_wrap_optimizations(self) -> None:
         ws, rank = self.world_size, self.rank
-        gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
-            self.process_group, GrpCollBufferName.GroupReduceDefault
-        )
 
-        d_routes: list[SymmReduceRouteCase] = [mixed_case]
         if ws >= 2:
-            sp_97 = [[97] * (ws - 1) for _ in range(ws)]
-            dst_97 = [[d for d in range(ws) if d != r] for r in range(ws)]
-            src_97 = [[[s] for s in range(ws) if s != r] for r in range(ws)]
-            d_routes.append(
-                SymmReduceRouteCase(
-                    "direct_symm_1src_a2a_multichunk", ws, sp_97, sp_97, dst_97, src_97
-                )
-            )
-            d_routes.append(
-                self._make_all_fanin_reduce_route("direct_symm_balanced_fanin", 73)
-            )
-
-        try:
-            g1, g2 = ((4, 64),), ((4, 64), (4, 64))
-            cases_a = (
-                (_BF16, _BF16, g2, None),
-                (_FP16, _FP16, g1, 1e-2),
-                (_FP32, _FP32, g2, 1e-4),
-                (_FP32, _BF16, g2, None),
-            )
-            self._run_direct_symm_slice_matrix(
-                gr_buf,
-                d_routes,
-                cases_a,
-                (16, 3, -7.5),
-                (990000, 995000, 131, 11),
-                True,
-            )
-
-            if ws >= 2:
-                odd_rc = self._make_odd_straddling_reduce_route("odd_straddling_splits")
-                _, _, _, _, o_in, o_out = self._reduce_local_route(odd_rc)
-                o_hd: dict[str, GrpCollHandle | None] = {}
-                for (o_dt, o_tol), acc in itertools.product(
-                    ((_BF16, 2e-2), (_FP16, 1e-2), (_FP32, 1e-5), (_FP64, 1e-11)),
-                    (False, True),
-                ):
-                    xo, io = self._seed((o_in, 1, 8), o_dt, 1010000 + rank), self._seed(
-                        (o_out, 1, 8), o_dt, 1015000 + rank
-                    )
-                    ref = self._exact_ref(
-                        [xo], odd_rc, init_outs=[io] if acc else None, acc=acc, cd=o_dt
-                    )
-                    o_kw = dict(acc=acc, det=False, hd=o_hd, bw=False, tol=o_tol)
-                    o_cl = io.clone() if acc else None
-                    self._verify_reduce(xo, odd_rc, ref, out=o_cl, **o_kw)
-
-            c_tok = 131
-            ring_rc = self._make_ring_reduce_route(
-                "multi_subchunk_cast_tma_ring", c_tok
-            )
-            for s_dt, c_dt, tol_c in (
-                (_FP32, _BF16, 2e-2),
-                (_FP32, _FP16, 1e-2),
-                (_FP64, _BF16, 2e-2),
-                (_BF16, _FP32, 1e-5),
+            odd_rc = self._make_odd_straddling_reduce_route("odd_straddling_splits")
+            _, _, _, _, o_in, o_out = self._reduce_local_route(odd_rc)
+            o_hd: dict[str, GrpCollHandle | None] = {}
+            for (o_dt, o_tol), acc in itertools.product(
+                ((_BF16, 2e-2), (_FP16, 1e-2), (_FP32, 1e-5), (_FP64, 1e-11)),
+                (False, True),
             ):
-                xc = self._seed((c_tok, 8, 64), s_dt, 1020000 + rank)
-                ic = self._seed((c_tok, 8, 64), s_dt, 1025000 + rank)
-                ref = self._exact_ref([xc], ring_rc, init_outs=[ic], cd=c_dt)
-                bw = not (s_dt == _FP64 and c_dt in (_BF16, _FP16))
-                c_kw = dict(ao=True, cd=c_dt, det=True, bw=bw, tol=tol_c)
-                self._verify_reduce(xc, ring_rc, ref, out=ic.clone(), **c_kw)
+                xo, io = self._seed((o_in, 1, 8), o_dt, 1010000 + rank), self._seed(
+                    (o_out, 1, 8), o_dt, 1015000 + rank
+                )
+                ref = self._exact_ref(
+                    [xo], odd_rc, init_outs=[io] if acc else None, acc=acc, cd=o_dt
+                )
+                o_kw = dict(acc=acc, det=False, hd=o_hd, bw=False, tol=o_tol)
+                o_cl = io.clone() if acc else None
+                self._verify_reduce(xo, odd_rc, ref, out=o_cl, **o_kw)
 
-            for lh in (3, 4):
-                xl = self._seed((c_tok, lh, 64), _FP32, 1030000 + rank)
-                li = self._seed((c_tok, lh), _FP32, 1035000 + rank)
-                ixl = self._seed((c_tok, lh, 64), _FP32, 1037000 + rank)
-                ill = self._seed((c_tok, lh), _FP32, 1039000 + rank)
-                ref_l = self._exact_ref(
-                    [xl], ring_rc, init_outs=[ixl], il=li, init_lse=ill, cd=_BF16
-                )
-                rl_kw = dict(il=li, ol=ill.clone(), ao=True, cd=_BF16, bw=False)
-                self._verify_reduce(
-                    xl, ring_rc, ref_l, out=ixl.clone(), tol=2e-2, **rl_kw
-                )
+        c_tok = 131
+        ring_rc = self._make_ring_reduce_route("multi_subchunk_cast_tma_ring", c_tok)
+        for s_dt, c_dt, tol_c in (
+            (_FP32, _BF16, 2e-2),
+            (_FP32, _FP16, 1e-2),
+            (_FP64, _BF16, 2e-2),
+            (_BF16, _FP32, 1e-5),
+        ):
+            xc = self._seed((c_tok, 8, 64), s_dt, 1020000 + rank)
+            ic = self._seed((c_tok, 8, 64), s_dt, 1025000 + rank)
+            ref = self._exact_ref([xc], ring_rc, init_outs=[ic], cd=c_dt)
+            bw = not (s_dt == _FP64 and c_dt in (_BF16, _FP16))
+            c_kw = dict(ao=True, cd=c_dt, det=True, bw=bw, tol=tol_c)
+            self._verify_reduce(xc, ring_rc, ref, out=ic.clone(), **c_kw)
 
-            if ws >= 2:
-                w_tok = 64
-                w_symm = gr_buf.allocate_symm_tensor((w_tok, 4, 64), dtype=_BF16)
-                wx_r, wx_f = self._seed(
-                    (w_tok, 4, 64), _BF16, 1040000 + rank
-                ), self._seed((w_tok * ws, 4, 64), _BF16, 1042000 + rank)
-                fan_rc, rw_rc, cw_rc = (
-                    self._make_all_fanin_reduce_route("wrap_fan", w_tok),
-                    self._make_ring_reduce_route("wrap_ring", w_tok),
-                    self._ring_cast_route(w_tok, "wrap_cast"),
+        for lh in (3, 4):
+            xl = self._seed((c_tok, lh, 64), _FP32, 1030000 + rank)
+            li = self._seed((c_tok, lh), _FP32, 1035000 + rank)
+            ixl = self._seed((c_tok, lh, 64), _FP32, 1037000 + rank)
+            ill = self._seed((c_tok, lh), _FP32, 1039000 + rank)
+            ref_l = self._exact_ref(
+                [xl], ring_rc, init_outs=[ixl], il=li, init_lse=ill, cd=_BF16
+            )
+            rl_kw = dict(il=li, ol=ill.clone(), ao=True, cd=_BF16, bw=False)
+            self._verify_reduce(xl, ring_rc, ref_l, out=ixl.clone(), tol=2e-2, **rl_kw)
+
+        if ws >= 2:
+            w_tok = 64
+            wx_r, wx_f = self._seed((w_tok, 4, 64), _BF16, 1040000 + rank), self._seed(
+                (w_tok * ws, 4, 64), _BF16, 1042000 + rank
+            )
+            fan_rc, rw_rc, cw_rc = (
+                self._make_all_fanin_reduce_route("wrap_fan", w_tok),
+                self._make_ring_reduce_route("wrap_ring", w_tok),
+                self._ring_cast_route(w_tok, "wrap_cast"),
+            )
+            zi = torch.zeros_like(wx_r)
+            ref_rw = self._exact_ref([wx_r], rw_rc, init_outs=[zi], cd=_BF16)[0][0]
+            ref_fw = self._exact_ref([wx_f], fan_rc, init_outs=[zi], cd=_BF16)[0][0]
+            hd_d: dict[str, GrpCollHandle | None] = {}
+            hd_f: dict[str, GrpCollHandle | None] = {}
+            hd_c: dict[str, GrpCollHandle | None] = {}
+            gc_def = GrpCollBufferName.GroupCastDefault
+            for _ in range(6):
+                w_out = torch.zeros_like(wx_r)
+                self._run_reduce(
+                    wx_r, rw_rc, out=w_out, ao=True, det=False, buf=gc_def, hd=hd_d
                 )
-                zi = torch.zeros_like(wx_r)
-                ref_rw = self._exact_ref([wx_r], rw_rc, init_outs=[zi], cd=_BF16)[0][0]
-                ref_fw = self._exact_ref([wx_f], fan_rc, init_outs=[zi], cd=_BF16)[0][0]
-                hd_d: dict[str, GrpCollHandle | None] = {}
-                hd_f: dict[str, GrpCollHandle | None] = {}
-                hd_c: dict[str, GrpCollHandle | None] = {}
-                gc_def = GrpCollBufferName.GroupCastDefault
-                for _ in range(6):
-                    w_symm.zero_()
-                    self._run_reduce(
-                        wx_r, rw_rc, out=w_symm, ao=True, det=False, buf=gc_def, hd=hd_d
-                    )
-                    self.assertTrue(torch.equal(w_symm, ref_rw))
-                    mp = torch.zeros_like(wx_r)
-                    self._run_reduce(
-                        wx_f, fan_rc, out=mp, det=False, buf=gc_def, hd=hd_f
-                    )
-                    torch.testing.assert_close(
-                        mp.float(), ref_fw.float(), atol=2e-2, rtol=2e-2
-                    )
-                    dp = torch.zeros_like(wx_r)
-                    self._run_reduce(
-                        wx_f, fan_rc, out=dp, ao=True, det=True, buf=gc_def, hd=hd_f
-                    )
-                    self.assertTrue(torch.equal(dp, ref_fw))
-                    w_zc = self._call_cast(
-                        wx_r, cw_rc, ao=True, zc=True, buf=gc_def, hd=hd_c
-                    )
-                    assert isinstance(w_zc, GrpCollSymmCastResult)
-                    self.assertTrue(torch.equal(w_zc.wait_post_process(), ref_rw))
-                    w_zc.release()
-                del w_symm
-        finally:
-            gr_buf.clear_symm_tensors()
+                self.assertTrue(torch.equal(w_out, ref_rw))
+                mp = torch.zeros_like(wx_r)
+                self._run_reduce(wx_f, fan_rc, out=mp, det=False, buf=gc_def, hd=hd_f)
+                torch.testing.assert_close(
+                    mp.float(), ref_fw.float(), atol=2e-2, rtol=2e-2
+                )
+                dp = torch.zeros_like(wx_r)
+                self._run_reduce(
+                    wx_f, fan_rc, out=dp, ao=True, det=True, buf=gc_def, hd=hd_f
+                )
+                self.assertTrue(torch.equal(dp, ref_fw))
+                w_zc = self._call_cast(
+                    wx_r, cw_rc, ao=True, zc=True, buf=gc_def, hd=hd_c
+                )
+                assert isinstance(w_zc, GrpCollSymmCastResult)
+                self.assertTrue(torch.equal(w_zc.wait_post_process(), ref_rw))
+                w_zc.release()
 
     def _run_unequal_width_multigroup_reduce_matrix(
         self, mixed_case: SymmReduceRouteCase, alt_case: SymmReduceRouteCase
     ) -> None:
         ws, rank = self.world_size, self.rank
-        gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
-            self.process_group, GrpCollBufferName.GroupReduceDefault
-        )
         mla = ((4, 192), (4, 128))
         shape_specs = (mla, ((2, 160), (4, 48), (1, 128)))
         ops: tuple[GroupReduceOp, ...] = ("sum", "avg")
@@ -4975,18 +4771,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                             m_in, odd_rc, m_ref, out=o_cl, ao=ao, **m_kw
                         )
 
-        try:
-            cases_b = (
-                (_BF16, _BF16, mla, None),
-                (_FP32, _BF16, mla, None),
-                (_FP32, _FP32, mla, 1e-4),
-            )
-            self._run_direct_symm_slice_matrix(
-                gr_buf, [mixed_case], cases_b, (12, 2, -6.25), (1140000, 1145000, 50, 5)
-            )
-        finally:
-            gr_buf.clear_symm_tensors()
-
     def _execute_full_symm_reduce_suite(self) -> None:
         ws = self.world_size
         r_cases, c_cases = generate_symm_reduce_route_cases(
@@ -5010,7 +4794,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 r_cases[2], r_cases[3]
             )
             self._run_fanin_skew_and_deterministic_toggle_matrix(r_cases[2], r_cases[3])
-            self._run_direct_symm_output_and_tma_bulk_optimizations(r_cases[2])
+            self._run_tma_bulk_and_slot_wrap_optimizations()
             self._run_unequal_width_multigroup_reduce_matrix(r_cases[2], r_cases[3])
         dist.barrier(device_ids=[torch.cuda.current_device()])
 

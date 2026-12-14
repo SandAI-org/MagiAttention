@@ -230,91 +230,31 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 _verify_ring_cast(bufs[3], 3, tag=1)
                 _verify_ring_reduce(bufs[3], 3, tag=2)
 
-                # Regression check: back-to-back user symmetric window allocations resolve
-                # cleanly for 2-group direct symmetric-output group_reduce.
-                adj_t0 = ctx.allocate_symm_tensor([4, 32], torch.float32)
-                adj_t1 = ctx.allocate_symm_tensor([4, 32], torch.float32)
-                adj_t0.fill_(10.0)
-                adj_t1.fill_(20.0)
+                # Growing data window while a deferred reduce is pending must flush cleanly
+                # (this also acquires reduce_stream() while external_hp_streams are held, reaching active_streams == 5).
                 _, reduce_2g_plan = _make_ring_plans(rank, ws, input_tb=(128, 128))
                 reduce_2g_prepared = bufs[3].prepare_plan(reduce_2g_plan)
                 in_g0 = _full_cell(float(rank + 1))
                 in_g1 = _full_cell(float((rank + 1) * 3))
                 prev_rank_1 = float(((rank - 1) % ws) + 1)
-
-                def _assert_2g_acc(out0: torch.Tensor, out1: torch.Tensor) -> None:
-                    self.assertTrue(torch.equal(out0, _full_cell(10.0 + prev_rank_1)))
-                    self.assertTrue(
-                        torch.equal(out1, _full_cell(20.0 + prev_rank_1 * 3.0))
-                    )
-
-                def _run_2g_reduce(outs: list[torch.Tensor]) -> Any:
-                    return bufs[3].group_reduce(
-                        inputs=[in_g0, in_g1],
-                        plan=reduce_2g_prepared,
-                        outputs=outs,
-                        reduce_op="sum",
-                        acc_reduce=True,
-                    )[2]
-
-                adj_ev = _run_2g_reduce([adj_t0, adj_t1])
-                adj_ev.wait(int(torch.cuda.current_stream(dev).cuda_stream))
-                adj_ev.release()
-                _assert_2g_acc(adj_t0, adj_t1)
-                ctx.clear_symm_tensors()
-
-                # Verify monotonic per-buffer direct_out_windows_ pool lifecycle:
-                # validation, initial allocation, zero-sync smaller reuse, monotonic growth,
-                # deferred-reduce draining on growth, and 1-hop group_reduce into sliced views.
-                for bad_bytes, pat in (
-                    (0, "ensure_direct_output_pool|min_bytes"),
-                    ((1 << 64) - 100, "min_bytes overflows"),
-                ):
-                    with self.assertRaisesRegex(RuntimeError, pat):
-                        bufs[3].ensure_direct_output_pool(bad_bytes)
-
-                pool_init = bufs[3].ensure_direct_output_pool(64 * 1024)
-                self.assertEqual(pool_init.dtype, torch.uint8)
-                self.assertEqual(pool_init.ndim, 1)
-                self.assertGreaterEqual(pool_init.numel(), 64 * 1024)
-                self.assertEqual(pool_init.data_ptr() % 4096, 0)
-
-                torch.cuda.synchronize(dev)
-                torch.cuda.set_sync_debug_mode("error")
-                try:
-                    pool_reuse = bufs[3].ensure_direct_output_pool(16 * 1024)
-                    self.assertEqual(pool_reuse.numel(), pool_init.numel())
-                    self.assertEqual(pool_reuse.data_ptr(), pool_init.data_ptr())
-                finally:
-                    torch.cuda.set_sync_debug_mode(0)
-
-                pool_grown = bufs[3].ensure_direct_output_pool(1024 * 1024)
-                self.assertGreater(pool_grown.numel(), pool_init.numel())
-                self.assertEqual(pool_grown.data_ptr() % 4096, 0)
-
-                # Slice two 256B-aligned regions and run 1-hop 2-group group_reduce.
-                g0_bytes = 4 * 32 * 4
-                view_g0 = pool_grown[:g0_bytes].view(torch.float32).view(4, 32)
-                view_g1 = (
-                    pool_grown[512 : 512 + g0_bytes].view(torch.float32).view(4, 32)
-                )
-                view_g0.fill_(10.0)
-                view_g1.fill_(20.0)
-                dir_done = _run_2g_reduce([view_g0, view_g1])
-                dir_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
-                dir_done.release()
-                _assert_2g_acc(view_g0, view_g1)
-
-                # Growing direct-output pool while a deferred reduce is pending must flush cleanly
-                # (this also acquires reduce_stream() while external_hp_streams are held, reaching active_streams == 5).
-                view_g0.fill_(1.0)
-                view_g1.fill_(2.0)
-                pending_done = _run_2g_reduce([view_g0, view_g1])
-                pool_grown2 = bufs[3].ensure_direct_output_pool(2 * 1024 * 1024)
-                self.assertGreater(pool_grown2.numel(), pool_grown.numel())
+                out_g0 = _full_cell(10.0)
+                out_g1 = _full_cell(20.0)
+                pending_done = bufs[3].group_reduce(
+                    inputs=[in_g0, in_g1],
+                    plan=reduce_2g_prepared,
+                    outputs=[out_g0, out_g1],
+                    reduce_op="sum",
+                    acc_reduce=True,
+                )[2]
+                grown_b3 = bufs[3].ensure_capacity(2 * 1024 * 1024)
+                self.assertGreaterEqual(grown_b3, 4 * 1024 * 1024)
                 pending_done.release()
+                self.assertTrue(torch.equal(out_g0, _full_cell(10.0 + prev_rank_1)))
+                self.assertTrue(
+                    torch.equal(out_g1, _full_cell(20.0 + prev_rank_1 * 3.0))
+                )
 
-                # Growing direct-output pool while a zero-copy slot lease is active on that buf_idx fails fast.
+                # Growing data window while a zero-copy slot lease is active on that buf_idx fails fast.
                 buf0_cast_prepared = bufs[0].prepare_plan(cast_plan)
                 _, _, zc_slot, zc_epoch, zc_done = bufs[0].group_cast(
                     inputs=[in_g0],
@@ -325,7 +265,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 zc_done.release()
                 try:
                     with self.assertRaisesRegex(RuntimeError, "zero-copy slot"):
-                        bufs[0].ensure_direct_output_pool(64 * 1024)
+                        bufs[0].ensure_capacity(2 * 1024 * 1024)
                 finally:
                     bufs[0].release_slot(
                         zc_slot,
@@ -642,11 +582,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 gr_qo_buf = grpcoll_buffer_mgr.get_symm_buffer(
                     self.process_group, GrpCollBufferName.GroupReduceQO
                 )
-                with self.assertRaisesRegex(ValueError, "min_bytes must be > 0"):
-                    gr_qo_buf.ensure_direct_output_pool(0)
-                py_pool = gr_qo_buf.ensure_direct_output_pool(64 * 1024)
-                self.assertEqual(py_pool.dtype, torch.uint8)
-                self.assertGreaterEqual(py_pool.numel(), 64 * 1024)
+                self.assertEqual(gr_qo_buf.num_slots, symm.kMaxSlots)
                 torch.cuda.synchronize(dev)
                 dist.barrier(self.process_group, device_ids=[dev])
             finally:

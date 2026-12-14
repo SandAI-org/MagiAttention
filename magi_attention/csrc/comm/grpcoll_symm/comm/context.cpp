@@ -412,35 +412,15 @@ void drain_nccl_comm_noexcept(ncclComm_t comm) noexcept {
   } while (async_state == ncclInProgress);
 }
 
-void deregister_window_list(std::vector<std::shared_ptr<SymmWindow>>& windows) {
-  while (!windows.empty()) {
-    std::shared_ptr<SymmWindow> user_win = std::move(windows.back());
-    windows.pop_back();
-    if (user_win != nullptr && user_win->is_registered()) {
-      user_win->deregister();
-    }
-  }
-}
-
-size_t grow_or_register_buffer_window(
-    SymmWindow& win,
-    ncclComm* comm,
-    size_t min_bytes,
-    int group_size,
-    int device_id,
-    int buf_idx,
-    int active_leases,
-    bool is_direct_pool) {
-  const char* fn_name = is_direct_pool ? "ensure_direct_output_pool" : "ensure_data_window";
-  const char* window_label = is_direct_pool ? "symmetric direct output pool" : "symmetric data window";
-  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, std::string(fn_name) + " requires min_bytes in (0, SIZE_MAX - (kSlotAlignBytes - 1)]");
+size_t grow_or_register_data_window(SymmWindow& win, ncclComm* comm, size_t min_bytes, int group_size, int device_id, int buf_idx, int active_leases) {
+  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, "ensure_data_window requires min_bytes in (0, SIZE_MAX - (kSlotAlignBytes - 1)]");
 
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id));
   const size_t target_bytes = align_up(min_bytes, kSlotAlignBytes);
   if (!win.is_registered() || win.size() < target_bytes) {
     SYMM_HOST_ASSERT(
         active_leases == 0,
-        "Cannot grow or register " + std::string(window_label) + " for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_leases) +
+        "Cannot grow or register symmetric data window for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_leases) +
             " zero-copy slot lease(s) are active");
     if (win.is_registered()) {
       CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
@@ -452,49 +432,6 @@ size_t grow_or_register_buffer_window(
     }
   }
   return win.size();
-}
-
-void deregister_buffer_window(SymmWindow& win, int buf_idx, int active_leases, int device_id, const char* window_label) {
-  SYMM_HOST_ASSERT(
-      active_leases == 0,
-      "Cannot deregister " + std::string(window_label) + " for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_leases) +
-          " zero-copy slot lease(s) are active");
-  if (!win.is_registered()) {
-    return;
-  }
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id));
-  CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-  win.deregister();
-}
-
-bool try_resolve_window_ptr(
-    const SymmWindow& win,
-    uintptr_t ptr,
-    size_t min_bytes,
-    int group_size,
-    LsaPeerAddrs& out_peer_bases,
-    uint64_t& out_self_byte_off,
-    bool& out_matched_address) noexcept {
-  if (!win.is_registered()) {
-    return false;
-  }
-  const uintptr_t base = reinterpret_cast<uintptr_t>(win.local_ptr());
-  const size_t win_sz = win.size();
-  const bool in_window = (min_bytes == 0) ? (ptr >= base && (ptr - base) <= win_sz) : (ptr >= base && (ptr - base) < win_sz);
-  if (!in_window) {
-    return false;
-  }
-  out_matched_address = true;
-  const size_t byte_off = static_cast<size_t>(ptr - base);
-  if (min_bytes > win_sz - byte_off) {
-    return false;
-  }
-  const auto& peer_bases = win.lsa_peer_addrs();
-  for (int r = 0; r < group_size; ++r) {
-    out_peer_bases.addr[r] = static_cast<uintptr_t>(peer_bases[static_cast<size_t>(r)]);
-  }
-  out_self_byte_off = static_cast<uint64_t>(byte_off);
-  return true;
 }
 
 } // namespace
@@ -752,11 +689,7 @@ void SymmContext::close_impl(bool from_dtor) {
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
 
-  deregister_window_list(user_windows_);
   for (int b = 0; b < kNumBuffers; ++b) {
-    if (direct_out_windows_[static_cast<size_t>(b)].is_registered()) {
-      direct_out_windows_[static_cast<size_t>(b)].deregister();
-    }
     if (data_windows_[static_cast<size_t>(b)].is_registered()) {
       data_windows_[static_cast<size_t>(b)].deregister();
     }
@@ -777,7 +710,7 @@ size_t SymmContext::ensure_data_window(int buf_idx, size_t min_bytes) {
   check_open();
   check_buf_idx(buf_idx);
   const size_t idx = static_cast<size_t>(buf_idx);
-  return grow_or_register_buffer_window(data_windows_[idx], comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], /*is_direct_pool=*/false);
+  return grow_or_register_data_window(data_windows_[idx], comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx]);
 }
 
 bool SymmContext::has_data_window(int buf_idx) const {
@@ -812,109 +745,16 @@ void SymmContext::deregister_data_window(int buf_idx) {
   check_open();
   check_buf_idx(buf_idx);
   const size_t idx = static_cast<size_t>(buf_idx);
-  deregister_buffer_window(data_windows_[idx], buf_idx, active_slot_leases_[idx], device_id_, "symmetric data window");
-}
-
-at::Tensor SymmContext::ensure_direct_output_pool(int buf_idx, size_t min_bytes) {
-  check_open();
-  check_buf_idx(buf_idx);
-  const size_t idx = static_cast<size_t>(buf_idx);
-  SymmWindow& pool_win = direct_out_windows_[idx];
-  const size_t win_bytes =
-      grow_or_register_buffer_window(pool_win, comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], /*is_direct_pool=*/true);
-
-  SYMM_HOST_ASSERT(win_bytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "ensure_direct_output_pool window size exceeds int64_t");
-  const auto opts = torch::TensorOptions().dtype(at::kByte).device(torch::kCUDA, device_id_);
-  return torch::from_blob(pool_win.local_ptr(), {static_cast<int64_t>(win_bytes)}, opts);
-}
-
-bool SymmContext::has_direct_output_pool(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return direct_out_windows_[static_cast<size_t>(buf_idx)].is_registered();
-}
-
-size_t SymmContext::direct_output_pool_size(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return direct_out_windows_[static_cast<size_t>(buf_idx)].size();
-}
-
-void SymmContext::deregister_direct_output_pool(int buf_idx) {
-  check_open();
-  check_buf_idx(buf_idx);
-  const size_t idx = static_cast<size_t>(buf_idx);
-  deregister_buffer_window(direct_out_windows_[idx], buf_idx, active_slot_leases_[idx], device_id_, "symmetric direct output pool");
-}
-
-at::Tensor SymmContext::allocate_symm_tensor(const std::vector<int64_t>& sizes, at::ScalarType dtype) {
-  check_open();
-  SYMM_HOST_ASSERT(!sizes.empty(), "allocate_symm_tensor requires at least 1 dimension");
   SYMM_HOST_ASSERT(
-      dtype == at::kBFloat16 || dtype == at::kHalf || dtype == at::kFloat || dtype == at::kDouble, "allocate_symm_tensor dtype must be bf16, fp16, fp32, or fp64");
-
-  size_t numel = 1;
-  for (int64_t dim_sz : sizes) {
-    SYMM_HOST_ASSERT(dim_sz >= 0, "allocate_symm_tensor dimensions must be non-negative");
-    const size_t d_u = static_cast<size_t>(dim_sz);
-    if (d_u == 0) {
-      numel = 0;
-    } else if (numel > 0) {
-      SYMM_HOST_ASSERT(numel <= std::numeric_limits<size_t>::max() / d_u, "allocate_symm_tensor element count overflow");
-      numel *= d_u;
-    }
-  }
-
-  const size_t elem_bytes = static_cast<size_t>(c10::elementSize(dtype));
-  SYMM_HOST_ASSERT(numel == 0 || numel <= kMaxSlotAlignableSize / elem_bytes, "allocate_symm_tensor byte size overflow");
-  const size_t raw_bytes = numel * elem_bytes;
-  const size_t alloc_bytes = align_up(std::max<size_t>(kSlotAlignBytes, raw_bytes), kSlotAlignBytes);
-
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
-  auto user_win = std::make_shared<SymmWindow>(comm_, alloc_bytes, group_size_, device_id_);
-  void* local_ptr = user_win->local_ptr();
-  user_windows_.push_back(std::move(user_win));
-
-  const auto opts = torch::TensorOptions().dtype(dtype).device(torch::kCUDA, device_id_);
-  return torch::from_blob(local_ptr, sizes, opts);
-}
-
-void SymmContext::clear_symm_tensors() {
-  check_open();
-  if (user_windows_.empty()) {
+      active_slot_leases_[idx] == 0,
+      "Cannot deregister symmetric data window for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_slot_leases_[idx]) +
+          " zero-copy slot lease(s) are active");
+  if (!data_windows_[idx].is_registered()) {
     return;
   }
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
   CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-  deregister_window_list(user_windows_);
-}
-
-bool SymmContext::resolve_symm_tensor(const void* ptr, size_t min_bytes, LsaPeerAddrs& out_peer_bases, uint64_t& out_self_byte_off) const noexcept {
-  if (closed_ || ptr == nullptr || (reinterpret_cast<uintptr_t>(ptr) % kDataUnitBytes) != 0) {
-    return false;
-  }
-  const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
-  bool matched_address = false;
-  for (int b = 0; b < kNumBuffers; ++b) {
-    if (try_resolve_window_ptr(direct_out_windows_[static_cast<size_t>(b)], p, min_bytes, group_size_, out_peer_bases, out_self_byte_off, matched_address)) {
-      return true;
-    }
-    if (matched_address) {
-      return false;
-    }
-  }
-  for (const auto& user_win : user_windows_) {
-    if (user_win == nullptr) {
-      continue;
-    }
-    if (try_resolve_window_ptr(*user_win, p, min_bytes, group_size_, out_peer_bases, out_self_byte_off, matched_address)) {
-      return true;
-    }
-    if (matched_address) {
-      return false;
-    }
-  }
-  return false;
+  data_windows_[idx].deregister();
 }
 
 uint64_t SymmContext::attach_buffer(int buf_idx, int num_slots) {

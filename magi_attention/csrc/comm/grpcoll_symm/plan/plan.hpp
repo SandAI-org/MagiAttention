@@ -84,10 +84,8 @@ struct TransferPlan {
   // Sender transfer descriptors on this rank.
   std::vector<CeSegment> ce_segments;
   std::vector<ChunkTask> chunk_tasks;
-  std::vector<ChunkTask> direct_chunk_tasks;
 
   // Owner reduction descriptors on this rank (populated when kind == TransferPlanKind::kReduce).
-  bool all_senders_prefer_bulk_ce = false;
   std::vector<ReduceSplitDesc> reduce_splits;
   std::vector<ReduceSrcEntry> reduce_src_entries;
 };

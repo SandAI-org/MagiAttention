@@ -127,50 +127,6 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             print(msg, flush=True)
 
     @contextmanager
-    def _track_direct_pool_reduces(self) -> Iterator[list[int]]:
-        observed_bufs: list[int] = []
-        orig_gr = SymmGrpCollBuffer.group_reduce
-
-        def _spying_gr(buf_self: SymmGrpCollBuffer, *args: Any, **kwargs: Any) -> Any:
-            inputs = kwargs["inputs"] if "inputs" in kwargs else args[0]
-            outputs = kwargs.get("outputs", args[2] if len(args) > 2 else None)
-            reduce_op = kwargs.get("reduce_op", args[3] if len(args) > 3 else "sum")
-            acc_reduce = kwargs.get("acc_reduce", args[4] if len(args) > 4 else True)
-            comm_dtype = kwargs.get("comm_dtype", args[5] if len(args) > 5 else None)
-            deterministic = kwargs.get(
-                "deterministic", args[10] if len(args) > 10 else False
-            )
-            if (
-                buf_self.buf_idx in (1, 3)
-                and reduce_op == "sum"
-                and acc_reduce
-                and not deterministic
-                and outputs
-            ):
-                pool = buf_self.ensure_direct_output_pool(1)
-                base, end = pool.data_ptr(), pool.data_ptr() + pool.numel()
-                eff_c = inputs[0].dtype if comm_dtype is None else comm_dtype
-                if eff_c == outputs[0].dtype and all(
-                    base
-                    <= (
-                        g.data_ptr()
-                        if g.numel() > 0
-                        else g.untyped_storage().data_ptr()
-                        + g.storage_offset() * g.element_size()
-                    )
-                    <= end
-                    for g in outputs
-                ):
-                    observed_bufs.append(buf_self.buf_idx)
-            return orig_gr(buf_self, *args, **kwargs)
-
-        setattr(SymmGrpCollBuffer, "group_reduce", _spying_gr)
-        try:
-            yield observed_bufs
-        finally:
-            setattr(SymmGrpCollBuffer, "group_reduce", orig_gr)
-
-    @contextmanager
     def _steady_zero_sync_and_no_all_gather(
         self, enabled: bool = True
     ) -> Iterator[None]:
@@ -1416,13 +1372,13 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
         qo_hp = {**bwd_hp, "MAGI_ATTENTION_QO_COMM": "1"}
         tail_hp = {**bwd_hp, "MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": "1"}
         ov1, ov0 = OverlapConfig(degree=1), OverlapConfig(degree=0)
-        for suffix, inputs, ov_cfg, extra_env, expect_direct, steady_second in (
-            ("bf16_default", bf16_in, ov3, sdpa_base, False, True),
-            ("bf16_bwd_hp", bf16_in, ov3, bwd_hp, False, True),
-            ("bf16_qo_comm", bf16_in, ov1, qo_hp, False, True),
-            ("bf16_tail_hp", bf16_in, ov3, tail_hp, False, True),
-            ("fp32_direct", fp32_in, ov3, bwd_hp, True, True),
-            ("bf16_no_overlap", bf16_in, ov0, sdpa_base, False, False),
+        for suffix, inputs, ov_cfg, extra_env, steady_second in (
+            ("bf16_default", bf16_in, ov3, sdpa_base, True),
+            ("bf16_bwd_hp", bf16_in, ov3, bwd_hp, True),
+            ("bf16_qo_comm", bf16_in, ov1, qo_hp, True),
+            ("bf16_tail_hp", bf16_in, ov3, tail_hp, True),
+            ("fp32_bwd_hp", fp32_in, ov3, bwd_hp, True),
+            ("bf16_no_overlap", bf16_in, ov0, sdpa_base, False),
         ):
             label = f"ws{ws}_mla_sdpa_{suffix}"
             a2av_ref = self._run_dist_attn_step(
@@ -1430,32 +1386,28 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             )
             torch.cat = _spying_cat  # type: ignore[assignment]
             try:
-                with self._track_direct_pool_reduces() as observed_direct:
-                    for is_steady in (False, True) if steady_second else (False,):
-                        observed_direct.clear()
-                        head_dim_cat_calls.clear()
-                        symm_check = self._run_dist_attn_step(
-                            "symm",
-                            inputs,
-                            r_m,
-                            masks_m,
-                            32,
-                            ov_cfg,
-                            extra_env=extra_env,
-                            steady_no_sync_and_no_all_gather=is_steady,
-                        )
-                        self.assertEqual(
-                            head_dim_cat_calls,
-                            [],
-                            msg=f"{label} called head_dim torch.cat",
-                        )
-                        self.assertFalse(symm_check["fuse_asymmetric_kv_on_head_dim"])
-                        self.assertIsNone(
-                            symm_check["mgr"].dist_attn_runtime._asym_fused_local_dkv
-                        )
-                        self._assert_all_symm_slots_idle()
-                        if expect_direct:
-                            self.assertIn(1, observed_direct, msg=label)
+                for is_steady in (False, True) if steady_second else (False,):
+                    head_dim_cat_calls.clear()
+                    symm_check = self._run_dist_attn_step(
+                        "symm",
+                        inputs,
+                        r_m,
+                        masks_m,
+                        32,
+                        ov_cfg,
+                        extra_env=extra_env,
+                        steady_no_sync_and_no_all_gather=is_steady,
+                    )
+                    self.assertEqual(
+                        head_dim_cat_calls,
+                        [],
+                        msg=f"{label} called head_dim torch.cat",
+                    )
+                    self.assertFalse(symm_check["fuse_asymmetric_kv_on_head_dim"])
+                    self.assertIsNone(
+                        symm_check["mgr"].dist_attn_runtime._asym_fused_local_dkv
+                    )
+                    self._assert_all_symm_slots_idle()
             finally:
                 torch.cat = orig_cat  # type: ignore[assignment]
 
@@ -1463,7 +1415,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 label, symm_check, a2av_ref, inputs, r_m, masks_m
             )
 
-    def _check_multilayer_autograd_isolation_and_direct_symm_out(self) -> None:
+    def _check_multilayer_autograd_isolation(self) -> None:
         ws = self.world_size
         self._log(
             f"[RUNNING] symm_dist_attn_sequence multilayer_autograd_isolation ws={ws}"
@@ -1472,13 +1424,12 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
         r_u = _ranges((0, sq_uneven // 2), (sq_uneven // 2, sq_uneven))
         masks_u = [AttnMaskType.CAUSAL, AttnMaskType.FULL]
 
-        for label, dtype, ov_cfg, extra_env, check_qo in (
+        for label, dtype, ov_cfg, extra_env in (
             (
                 f"ws{ws}_ffa_bf16_bwd_hp_uneven",
                 torch.bfloat16,
                 _static_ov(3),
                 {"MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "1"},
-                False,
             ),
             (
                 f"ws{ws}_sdpa_fp32_qo_uneven",
@@ -1489,7 +1440,6 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                     "MAGI_ATTENTION_QO_COMM": "1",
                     "MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "1",
                 },
-                True,
             ),
         ):
             in1, in2, a2av_1, a2av_2 = self._prepare_dual_grad_runs(
@@ -1512,10 +1462,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 qkv1, (lq1, lk1, lv1, ldo1) = self._dispatch_grad_inputs(in1, key)
                 qkv2, (lq2, lk2, lv2, ldo2) = self._dispatch_grad_inputs(in2, key)
 
-                with (
-                    self._steady_zero_sync_and_no_all_gather(True),
-                    self._track_direct_pool_reduces() as observed_direct_bufs,
-                ):
+                with self._steady_zero_sync_and_no_all_gather(True):
                     out1, _ = calc_attn(lq1, lk1, lv1, key)
                     out2, _ = calc_attn(lq2, lk2, lv2, key)
                     self._assert_all_symm_slots_idle()
@@ -1529,9 +1476,6 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                     out1.backward(ldo1)
                     self._assert_all_symm_slots_idle()
 
-                self.assertIn(1, observed_direct_bufs, msg=label)
-                if check_qo:
-                    self.assertIn(3, observed_direct_bufs, msg=label)
                 for leaf2, snap_g in zip(qkv2, snaps):
                     assert leaf2.grad is not None
                     self.assertTrue(
@@ -1717,24 +1661,20 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
                 torch.cuda.synchronize()
                 torch.cuda.set_sync_debug_mode("error")
                 try:
-                    with self._track_direct_pool_reduces() as observed_direct:
-                        with torch.cuda.stream(s1):
-                            out_a, _ = calc_attn(lqa, lka, lva, key_cs)
-                        with torch.cuda.stream(s2):
-                            out_b, _ = calc_attn(lqb, lkb, lvb, key_cs)
-                        with torch.cuda.stream(s1):
-                            out_a.backward(ldoa)
-                        with torch.cuda.stream(s2):
-                            out_b.backward(ldob)
+                    with torch.cuda.stream(s1):
+                        out_a, _ = calc_attn(lqa, lka, lva, key_cs)
+                    with torch.cuda.stream(s2):
+                        out_b, _ = calc_attn(lqb, lkb, lvb, key_cs)
+                    with torch.cuda.stream(s1):
+                        out_a.backward(ldoa)
+                    with torch.cuda.stream(s2):
+                        out_b.backward(ldob)
                 finally:
                     torch.cuda.set_sync_debug_mode(0)
                 cur_s.wait_stream(s1)
                 cur_s.wait_stream(s2)
                 torch.cuda.synchronize()
                 self._assert_all_symm_slots_idle()
-                self.assertIn(1, observed_direct)
-                if qo_flag == "1":
-                    self.assertIn(3, observed_direct)
                 self._assert_pair_grads_close(
                     f"ws{ws}_cross_stream_qo{qo_flag}", qkv_a, a2av_a, qkv_b, a2av_b
                 )
@@ -1752,20 +1692,18 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             "MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": "1",
             "MAGI_ATTENTION_MIN_CHUNKS_PER_RANK": "1",
         }
-        with self._track_direct_pool_reduces() as observed_skip_direct:
-            symm_skip, _ = self._verify_parity_case(
-                f"ws{ws}_sdpa_ol_bf16_tail_hp_asym_skip",
-                in_sk,
-                qr_skip,
-                [AttnMaskType.FULL] * ws,
-                512,
-                _static_ov(1),
-                k_ranges=kr_skip,
-                extra_env={**skip_common, "MAGI_ATTENTION_KERNEL_BACKEND": "sdpa_ol"},
-                a2av_env={**skip_common, "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"},
-                a2av_only=True,
-            )
-        self.assertEqual(observed_skip_direct, [])
+        symm_skip, _ = self._verify_parity_case(
+            f"ws{ws}_sdpa_ol_bf16_tail_hp_asym_skip",
+            in_sk,
+            qr_skip,
+            [AttnMaskType.FULL] * ws,
+            512,
+            _static_ov(1),
+            k_ranges=kr_skip,
+            extra_env={**skip_common, "MAGI_ATTENTION_KERNEL_BACKEND": "sdpa_ol"},
+            a2av_env={**skip_common, "MAGI_ATTENTION_KERNEL_BACKEND": "ffa"},
+            a2av_only=True,
+        )
         self.assertTrue(symm_skip["save_tail_stage"])
         local_skips = [
             arg.can_skip(is_bwd=True)
@@ -2006,7 +1944,7 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             self._check_no_grad_and_empty_route_presizing()
             self._check_fp64_exact_and_asymmetric_mla()
             self._check_mla_asymmetric_symm_zero_copy()
-            self._check_multilayer_autograd_isolation_and_direct_symm_out()
+            self._check_multilayer_autograd_isolation()
             self._check_window_growth_zero_sync_and_watchdog()
             self._check_astra_phase1_3_regressions()
             self._check_astra_phase2_regressions()

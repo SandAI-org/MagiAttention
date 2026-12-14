@@ -418,7 +418,7 @@ class TestCheckFlagComb(unittest.TestCase):
                 check_flag_comb()
 
 
-class TestSymmDirectGradPolicy(unittest.TestCase):
+class TestSymmRuntimePolicy(unittest.TestCase):
     def _make_runtime(
         self,
         *,
@@ -484,111 +484,6 @@ class TestSymmDirectGradPolicy(unittest.TestCase):
             )
             self.assertFalse(symm_rt.fuse_asymmetric_kv_on_head_dim)
 
-    def test_resolve_symm_direct_grad_dtype_matrix(self):
-        rt = self._make_runtime()
-        base_env = {
-            "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm",
-            "MAGI_ATTENTION_KERNEL_BACKEND": "ffa",
-            "MAGI_ATTENTION_QO_COMM": "1",
-            "MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "1",
-            "MAGI_ATTENTION_DETERMINISTIC_MODE": "0",
-            "MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": "0",
-        }
-        with switch_env(base_env):
-            self.assertEqual(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True),
-                torch.float32,
-            )
-            self.assertEqual(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=False),
-                torch.float32,
-            )
-        with switch_env({**base_env, "MAGI_ATTENTION_QO_COMM": "0"}):
-            self.assertIsNone(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=False)
-            )
-        with switch_env(
-            {**base_env, "MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "0"}
-        ):
-            self.assertIsNone(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-            )
-        with switch_env(
-            {
-                **base_env,
-                "MAGI_ATTENTION_KERNEL_BACKEND": "fa4",
-                "MAGI_ATTENTION_BACKWARD_HIGH_PRECISION_REDUCE": "0",
-            }
-        ):
-            fa4_rt = self._make_runtime()
-            self.assertEqual(
-                fa4_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True),
-                torch.bfloat16,
-            )
-        with switch_env(
-            {
-                **base_env,
-                "MAGI_ATTENTION_KERNEL_BACKEND": "sdpa_ol",
-                "MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": "0",
-            }
-        ):
-            sdpa_rt = self._make_runtime()
-            self.assertIsNone(
-                sdpa_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-            )
-            self.assertEqual(
-                sdpa_rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True),
-                torch.float32,
-            )
-        with switch_env(
-            {
-                **base_env,
-                "MAGI_ATTENTION_KERNEL_BACKEND": "sdpa_ol",
-                "MAGI_ATTENTION_BWD_HIDE_TAIL_REDUCE": "1",
-            }
-        ):
-            self.assertIsNone(
-                sdpa_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-            )
-            self.assertEqual(
-                sdpa_rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True),
-                torch.float32,
-            )
-        odd_asym_rt = self._make_runtime(
-            is_asymmetric_kv=True, head_dim=17, head_dim_v=23, num_heads_kv=1
-        )
-        with switch_env(
-            {
-                **base_env,
-                "MAGI_ATTENTION_KERNEL_BACKEND": "sdpa_ol",
-            }
-        ):
-            self.assertIsNone(
-                odd_asym_rt._resolve_symm_direct_grad_dtype(torch.float32, is_dkv=True)
-            )
-        with switch_env({**base_env, "MAGI_ATTENTION_DETERMINISTIC_MODE": "1"}):
-            self.assertIsNone(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-            )
-        det_rt = self._make_runtime(det_arg_kv=True)
-        with switch_env(base_env):
-            self.assertIsNone(
-                det_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-            )
-            self.assertEqual(
-                det_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=False),
-                torch.float32,
-            )
-        for bad_rt in (
-            self._make_runtime(skip_comm=True),
-            self._make_runtime(no_overlap=True),
-            self._make_runtime(overlap_degree=0),
-        ):
-            with switch_env(base_env):
-                self.assertIsNone(
-                    bad_rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-                )
-
     def test_hierarchical_symm_runtime_flags_and_sm_margins(self):
         rt = self._make_runtime(
             is_asymmetric_kv=True, head_dim=192, head_dim_v=128, num_heads_kv=2
@@ -609,9 +504,6 @@ class TestSymmDirectGradPolicy(unittest.TestCase):
             self.assertFalse(rt.use_symm_grpcoll)
             self.assertTrue(rt.fuse_asymmetric_kv_on_head_dim)
             self.assertTrue(rt._should_fuse_asymmetric_kv_on_head_dim(torch.bfloat16))
-            self.assertIsNone(
-                rt._resolve_symm_direct_grad_dtype(torch.bfloat16, is_dkv=True)
-            )
             self.assertGreater(rt.fwd_sm_margin, 0)
             self.assertGreater(rt.bwd_sm_margin, 0)
             self.assertTrue(rt.prefetch_stage_by_stage)

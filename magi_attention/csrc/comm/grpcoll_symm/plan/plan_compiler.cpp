@@ -494,12 +494,10 @@ TransferPlan compile_group_reduce_plan(
       "All per-rank group_reduce routing tables must have length world_size");
 
   const size_t lse_row_bytes = has_lse ? (num_heads * lse_elem_bytes) : 0;
-  const bool emit_direct_tasks = !has_lse && !requires_dtype_cast && (plan.input_tb == plan.comm_tb) && (plan.comm_tb == plan.output_tb);
   std::vector<size_t> in_tokens_per_rank(ws, 0), out_tokens_per_rank(ws, 0), staging_tokens_per_rank(ws, 0);
   std::vector<std::array<size_t, kMaxLsaRanks>> recv_tokens_from_src(ws), src_staging_base(ws);
   std::vector<std::vector<std::vector<SplitSpan>>> send_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
   std::vector<std::vector<std::vector<SplitSpan>>> recv_splits(ws, std::vector<std::vector<SplitSpan>>(ws));
-  std::vector<std::vector<SplitSpan>> local_direct_out_splits(emit_direct_tasks ? ws : 0);
   std::vector<std::vector<RawReduceSplit>> raw_splits_per_rank(ws);
 
   constexpr PaddedSplitErrors kReduceSendErrs{
@@ -578,9 +576,6 @@ TransferPlan compile_group_reduce_plan(
         const int src = sorted_srcs[k];
         const size_t staging_tok = src_staging_base[r][src] + src_rel_cursor[src];
         recv_splits[src][r].push_back(SplitSpan{staging_tok, rsp.num_tokens});
-        if (emit_direct_tasks && src == rank) {
-          local_direct_out_splits[r].push_back(SplitSpan{rsp.out_tok_off, rsp.num_tokens});
-        }
         if (r == rank) {
           plan.reduce_src_entries.push_back(ReduceSrcEntry{to_u32_checked(staging_tok, "ReduceSrcEntry staging_tok_off overflows uint32_t")});
         }
@@ -620,41 +615,6 @@ TransferPlan compile_group_reduce_plan(
 
   plan.can_use_ce = finalize_ce_segments(candidate_for_ce, plan.ce_segments);
   populate_incoming_sources(recv_splits, plan);
-
-  if (emit_direct_tasks) {
-    for (int dst_step = 0; dst_step < world_size; ++dst_step) {
-      const int dst = (rank + 1 + dst_step) % world_size;
-      const auto direct_coal = coalesce_token_intervals(send_splits[rank][dst], local_direct_out_splits[dst]);
-      emit_all_data_groups(plan, dst, direct_coal, nullptr, 0, plan.output_tb, nullptr, plan.direct_chunk_tasks);
-    }
-  }
-
-  if (!has_lse && world_size >= 2 && candidate_for_ce) {
-    bool any_det_sender_active = false, all_active_senders_det_ce = true;
-    for (int s_rank = 0; s_rank < world_size; ++s_rank) {
-      size_t det_seg_count = 0;
-      uint64_t det_ce_bytes = 0;
-      for (int dst_step = 0; dst_step < world_size; ++dst_step) {
-        const int dst = (s_rank + 1 + dst_step) % world_size;
-        const auto coal = coalesce_token_intervals(send_splits[s_rank][dst], recv_splits[s_rank][dst]);
-        det_seg_count += static_cast<size_t>(num_groups) * coal.size();
-        for (int g = 0; g < num_groups; ++g) {
-          for (const auto& iv : coal) {
-            det_ce_bytes += static_cast<uint64_t>(iv.num_tokens) * plan.input_tb[g];
-          }
-        }
-      }
-      if (det_seg_count > 0) {
-        any_det_sender_active = true;
-        if (det_seg_count > kMaxCeSegments || det_ce_bytes < static_cast<uint64_t>(det_seg_count) * kMinAvgCeSegmentBytes) {
-          all_active_senders_det_ce = false;
-          break;
-        }
-      }
-    }
-    plan.all_senders_prefer_bulk_ce = any_det_sender_active && all_active_senders_det_ce;
-  }
-
   return plan;
 }
 

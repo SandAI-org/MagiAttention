@@ -40,21 +40,10 @@ namespace magi_attn_comm::grpcoll_symm {
 
 class SymmBuffer;
 
-enum class ReduceBackend : uint8_t {
-  kOwner = 0,
-  kDirectAtomic = 1,
-};
-
 enum class SendBackend : uint8_t {
   kCopyEngine = 0,
   kTma = 1,
   kTmaCast = 2,
-  kTmaAtomic = 3,
-};
-
-struct ReduceExecution {
-  ReduceBackend reduce = ReduceBackend::kOwner;
-  SendBackend send = SendBackend::kTma;
 };
 
 class PreparedPlan {
@@ -87,9 +76,6 @@ class PreparedPlan {
   const ReduceSrcEntry* reduce_src_entries() const noexcept {
     return reduce_src_entries_;
   }
-  const ChunkTask* direct_chunk_tasks() const noexcept {
-    return direct_chunk_tasks_;
-  }
 
   void ensure_ready_on_stream(const at::cuda::CUDAStream& exec_stream) const {
     if (descriptors_.numel() == 0) {
@@ -113,8 +99,7 @@ class PreparedPlan {
       int device_id,
       const ChunkTask* chunk_tasks,
       const ReduceSplitDesc* reduce_splits,
-      const ReduceSrcEntry* reduce_src_entries,
-      const ChunkTask* direct_chunk_tasks)
+      const ReduceSrcEntry* reduce_src_entries)
       : plan_(std::move(plan)),
         descriptors_(std::move(descriptors)),
         upload_done_event_(std::move(upload_done_event)),
@@ -122,8 +107,7 @@ class PreparedPlan {
         device_id_(device_id),
         chunk_tasks_(chunk_tasks),
         reduce_splits_(reduce_splits),
-        reduce_src_entries_(reduce_src_entries),
-        direct_chunk_tasks_(direct_chunk_tasks) {}
+        reduce_src_entries_(reduce_src_entries) {}
 
   TransferPlan plan_;
   at::Tensor descriptors_;
@@ -133,7 +117,6 @@ class PreparedPlan {
   const ChunkTask* chunk_tasks_ = nullptr;
   const ReduceSplitDesc* reduce_splits_ = nullptr;
   const ReduceSrcEntry* reduce_src_entries_ = nullptr;
-  const ChunkTask* direct_chunk_tasks_ = nullptr;
 };
 
 class SymmBuffer {
@@ -176,8 +159,6 @@ class SymmBuffer {
   }
 
   size_t ensure_capacity(size_t min_slot_bytes);
-  at::Tensor ensure_direct_output_pool(size_t min_bytes);
-  void mark_direct_output_pool_consumed(std::optional<cudaStream_t> stream = std::nullopt);
   std::shared_ptr<PreparedPlan> prepare_plan(const TransferPlan& plan);
 
   CastReturnTuple group_cast(
@@ -226,7 +207,6 @@ class SymmBuffer {
   struct ReduceEpilogueParams {
     int slot_idx = 0;
     uint64_t epoch = 0;
-    ReduceBackend backend = ReduceBackend::kOwner;
     const ReduceSplitDesc* d_splits = nullptr;
     size_t num_splits = 0;
     const ReduceSrcEntry* d_entries = nullptr;
@@ -270,16 +250,10 @@ class SymmBuffer {
   at::cuda::CUDAStream enter_collective_stream(const SharedPreparedPlan& prepared, TransferPlanKind kind, const char* op_name, int64_t timeout_ms, size_t num_inputs)
       const;
   void assert_no_active_zero_copy_slots(const char* action_prefix, const char* suffix = "") const;
-  bool resolve_direct_symm_outputs(
-      const TransferPlan& plan,
-      const TensorVec& outputs,
-      const std::array<size_t, kMaxDataGroups>& out_tb,
-      size_t out_elem_bytes,
-      DirectOutputPeerAddrs& out_peer_addrs) const;
   int prepare_next_slot();
   LsaPeerAddrs make_slot_peer_addrs(int world_size, size_t slot_byte_base) const;
   void emit_wait_epoch(cudaStream_t s, uint64_t* const* addrs, const int* peers, size_t n, const SlotStepCtx& step, const char* phase, uint64_t target) const;
-  void emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& step, PeerMask wait_mask, bool fuse_in_kernel, bool wait_epilogue, const char* phase_name);
+  void emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& step, PeerMask wait_mask, bool fuse_in_kernel, const char* phase_name);
   void emit_ce_send(const at::cuda::CUDAStream& s, const SlotStepCtx& step, PeerMask mask, const CeSegList& segs, const DataConstPtrs& ins, const void* lse);
   SendControlArgs make_send_ctrl(const SlotStepCtx& step, PeerMask notify, PeerMask wait_rel, PeerMask wait, uint8_t is_reduce) const;
   void emit_reduce_data_ready_wait(cudaStream_t s, const ReduceEpilogueParams& ep, const char* phase_name) const;
@@ -310,10 +284,8 @@ class SymmBuffer {
   bool destroyed_ = true;
 
   PooledCudaEvent last_reduce_epilogue_event_;
-  PooledCudaEvent direct_pool_consumed_event_;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
-  std::array<bool, kMaxSlots> slot_prev_used_direct_symm_out_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_in_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_sent_{};

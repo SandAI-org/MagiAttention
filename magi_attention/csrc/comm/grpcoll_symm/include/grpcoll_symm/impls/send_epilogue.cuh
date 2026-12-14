@@ -49,8 +49,6 @@ struct alignas(16) SendControlArgs {
   uint8_t wait_release_mask = 0;
   uint8_t remote_wait_mask = 0;
   uint8_t is_reduce_phase = 0;
-  uint8_t direct_out_notify_mask = 0;
-  uint8_t direct_out_wait_mask = 0;
 };
 
 SYMM_STATIC_ASSERT(
@@ -59,14 +57,8 @@ SYMM_STATIC_ASSERT(
 
 #ifdef __CUDACC__
 
-enum class WorkspaceSignalKind : uint8_t {
-  kReleasedFrom = 0,
-  kDataReady = 1,
-  kDirectOutReady = 2,
-};
-
-template <WorkspaceSignalKind kSignalKind>
-__device__ __forceinline__ void wait_workspace_signal_kind_mask(
+template <bool kWaitDataReady>
+__device__ __forceinline__ void wait_workspace_signal_mask(
     const SymmWorkspace* local_ws,
     int buf_idx,
     int slot_idx,
@@ -78,16 +70,14 @@ __device__ __forceinline__ void wait_workspace_signal_kind_mask(
   if (peer_mask == 0u) {
     return;
   }
-  SYMM_DEVICE_ASSERT(local_ws != nullptr, "wait_workspace_signal_kind_mask requires non-null local_ws when peer_mask != 0");
+  SYMM_DEVICE_ASSERT(local_ws != nullptr, "wait_workspace_signal_mask requires non-null local_ws when peer_mask != 0");
 
   const int lane = static_cast<int>(threadIdx.x);
   const bool active = (lane < kMaxLsaRanks) && ((peer_mask & static_cast<uint8_t>(1u << lane)) != 0u);
   const uint64_t* addr = nullptr;
   if (active) {
-    if constexpr (kSignalKind == WorkspaceSignalKind::kDataReady) {
+    if constexpr (kWaitDataReady) {
       addr = local_ws->data_ready_epoch_ptr(buf_idx, slot_idx, lane);
-    } else if constexpr (kSignalKind == WorkspaceSignalKind::kDirectOutReady) {
-      addr = local_ws->direct_out_ready_ptr(buf_idx, slot_idx, lane);
     } else {
       addr = local_ws->released_from_ptr(buf_idx, slot_idx, lane);
     }
@@ -137,50 +127,6 @@ __device__ __forceinline__ void wait_workspace_signal_kind_mask(
   // Establish one formal .sys acquire edge per active peer after arrival without
   // invalidating the SM L1 cache (CCTL.IVALL) on every spin-wait iteration.
   while (!__all_sync(0xffffffffu, !active || ld_acquire_sys_u64(addr) >= target_epoch)) {
-  }
-}
-
-template <bool kWaitDataReady>
-__device__ __forceinline__ void wait_workspace_signal_mask(
-    const SymmWorkspace* local_ws,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    uint8_t peer_mask,
-    uint64_t target_epoch,
-    uint64_t timeout_ms,
-    const char* phase_name) {
-  constexpr WorkspaceSignalKind kKind = kWaitDataReady ? WorkspaceSignalKind::kDataReady : WorkspaceSignalKind::kReleasedFrom;
-  wait_workspace_signal_kind_mask<kKind>(local_ws, buf_idx, slot_idx, self_rank, peer_mask, target_epoch, timeout_ms, phase_name);
-}
-
-__device__ __forceinline__ void send_prologue_direct_out_handshake(
-    const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    const uint64_t (&self_byte_off)[kMaxDataGroups]) {
-  if (blockIdx.x == 0 && ctrl.direct_out_notify_mask != 0u) {
-    if (threadIdx.x < static_cast<uint32_t>(kWarpSize) && threadIdx.y == 0 && threadIdx.z == 0) {
-      fence_acq_rel_sys();
-      const int lane = static_cast<int>(threadIdx.x);
-      if (lane < kMaxLsaRanks && (ctrl.direct_out_notify_mask & static_cast<uint8_t>(1u << lane)) != 0u) {
-        void* peer_ws = reinterpret_cast<void*>(peer_ws_addrs.addr[lane]);
-        SYMM_DEVICE_ASSERT(peer_ws != nullptr, "Null peer workspace address for direct_out_ready rank %d", lane);
-        SymmDirectOutCell* cell = SymmWorkspace::direct_out_cell_ptr(peer_ws, ctrl.buf_idx, ctrl.slot_idx, ctrl.self_rank);
-#pragma unroll
-        for (int g = 0; g < kMaxDataGroups; ++g) {
-          cell->group_byte_off[g] = self_byte_off[g];
-        }
-        st_release_sys_u64(&cell->value, ctrl.epoch);
-      }
-    }
-  }
-  if (ctrl.direct_out_wait_mask != 0u) {
-    if (threadIdx.x < static_cast<uint32_t>(kWarpSize) && threadIdx.y == 0 && threadIdx.z == 0) {
-      const uint64_t cta_timeout_ms = (blockIdx.x == 0) ? ctrl.timeout_ms : 0ULL;
-      wait_workspace_signal_kind_mask<WorkspaceSignalKind::kDirectOutReady>(
-          ctrl.local_ws, ctrl.buf_idx, ctrl.slot_idx, ctrl.self_rank, ctrl.direct_out_wait_mask, ctrl.epoch, cta_timeout_ms, "direct_symm_out_ready");
-    }
-    __syncthreads();
   }
 }
 

@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <array>
 
-#include <grpcoll_symm/common/math.cuh>
 #include <grpcoll_symm/impls/reduce_cast_send.cuh>
 
 namespace magi_attn_comm::grpcoll_symm {
@@ -55,34 +54,6 @@ void launch_reduce_cast_send(
             <<<grid_x, kReduceCastSendThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
       }
     });
-  });
-  CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-void launch_direct_reduce_send(
-    cudaStream_t stream,
-    const ChunkTask* d_tasks,
-    size_t num_tasks,
-    const std::array<const void*, kMaxDataGroups>& input_ptrs,
-    SymmDType dtype,
-    const DirectOutputPeerAddrs& out_peer_addrs,
-    const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl) {
-  using namespace kernel_launch_detail;
-  SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
-
-  const ReduceSendInputPtrs dev_input_ptrs = make_reduce_send_input_ptrs(input_ptrs);
-
-  dispatch_symm_dtype</*kAllowFloat64=*/false>(dtype, "launch_direct_reduce_send supports only bf16, fp16, and fp32 dtype", [&](auto out_tag) {
-    using OutT = typename decltype(out_tag)::type;
-    const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(DirectTmaAtomicSmem) : 0;
-    if (dynamic_smem_bytes > 0) {
-      ensure_kernel_max_dynamic_smem<&direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>, sizeof(DirectTmaAtomicSmem)>("launch_direct_reduce_send");
-    }
-    const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kDirectTmaAtomicWarps));
-    const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(kSendMaxCtas)));
-    direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>
-        <<<grid_x, kDirectTmaAtomicThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, out_peer_addrs, peer_ws_addrs, ctrl);
   });
   CUDA_KERNEL_LAUNCH_CHECK();
 }

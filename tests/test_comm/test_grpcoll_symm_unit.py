@@ -17,12 +17,9 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import inspect
-import multiprocessing as mp
-import os
 import unittest
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 from unittest import TestCase, mock
 
@@ -35,12 +32,8 @@ from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
     GrpCollSymmHandle,
 )
-from magi_attention.comm.primitive.grpcoll._mgr import (
-    GrpCollBufferMgr,
-    grpcoll_buffer_mgr,
-)
+from magi_attention.comm.primitive.grpcoll._mgr import GrpCollBufferMgr
 from magi_attention.comm.primitive.grpcoll._symm_buffer import SymmGrpCollBuffer
-from magi_attention.common.enum import GrpCollBufferName
 from magi_attention.dist_attn_runtime_mgr import check_flag_comb
 from magi_attention.magi_attn_ext import KernelBarrier
 from magi_attention.meta.collection.comm_meta import SymmGroupCollectiveArg
@@ -158,7 +151,6 @@ class TestGrpCollSymmUnit(TestCase):
             req_cast=True,
         )
         self.assertTrue(fan3.max_slot_bytes > 0 and fan3.max_slot_bytes % 4096 == 0)
-        self.assertEqual(fan3.num_direct_chunk_tasks, 0)
 
         for in_tb, c_tb, o_tb, nh, eb, pat in (
             ([192, 128], None, None, 4, 4, "identical"),
@@ -416,7 +408,7 @@ class TestGrpCollSymmUnit(TestCase):
                     zero_copy=True,
                 )
 
-    def test_compile_plan_ce_eligibility_and_cross_rank_uniformity(self) -> None:
+    def test_compile_plan_ce_eligibility(self) -> None:
         tb = 4096
         tok_4m = (4 * 1024 * 1024) // tb
         tok_8m = (8 * 1024 * 1024) // tb
@@ -441,7 +433,6 @@ class TestGrpCollSymmUnit(TestCase):
         )
         self.assertFalse(c_small.can_use_ce)
         self.assertFalse(r_small.can_use_ce)
-        self.assertFalse(r_small.all_senders_prefer_bulk_ce)
 
         # Bulk payload (>= 8 MiB/seg): Cast allows LSE, Reduce requires no LSE / no dtype cast.
         c_bulk = _compile_cast(
@@ -476,7 +467,6 @@ class TestGrpCollSymmUnit(TestCase):
                 rank=r,
             )
             self.assertTrue(r_bulk.can_use_ce)
-            self.assertTrue(r_bulk.all_senders_prefer_bulk_ce)
 
         r_lse = _compile_reduce(
             2,
@@ -500,9 +490,7 @@ class TestGrpCollSymmUnit(TestCase):
             req_cast=True,
         )
         self.assertFalse(r_lse.can_use_ce)
-        self.assertFalse(r_lse.all_senders_prefer_bulk_ce)
         self.assertFalse(r_cast.can_use_ce)
-        self.assertFalse(r_cast.all_senders_prefer_bulk_ce)
 
         # Exceeding kMaxCeSegments (64): 65 non-coalescing 8 MiB segments disables CE.
         in_65 = [[tok_8m] * 65, [], []]
@@ -511,9 +499,8 @@ class TestGrpCollSymmUnit(TestCase):
         src_65 = [[], [[0]] * 33, [[0]] * 32]
         r_65 = _compile_reduce(3, in_65, out_65, dst_65, src_65, tb, rank=0)
         self.assertFalse(r_65.can_use_ce)
-        self.assertFalse(r_65.all_senders_prefer_bulk_ce)
 
-        # Asymmetric sender sizes: rank 0 bulk, rank 1 small -> all_senders_prefer_bulk_ce is False on ALL ranks.
+        # Asymmetric sender sizes: each rank independently selects CE vs TMA.
         r_asym = [
             _compile_reduce(
                 2,
@@ -527,9 +514,8 @@ class TestGrpCollSymmUnit(TestCase):
             for r in range(2)
         ]
         self.assertEqual([p.can_use_ce for p in r_asym], [True, False])
-        self.assertEqual([p.all_senders_prefer_bulk_ce for p in r_asym], [False, False])
 
-        # Silent rank 0 + bulk active sender rank 1 -> all_senders_prefer_bulk_ce is True on ALL ranks.
+        # Silent rank 0 + bulk active sender rank 1.
         r_one_active = [
             _compile_reduce(
                 2, [[], [tok_8m]], [[tok_8m], []], [[], [0]], [[[1]], []], tb, rank=r
@@ -537,9 +523,6 @@ class TestGrpCollSymmUnit(TestCase):
             for r in range(2)
         ]
         self.assertEqual([p.can_use_ce for p in r_one_active], [False, True])
-        self.assertEqual(
-            [p.all_senders_prefer_bulk_ce for p in r_one_active], [True, True]
-        )
 
     def test_group_cast_input_ready_event_rejects_non_symm_backends(self) -> None:
         dummy, fake_ev = torch.empty((4, 16)), torch.cuda.Event()
@@ -570,58 +553,6 @@ class TestGrpCollSymmUnit(TestCase):
                     NotImplementedError, "Multi-tensor list input/output"
                 ):
                     group_reduce([t0, t1], None, [4], [4], [0], [[0]], group=None, acc_reduce=False)  # type: ignore[arg-type]
-
-    def test_compile_group_reduce_plan_direct_chunk_tasks(self) -> None:
-        ws = 4
-        in_s = [[16] * ws for _ in range(ws)]
-        dst_i = [list(range(ws)) for _ in range(ws)]
-        src_s = [[[s] for s in range(ws)] for _ in range(ws)]
-
-        p_1g = _compile_reduce(ws, in_s, in_s, dst_i, src_s, 4096, c_tb=4096, o_tb=4096)
-        p_2g_same = _compile_reduce(
-            ws,
-            in_s,
-            in_s,
-            dst_i,
-            src_s,
-            [4096, 4096],
-            c_tb=[4096, 4096],
-            o_tb=[4096, 4096],
-        )
-        p_2g_cast = _compile_reduce(
-            ws,
-            in_s,
-            in_s,
-            dst_i,
-            src_s,
-            [8192, 8192],
-            c_tb=[4096, 4096],
-            o_tb=[4096, 4096],
-            req_cast=True,
-        )
-        p_eq_width_cast = _compile_reduce(
-            ws, in_s, in_s, dst_i, src_s, 4096, c_tb=4096, o_tb=4096, req_cast=True
-        )
-        p_lse = _compile_reduce(ws, in_s, in_s, dst_i, src_s, 4096, nh=8, eb=4)
-        self.assertEqual(
-            (
-                p_1g.num_direct_chunk_tasks,
-                p_2g_same.num_direct_chunk_tasks,
-                p_2g_cast.num_direct_chunk_tasks,
-                p_eq_width_cast.num_direct_chunk_tasks,
-                p_lse.num_direct_chunk_tasks,
-            ),
-            (8, 16, 0, 0, 0),
-        )
-
-        skew_in = [[] if r == 0 else [32] for r in range(ws)]
-        skew_dst = [[] if r == 0 else [0] for r in range(ws)]
-        skew_out = [[32] if r == 0 else [] for r in range(ws)]
-        skew_src = [[list(range(1, ws))] if r == 0 else [] for r in range(ws)]
-        p_r0 = _compile_reduce(ws, skew_in, skew_out, skew_dst, skew_src, 4096, rank=0)
-        p_r1 = _compile_reduce(ws, skew_in, skew_out, skew_dst, skew_src, 4096, rank=1)
-        self.assertEqual(p_r0.num_direct_chunk_tasks, 0)
-        self.assertGreater(p_r1.num_direct_chunk_tasks, 0)
 
 
 class TestGrpCollSymmHandleAndArg(TestCase):
@@ -1777,58 +1708,6 @@ class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
                 check_flag_comb()
 
 
-def _run_a26_default_stream_worker(store_port_path: str, error_queue: Any) -> None:
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
-    os.environ["MAGI_ATTENTION_NATIVE_GRPCOLL"] = "symm"
-    try:
-        tcp_port = int(Path(store_port_path).read_text(encoding="utf-8").strip())
-        client_store = dist.TCPStore("127.0.0.1", tcp_port, 1, is_master=False)
-        dist.init_process_group(
-            backend="nccl", store=client_store, world_size=1, rank=0
-        )
-        torch.cuda.set_device(0)
-
-        pg = dist.distributed_c10d._get_default_group()
-        grpcoll_buffer_mgr.initialize(pg)
-        symm_buf = grpcoll_buffer_mgr.get_symm_buffer(
-            pg, GrpCollBufferName.GroupReduceDefault
-        )
-        symm_buf.ensure_direct_output_pool(4096)
-
-        s_default, s_other = torch.cuda.default_stream(), torch.cuda.Stream()
-
-        def _count_wait_events(stream_ctx: torch.cuda.Stream) -> int:
-            acts = [
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-            ]
-            with (
-                torch.cuda.stream(stream_ctx),
-                torch.profiler.profile(activities=acts) as prof,
-            ):
-                symm_buf.ensure_direct_output_pool(4096)
-            return sum(
-                int(ev.count) for ev in prof.events() if ev.key == "cudaStreamWaitEvent"
-            )
-
-        with torch.cuda.stream(s_other):
-            symm_buf.mark_direct_output_pool_consumed(s_default)
-        assert _count_wait_events(s_default) == 0
-        assert _count_wait_events(s_other) >= 1
-
-        with torch.cuda.stream(s_other):
-            symm_buf.native_buffer.mark_direct_output_pool_consumed(None)
-        assert _count_wait_events(s_other) == 0
-        assert _count_wait_events(s_default) >= 1
-    except BaseException as exc:
-        error_queue.put(repr(exc))
-        raise
-    finally:
-        if dist.is_initialized():
-            grpcoll_buffer_mgr.release_group(dist.distributed_c10d._get_default_group())
-            dist.destroy_process_group()
-
-
 class TestGrpCollSymmBufferMgrAndStreamOwnership(TestCase):
     def test_derived_group_tracking_cascading_release_and_config_mismatch(self) -> None:
         mgr = GrpCollBufferMgr.__new__(GrpCollBufferMgr)
@@ -1875,43 +1754,6 @@ class TestGrpCollSymmBufferMgrAndStreamOwnership(TestCase):
                 mgr.ensure_derived_group_initialized(parent_a, child_only)
             mgr.release_group(parent_a)
             mgr.release_group(child_only)
-
-    @unittest.skipUnless(
-        SYMM_GRPCOLL_AVAILABLE and torch.cuda.is_available(),
-        "magi_attn_comm_symm and CUDA GPU required",
-    )
-    def test_mark_direct_output_pool_consumed_distinguishes_default_stream_from_omitted(
-        self,
-    ) -> None:
-        tmp_dir = Path(__file__).resolve().parents[2] / ".agent-tmp"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        port_file = tmp_dir / f"a26_port_{os.getpid()}.txt"
-        master_store = dist.TCPStore(
-            "127.0.0.1", 0, 1, is_master=True, wait_for_workers=False
-        )
-        port_file.write_text(str(master_store.port), encoding="utf-8")
-        ctx = mp.get_context("spawn")
-        err_q = ctx.SimpleQueue()
-        proc = ctx.Process(
-            target=_run_a26_default_stream_worker, args=(str(port_file), err_q)
-        )
-        try:
-            proc.start()
-            proc.join(timeout=60)
-            self.assertEqual(
-                proc.exitcode,
-                0,
-                msg=(
-                    f"A2.6 GPU worker failed (exit={proc.exitcode}): "
-                    f"{err_q.get() if not err_q.empty() else 'see stderr'}"
-                ),
-            )
-        finally:
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(timeout=5)
-            port_file.unlink(missing_ok=True)
-            del master_store
 
 
 if __name__ == "__main__":

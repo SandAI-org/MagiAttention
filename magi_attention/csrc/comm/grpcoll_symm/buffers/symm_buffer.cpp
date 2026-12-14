@@ -72,10 +72,6 @@ SymmReduceOp parse_symm_reduce_op(const std::string& reduce_op) {
   SYMM_HOST_ASSERT(false, "Unsupported reduce_op in SymmBuffer::group_reduce: " + reduce_op);
 }
 
-PeerMask make_all_remote_peers_mask(int world_size, int self_rank) noexcept {
-  return world_size <= 1 ? 0u : static_cast<PeerMask>(((1u << world_size) - 1u) & ~(1u << self_rank));
-}
-
 template <typename Fn>
 void for_each_peer_in_mask(PeerMask mask, Fn&& fn) noexcept {
   while (mask != 0u) {
@@ -235,17 +231,13 @@ uint64_t next_symm_buffer_instance_id() noexcept {
   return counter.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-// Single authoritative selector for the 4 legal (ReduceBackend, SendBackend) combinations:
-// Owner x {CopyEngine, Tma, TmaCast} and DirectAtomic x {TmaAtomic}.
-ReduceExecution select_reduce_execution(const TransferPlan& plan, bool all_outputs_symm, bool same_in_comm_dtype) noexcept {
-  const bool same_dtype_bulk_ce = !plan.requires_dtype_cast && same_in_comm_dtype && plan.all_senders_prefer_bulk_ce;
-  if (all_outputs_symm && !same_dtype_bulk_ce) {
-    return ReduceExecution{ReduceBackend::kDirectAtomic, SendBackend::kTmaAtomic};
-  }
+// Single authoritative selector for the 3 legal group_reduce send backends:
+// CopyEngine, Tma, or TmaCast (all paired with deferred Owner reduction).
+SendBackend select_reduce_send_backend(const TransferPlan& plan, bool same_in_comm_dtype) noexcept {
   if (same_in_comm_dtype && plan.can_use_ce) {
-    return ReduceExecution{ReduceBackend::kOwner, SendBackend::kCopyEngine};
+    return SendBackend::kCopyEngine;
   }
-  return ReduceExecution{ReduceBackend::kOwner, same_in_comm_dtype ? SendBackend::kTma : SendBackend::kTmaCast};
+  return same_in_comm_dtype ? SendBackend::kTma : SendBackend::kTmaCast;
 }
 
 std::vector<int64_t> make_token_replaced_shape(const at::Tensor& proto, size_t num_tokens) {
@@ -337,7 +329,6 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
   try {
     c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(ctx_->device_id()));
     last_reduce_epilogue_event_ = ctx_->acquire_event();
-    direct_pool_consumed_event_ = ctx_->acquire_event();
 
     for (int s = 0; s < num_slots_; ++s) {
       const size_t idx = static_cast<size_t>(s);
@@ -385,7 +376,6 @@ void SymmBuffer::release_buffer_resources(bool /*strict*/) {
     *alive_token_ = false;
   }
   last_reduce_epilogue_event_.release();
-  direct_pool_consumed_event_.release();
 
   for (int s = 0; s < num_slots_; ++s) {
     const size_t idx = static_cast<size_t>(s);
@@ -395,7 +385,6 @@ void SymmBuffer::release_buffer_resources(bool /*strict*/) {
     recv_ready_event_[idx].release();
     deferred_reduce_[idx] = DeferredReduceState{};
     slot_in_use_[idx] = false;
-    slot_prev_used_direct_symm_out_[idx] = false;
     slot_active_epoch_[idx] = 0;
   }
   if (ctx_ != nullptr) {
@@ -475,35 +464,6 @@ size_t SymmBuffer::ensure_capacity(size_t min_slot_bytes) {
   return registered_win;
 }
 
-at::Tensor SymmBuffer::ensure_direct_output_pool(size_t min_bytes) {
-  check_alive();
-  SYMM_HOST_ASSERT(min_bytes > 0 && min_bytes <= kMaxSlotAlignableSize, "min_bytes overflows kSlotAlignBytes alignment");
-
-  if (align_up(min_bytes, kSlotAlignBytes) > ctx_->direct_output_pool_size(buf_idx_)) {
-    assert_no_active_zero_copy_slots("Cannot grow symmetric direct output pool");
-    flush_all_deferred_reduces(/*from_release=*/false);
-  }
-  at::Tensor pool = ctx_->ensure_direct_output_pool(buf_idx_, min_bytes);
-  const int dev_id = ctx_->device_id();
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_id));
-  direct_pool_consumed_event_.wait_if_different_stream(at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_id)).stream());
-  return pool;
-}
-
-void SymmBuffer::mark_direct_output_pool_consumed(std::optional<cudaStream_t> stream) {
-  check_alive();
-  const int dev_id = ctx_->device_id();
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_id));
-  cudaStream_t target_stream = stream.has_value() ? *stream : at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_id)).stream();
-  if (stream.has_value()) {
-    const int stream_dev = get_stream_device(target_stream);
-    SYMM_HOST_ASSERT(
-        stream_dev == dev_id,
-        "mark_direct_output_pool_consumed stream device (" + std::to_string(stream_dev) + ") does not match SymmContext device_id (" + std::to_string(dev_id) + ")");
-  }
-  direct_pool_consumed_event_.record(target_stream);
-}
-
 at::cuda::CUDAStream SymmBuffer::enter_collective_stream(const SharedPreparedPlan& prepared, TransferPlanKind kind, const char* op, int64_t timeout_ms, size_t n_in)
     const {
   const int dev_id = ctx_->device_id();
@@ -536,7 +496,7 @@ void SymmBuffer::emit_reduce_data_ready_wait(cudaStream_t s, const ReduceEpilogu
 }
 
 void SymmBuffer::run_reduce_epilogue(cudaStream_t s, const ReduceEpilogueParams& ep, const TensorVec& outs, const OptTensor& lse, int ctas) {
-  if (ep.backend == ReduceBackend::kDirectAtomic || ep.out_num_tokens == 0 || ep.num_splits == 0) {
+  if (ep.out_num_tokens == 0 || ep.num_splits == 0) {
     release_slot_on_stream(ep.slot_idx, ep.epoch, s);
     last_reduce_epilogue_event_.record(s);
     return;
@@ -714,11 +674,10 @@ std::shared_ptr<PreparedPlan> SymmBuffer::prepare_plan(const TransferPlan& plan)
     size_t nbytes = 0;
     size_t offset = 0;
   };
-  std::array<PackedSection, 4> sections = {
+  std::array<PackedSection, 3> sections = {
       {{plan.chunk_tasks.data(), checked_vec_bytes(plan.chunk_tasks, "chunk_tasks byte size overflow"), 0},
        {plan.reduce_splits.data(), checked_vec_bytes(plan.reduce_splits, "reduce_splits byte size overflow"), 0},
-       {plan.reduce_src_entries.data(), checked_vec_bytes(plan.reduce_src_entries, "reduce_src_entries byte size overflow"), 0},
-       {plan.direct_chunk_tasks.data(), checked_vec_bytes(plan.direct_chunk_tasks, "direct_chunk_tasks byte size overflow"), 0}}};
+       {plan.reduce_src_entries.data(), checked_vec_bytes(plan.reduce_src_entries, "reduce_src_entries byte size overflow"), 0}}};
 
   size_t total_bytes = 0;
   for (auto& sec : sections) {
@@ -764,30 +723,7 @@ std::shared_ptr<PreparedPlan> SymmBuffer::prepare_plan(const TransferPlan& plan)
       dev_id,
       static_cast<const ChunkTask*>(section_ptr(sections[0])),
       static_cast<const ReduceSplitDesc*>(section_ptr(sections[1])),
-      static_cast<const ReduceSrcEntry*>(section_ptr(sections[2])),
-      static_cast<const ChunkTask*>(section_ptr(sections[3]))));
-}
-
-bool SymmBuffer::resolve_direct_symm_outputs(
-    const TransferPlan& plan,
-    const TensorVec& outputs,
-    const std::array<size_t, kMaxDataGroups>& out_tb,
-    size_t out_elem_bytes,
-    DirectOutputPeerAddrs& out_peer_addrs) const {
-  for (int g = 0; g < plan.num_groups; ++g) {
-    const size_t out_tb_g = out_tb[static_cast<size_t>(g)];
-    SYMM_HOST_ASSERT(plan.out_num_tokens <= std::numeric_limits<size_t>::max() / out_tb_g, "Direct symmetric output byte size overflow");
-    const at::Tensor& out_g = outputs[static_cast<size_t>(g)];
-    const void* out_ptr = out_g.numel() > 0 ? out_g.data_ptr()
-                                            : ((out_g.has_storage() && out_g.storage().data() != nullptr)
-                                                   ? static_cast<const uint8_t*>(out_g.storage().data()) + static_cast<size_t>(out_g.storage_offset()) * out_elem_bytes
-                                                   : nullptr);
-    if (!ctx_->resolve_symm_tensor(
-            out_ptr, plan.out_num_tokens * out_tb_g, out_peer_addrs.group[static_cast<size_t>(g)], out_peer_addrs.self_byte_off[static_cast<size_t>(g)])) {
-      return false;
-    }
-  }
-  return true;
+      static_cast<const ReduceSrcEntry*>(section_ptr(sections[2]))));
 }
 
 int SymmBuffer::prepare_next_slot() {
@@ -826,22 +762,13 @@ void SymmBuffer::emit_wait_epoch(cudaStream_t s, uint64_t* const* addrs, const i
   stream_wait_value64_batch(reinterpret_cast<CUstream>(s), addrs, count, target);
 }
 
-void SymmBuffer::emit_phase_d_credit_wait(
-    cudaStream_t s,
-    const SlotStepCtx& step,
-    PeerMask wait_mask,
-    bool fuse_in_kernel,
-    bool wait_epilogue,
-    const char* phase_name) {
+void SymmBuffer::emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& step, PeerMask wait_mask, bool fuse_in_kernel, const char* phase_name) {
   const uint64_t num_slots_u64 = static_cast<uint64_t>(num_slots_);
   if (step.epoch <= num_slots_u64) {
     return;
   }
   const size_t s_idx = static_cast<size_t>(step.slot_idx);
   release_event_[s_idx].wait_if_different_stream(s);
-  if (wait_epilogue) {
-    last_reduce_epilogue_event_.wait_if_different_stream(s);
-  }
   if (!fuse_in_kernel && wait_mask != 0u) {
     SymmWorkspace* local_ws = ctx_->local_workspace();
     uint64_t* rel_addrs[kMaxLsaRanks];
@@ -1061,7 +988,6 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
   const uint64_t e = ++epoch_;
-  slot_prev_used_direct_symm_out_[s_idx] = false;
   const SlotStepCtx step{s, e, plan, debug_wait_timeout_ms, kernel_barrier};
 
   // Phase C: Input stream fence & CUDACachingAllocator record_stream lifetimes.
@@ -1085,7 +1011,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   const bool fuse_cast_phases_in_kernel = !use_ce_send;
 
   // Phase D & E: Slot credit wait, send payload, and publish data_ready_epoch = e.
-  emit_phase_d_credit_wait(raw_exec_stream, step, remote_notify_mask, fuse_cast_phases_in_kernel, false, "cast_phase_d_released_from");
+  emit_phase_d_credit_wait(raw_exec_stream, step, remote_notify_mask, fuse_cast_phases_in_kernel, "cast_phase_d_released_from");
 
   const DataConstPtrs in_ptrs = extract_const_data_ptrs(inputs);
   const void* in_lse_ptr = plan.has_lse ? input_lse->data_ptr() : nullptr;
@@ -1212,8 +1138,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   }
 
   const at::ScalarType eff_out_sc = outputs.has_value() ? validate_output_groups(*outputs, inputs, dev_id, plan.out_num_tokens, /*is_reduce=*/true) : in_sc;
-  const size_t out_elem_bytes = static_cast<size_t>(c10::elementSize(eff_out_sc));
-  const auto computed_out_tb = compute_and_validate_group_tb(elems_per_token, num_groups, out_elem_bytes, plan.output_tb, "output_tb");
+  (void)compute_and_validate_group_tb(elems_per_token, num_groups, static_cast<size_t>(c10::elementSize(eff_out_sc)), plan.output_tb, "output_tb");
 
   SymmDType lse_symm_dtype = SymmDType::kFloat32;
   if (is_lse) {
@@ -1234,26 +1159,15 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   const size_t s_idx = static_cast<size_t>(s);
   SYMM_HOST_ASSERT(!plan.reduce_splits.empty() || (plan.peers.wait_mask == 0u && !plan.has_self_source), "Empty reduce_splits cannot have active incoming sources");
 
-  DirectOutputPeerAddrs direct_out_peer_addrs{};
-  const bool eligible_direct_symm = !deterministic && acc_reduce && (symm_op == SymmReduceOp::kSum) && !is_lse && !plan.requires_dtype_cast && (in_sc == eff_out_sc) &&
-      (eff_comm_sc == eff_out_sc) && (eff_out_sc == at::kBFloat16 || eff_out_sc == at::kHalf || eff_out_sc == at::kFloat) && outputs.has_value();
-  const bool all_outputs_symm = eligible_direct_symm && resolve_direct_symm_outputs(plan, *outputs, computed_out_tb, out_elem_bytes, direct_out_peer_addrs);
-
-  const ReduceExecution exec = select_reduce_execution(plan, all_outputs_symm, in_sc == eff_comm_sc);
-  const bool is_direct = (exec.reduce == ReduceBackend::kDirectAtomic);
-
-  size_t slot_byte_base = 0;
-  uint8_t* local_slot_base = nullptr;
-  if (!is_direct) {
-    ensure_capacity(plan.max_slot_bytes);
-    slot_byte_base = s_idx * slot_stride_bytes_;
-    local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
-  }
+  const SendBackend send_backend = select_reduce_send_backend(plan, in_sc == eff_comm_sc);
+  ensure_capacity(plan.max_slot_bytes);
+  const size_t slot_byte_base = s_idx * slot_stride_bytes_;
+  uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
 
   at::cuda::CUDAStream send_cuda_stream = ctx_->comm_stream(buf_idx_);
   cudaStream_t raw_send_stream = send_cuda_stream.stream();
 
-  if (exec.send == SendBackend::kCopyEngine) {
+  if (send_backend == SendBackend::kCopyEngine) {
     ce_dsts_.reserve(plan.ce_segments.size());
     ce_srcs_.reserve(plan.ce_segments.size());
     ce_sizes_.reserve(plan.ce_segments.size());
@@ -1261,12 +1175,10 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   prepared_plan->ensure_ready_on_stream(send_cuda_stream);
 
   std::vector<at::Tensor> result_outputs = outputs.has_value() ? *outputs : allocate_group_outputs(inputs, plan.out_num_tokens, eff_out_sc);
-  std::optional<at::Tensor> result_output_lse = is_direct ? std::nullopt : resolve_output_lse(is_lse, output_lse, input_lse, plan);
+  std::optional<at::Tensor> result_output_lse = resolve_output_lse(is_lse, output_lse, input_lse, plan);
 
   auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
-  const bool prev_used_direct = slot_prev_used_direct_symm_out_[s_idx];
   const uint64_t e = ++epoch_;
-  slot_prev_used_direct_symm_out_[s_idx] = is_direct;
   const SlotStepCtx step{s, e, plan, debug_wait_timeout_ms, kernel_barrier};
 
   // Phase C: Input/output stream fences and allocator lifetime registrations.
@@ -1275,19 +1187,13 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   if (raw_caller != raw_send_stream) {
     slot_ev_in_[s_idx].wait(raw_send_stream);
     record_tensors_on_stream(inputs, is_lse ? input_lse : std::nullopt, send_cuda_stream, kernel_barrier);
-    if (is_direct) {
-      record_tensors_on_stream(result_outputs, std::nullopt, send_cuda_stream);
-    }
   }
 
   // Phase D: Slot credit wait (fused in kernel for all SM send paths).
   const PeerMask remote_notify_mask = plan.peers.notify_mask;
   const PeerMask incoming_peers_mask = plan.peers.wait_mask;
-  const PeerMask all_remote_peers_mask = make_all_remote_peers_mask(plan.world_size, plan.rank);
-  const PeerMask phase_d_wait_mask =
-      prev_used_direct ? all_remote_peers_mask : (is_direct ? static_cast<PeerMask>(remote_notify_mask | incoming_peers_mask) : remote_notify_mask);
-  const bool fuse_phase_d_in_kernel = (exec.send != SendBackend::kCopyEngine);
-  emit_phase_d_credit_wait(raw_send_stream, step, phase_d_wait_mask, fuse_phase_d_in_kernel, /*wait_epilogue=*/is_direct, "reduce_phase_d_released_from");
+  const bool fuse_phase_d_in_kernel = (send_backend != SendBackend::kCopyEngine);
+  emit_phase_d_credit_wait(raw_send_stream, step, remote_notify_mask, fuse_phase_d_in_kernel, "reduce_phase_d_released_from");
 
   // Phase E: Epilogue parameter setup and first-hop send dispatch.
   const SymmDType in_dt = to_symm_dtype(in_sc), comm_dt = to_symm_dtype(eff_comm_sc), out_dt = to_symm_dtype(eff_out_sc);
@@ -1296,11 +1202,17 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   ReduceEpilogueParams ep{};
   ep.slot_idx = s;
   ep.epoch = e;
-  ep.backend = exec.reduce;
+  ep.d_splits = prepared_plan->reduce_splits();
+  ep.num_splits = plan.reduce_splits.size();
+  ep.d_entries = prepared_plan->reduce_src_entries();
+  ep.num_entries = plan.reduce_src_entries.size();
   ep.local_slot_base = local_slot_base;
   ep.num_groups = num_groups;
   ep.out_num_tokens = plan.out_num_tokens;
   ep.elems_per_token = elems_per_token;
+  ep.num_heads = plan.num_heads;
+  ep.head_dim = head_dim;
+  ep.group_base_units = extract_reduce_group_base_units(plan.local_reduce_layout, num_groups);
   ep.out_symm_dtype = out_dt;
   ep.comm_symm_dtype = comm_dt;
   ep.lse_symm_dtype = lse_symm_dtype;
@@ -1311,40 +1223,18 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   ep.debug_wait_timeout_ms = debug_wait_timeout_ms;
   ep.remote_wait_mask = incoming_peers_mask;
 
-  const ChunkTask* d_send_tasks = nullptr;
-  size_t n_send_tasks = 0;
-  if (is_direct) {
-    d_send_tasks = prepared_plan->direct_chunk_tasks();
-    n_send_tasks = plan.direct_chunk_tasks.size();
-  } else {
-    d_send_tasks = prepared_plan->chunk_tasks();
-    n_send_tasks = plan.chunk_tasks.size();
-    ep.d_splits = prepared_plan->reduce_splits();
-    ep.d_entries = prepared_plan->reduce_src_entries();
-    ep.num_splits = plan.reduce_splits.size();
-    ep.num_entries = plan.reduce_src_entries.size();
-    ep.num_heads = plan.num_heads;
-    ep.head_dim = head_dim;
-    ep.group_base_units = extract_reduce_group_base_units(plan.local_reduce_layout, num_groups);
-  }
-
-  switch (exec.send) {
+  switch (send_backend) {
     case SendBackend::kCopyEngine:
       emit_ce_send(send_cuda_stream, step, remote_notify_mask, plan.ce_segments, in_ptrs, nullptr);
       break;
-    case SendBackend::kTmaAtomic: {
-      SendControlArgs ctrl = make_send_ctrl(step, remote_notify_mask, phase_d_wait_mask, 0u, 1u);
-      ctrl.direct_out_notify_mask = incoming_peers_mask;
-      ctrl.direct_out_wait_mask = remote_notify_mask;
-      launch_direct_reduce_send(raw_send_stream, d_send_tasks, n_send_tasks, in_ptrs, out_dt, direct_out_peer_addrs, peer_ws_addrs_, ctrl);
-      break;
-    }
     case SendBackend::kTma:
     case SendBackend::kTmaCast: {
-      const SendControlArgs ctrl = make_send_ctrl(step, remote_notify_mask, phase_d_wait_mask, 0u, 1u);
+      const SendControlArgs ctrl = make_send_ctrl(step, remote_notify_mask, remote_notify_mask, 0u, 1u);
       const LsaPeerAddrs slot_addrs = make_slot_peer_addrs(plan.world_size, slot_byte_base);
       const void* lse_ptr = is_lse ? input_lse->data_ptr() : nullptr;
-      if (exec.send == SendBackend::kTma) {
+      const ChunkTask* d_send_tasks = prepared_plan->chunk_tasks();
+      const size_t n_send_tasks = plan.chunk_tasks.size();
+      if (send_backend == SendBackend::kTma) {
         launch_cast_tma_send(raw_send_stream, d_send_tasks, n_send_tasks, in_ptrs, lse_ptr, slot_addrs, peer_ws_addrs_, ctrl);
       } else {
         launch_reduce_cast_send(raw_send_stream, d_send_tasks, n_send_tasks, in_ptrs, lse_ptr, in_dt, comm_dt, slot_addrs, peer_ws_addrs_, ctrl);
