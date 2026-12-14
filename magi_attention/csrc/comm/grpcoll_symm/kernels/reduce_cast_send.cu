@@ -34,14 +34,12 @@ void launch_reduce_cast_send(
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    int max_ctas) {
+    const SendControlArgs& ctrl) {
   using namespace kernel_launch_detail;
-  SYMM_HOST_ASSERT(max_ctas >= 1, "launch_reduce_cast_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
   SYMM_HOST_ASSERT(input_dtype != comm_dtype, "launch_reduce_cast_send requires input_dtype != comm_dtype");
 
-  const uint32_t grid_x = num_tasks == 0 ? 1u : static_cast<uint32_t>(std::min<size_t>(num_tasks, static_cast<size_t>(max_ctas)));
+  const uint32_t grid_x = num_tasks == 0 ? 1u : static_cast<uint32_t>(std::min<size_t>(num_tasks, static_cast<size_t>(kSendMaxCtas)));
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(ReduceCastTmaSmem) : 0;
   const ReduceSendInputPtrs dev_input_ptrs = make_reduce_send_input_ptrs(input_ptrs);
 
@@ -69,10 +67,8 @@ void launch_direct_reduce_send(
     SymmDType dtype,
     const DirectOutputPeerAddrs& out_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    int max_ctas) {
+    const SendControlArgs& ctrl) {
   using namespace kernel_launch_detail;
-  SYMM_HOST_ASSERT(max_ctas >= 1, "launch_direct_reduce_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
 
   const ReduceSendInputPtrs dev_input_ptrs = make_reduce_send_input_ptrs(input_ptrs);
@@ -84,7 +80,7 @@ void launch_direct_reduce_send(
       ensure_kernel_max_dynamic_smem<&direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>, sizeof(DirectTmaAtomicSmem)>("launch_direct_reduce_send");
     }
     const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kDirectTmaAtomicWarps));
-    const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
+    const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(kSendMaxCtas)));
     direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>
         <<<grid_x, kDirectTmaAtomicThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, out_peer_addrs, peer_ws_addrs, ctrl);
   });

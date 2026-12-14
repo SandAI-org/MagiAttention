@@ -162,23 +162,17 @@ def _wrap_symm_completion(
     outputs: list[torch.Tensor],
     out_lse: torch.Tensor | None,
     done_ev: symm.PooledCudaEvent,
-    async_op: bool,
     with_lse: bool,
 ) -> tuple[GeneralWork, Callable[..., Any]]:
     ret_x: torch.Tensor | list[torch.Tensor] = (
         outputs[0] if len(outputs) == 1 else outputs
     )
-    if async_op:
-        work_obj: GeneralWork = SymmEventWork(done_ev)
-    else:
-        done_ev.release()
-        work_obj = GeneralWork(work=None)
     post_fn: Callable[..., Any] = (
         (lambda *args, **kwargs: (ret_x, out_lse))
         if with_lse
         else (lambda *args, **kwargs: ret_x)
     )
-    return work_obj, post_fn
+    return SymmEventWork(done_ev), post_fn
 
 
 class SymmEventWork(GeneralWork):
@@ -570,7 +564,6 @@ class SymmGrpCollBuffer:
         output_lse: torch.Tensor | None = None,
         zero_copy: bool = False,
         async_op: bool = False,
-        force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         input_ready_event: torch.cuda.Event | None = None,
     ) -> GrpCollSymmCastResult:
@@ -609,14 +602,12 @@ class SymmGrpCollBuffer:
             input_lse=eff_input_lse,
             output_lse=eff_output_lse,
             zero_copy=zero_copy,
-            async_op=async_op,
-            force_sm_send=force_sm_send,
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=env.comm.grpcoll_symm_debug_wait_timeout_ms(),
             input_ready_event=input_ready_event_ptr,
         )
         work_obj, post_fn = _wrap_symm_completion(
-            recv_outputs, recv_lse, done_ev, async_op=async_op, with_lse=cast_lse
+            recv_outputs, recv_lse, done_ev, with_lse=cast_lse
         )
         return GrpCollSymmCastResult(
             work=work_obj,
@@ -640,7 +631,6 @@ class SymmGrpCollBuffer:
         input_lse: torch.Tensor | None = None,
         output_lse: torch.Tensor | None = None,
         async_op: bool = False,
-        force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         deterministic: bool = False,
     ) -> WorkWithPostProcessFn:
@@ -713,14 +703,12 @@ class SymmGrpCollBuffer:
             comm_dtype=eff_comm_dtype,
             input_lse=eff_input_lse,
             output_lse=eff_output_lse,
-            async_op=async_op,
-            force_sm_send=force_sm_send,
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=env.comm.grpcoll_symm_debug_wait_timeout_ms(),
             deterministic=eff_deterministic,
         )
         work_obj, post_fn = _wrap_symm_completion(
-            reduced_outputs, reduced_lse, done_ev, async_op=async_op, with_lse=is_lse
+            reduced_outputs, reduced_lse, done_ev, with_lse=is_lse
         )
         return WorkWithPostProcessFn(
             work=work_obj,

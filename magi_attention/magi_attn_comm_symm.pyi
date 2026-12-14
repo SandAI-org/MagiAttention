@@ -45,17 +45,11 @@ class TransferPlan:
     @property
     def max_slot_bytes(self) -> int: ...
     @property
+    def can_use_ce(self) -> bool: ...
+    @property
+    def all_senders_prefer_bulk_ce(self) -> bool: ...
+    @property
     def requires_dtype_cast(self) -> bool: ...
-    @property
-    def can_use_multimem(self) -> bool: ...
-    @property
-    def mm_defer_prefer_unicast_ce(self) -> bool: ...
-    @property
-    def mm_prefer_direct_symm_out(self) -> bool: ...
-    @property
-    def mm_prefer_two_hop_pt2pt(self) -> bool: ...
-    @property
-    def total_mm_tokens(self) -> int: ...
     @property
     def num_chunk_tasks(self) -> int: ...
     @property
@@ -89,8 +83,6 @@ class SymmContext:
     def group_rank(self) -> int: ...
     @property
     def group_size(self) -> int: ...
-    @property
-    def supports_multimem(self) -> bool: ...
     def allocate_symm_tensor(
         self,
         sizes: collections.abc.Sequence[int],
@@ -123,8 +115,6 @@ class SymmBuffer:
         input_lse: torch.Tensor | None = None,
         output_lse: torch.Tensor | None = None,
         zero_copy: bool = False,
-        async_op: bool = False,
-        force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         debug_wait_timeout_ms: int = 0,
         input_ready_event: int = 0,
@@ -139,8 +129,6 @@ class SymmBuffer:
         comm_dtype: torch.dtype | None = None,
         input_lse: torch.Tensor | None = None,
         output_lse: torch.Tensor | None = None,
-        async_op: bool = False,
-        force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         debug_wait_timeout_ms: int = 0,
         deterministic: bool = False,

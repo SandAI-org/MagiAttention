@@ -116,17 +116,8 @@ inline ReduceOutputPtrs make_reduce_output_ptrs(const std::array<void*, kMaxData
 } // namespace kernel_launch_detail
 #endif
 
-constexpr int kDefaultCastSendMaxCtas = 8;
-constexpr int kSyncCastSendMaxCtas = 8;
-constexpr int kSyncSinglePeerCastSendMaxCtas = 16;
-constexpr int kDefaultReduceSendMaxCtas = 8;
-constexpr int kSyncReduceSendMaxCtas = 16;
+constexpr int kSendMaxCtas = 8;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
-constexpr int kDefaultReduceMultimemMaxCtas = 8;
-constexpr int kSyncMultimemStageMaxCtas = 32;
-constexpr int kDefaultDirectReduceSendMaxCtas = 8;
-
-void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
 void launch_cast_tma_send(
     cudaStream_t stream,
@@ -136,8 +127,7 @@ void launch_cast_tma_send(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    int max_ctas = kDefaultCastSendMaxCtas);
+    const SendControlArgs& ctrl);
 
 void launch_reduce_cast_send(
     cudaStream_t stream,
@@ -149,8 +139,7 @@ void launch_reduce_cast_send(
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    int max_ctas = kDefaultReduceSendMaxCtas);
+    const SendControlArgs& ctrl);
 
 void launch_direct_reduce_send(
     cudaStream_t stream,
@@ -160,8 +149,7 @@ void launch_direct_reduce_send(
     SymmDType dtype,
     const DirectOutputPeerAddrs& out_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    int max_ctas = kDefaultDirectReduceSendMaxCtas);
+    const SendControlArgs& ctrl);
 
 void launch_reduce_owner(
     cudaStream_t stream,
@@ -192,33 +180,6 @@ void launch_reduce_owner(
     int world_size,
     uint64_t epoch,
     int max_ctas = kDefaultReduceOwnerMaxCtas);
-
-void launch_reduce_multimem(
-    cudaStream_t stream,
-    const MultimemReduceSplitDesc* d_splits,
-    size_t num_splits,
-    const void* mc_slot_base,
-    const void* local_slot_base,
-    const SymmWorkspace* local_ws,
-    const LsaPeerAddrs& peer_ws_addrs,
-    uint32_t* reduce_cta_done_counter,
-    const std::array<void*, kMaxDataGroups>& output_ptrs,
-    int num_groups,
-    size_t out_num_tokens,
-    const std::array<size_t, kMaxDataGroups>& elems_per_token,
-    const std::array<uint32_t, kMaxDataGroups>& mm_group_base_units,
-    const std::array<uint32_t, kMaxDataGroups>& uni_group_base_units,
-    SymmDType output_dtype,
-    SymmDType comm_dtype,
-    bool acc_reduce,
-    uint8_t remote_wait_mask,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    int world_size,
-    uint64_t epoch,
-    uint64_t timeout_ms = 0,
-    int max_ctas = kDefaultReduceMultimemMaxCtas);
 
 void launch_signal_wait_gate(
     cudaStream_t stream,

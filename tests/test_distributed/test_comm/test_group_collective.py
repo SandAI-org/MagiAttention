@@ -2041,13 +2041,11 @@ class _SymmCollectiveDistTestBase(LoopbackTcpStoreMixin, DistTestBase):
         eff_lse = (il is not None) if raw_lse is None else bool(raw_lse)
         zc = bool(kw.pop("zc", kw.pop("zero_copy", False)))
         buf, kb = kw.pop("buf", None), kw.pop("kb", None)
-        sm, seq, align = (
-            bool(kw.pop("sm", False)),
+        seq, align = (
             kw.pop("seq", kw.pop("out_seqlen", None)),
             kw.pop("align", 1),
         )
         opt_map = (
-            ("force_sm_send", True if sm else None),
             ("output_seqlen", seq),
             ("split_alignment", align if align != 1 else None),
             ("native_grpcoll_handle_dict", kw.pop("hd", None)),
@@ -2118,10 +2116,8 @@ class _SymmCollectiveDistTestBase(LoopbackTcpStoreMixin, DistTestBase):
             kw.pop("kb", None),
             bool(kw.pop("det", False)),
         )
-        sm = bool(kw.pop("sm", False))
         seq, align = kw.pop("seq", kw.pop("out_seqlen", None)), kw.pop("align", 1)
         opt_map = (
-            ("force_sm_send", True if sm else None),
             ("output_seqlen", seq),
             ("split_alignment", align if align != 1 else None),
             ("native_grpcoll_handle_dict", kw.pop("hd", None)),
@@ -2562,49 +2558,42 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                 ref = self._run_a2av_cast_reference(inputs, il, rc)
                 hd: dict[str, GrpCollHandle | None] = {}
 
-                for sm in (False, True):
-                    if pad_len is not None:
-                        sentinel = -77.0
-                        pre_outs = [
-                            self._full((pad_len, *sh), sentinel, dt) for sh in shapes
-                        ]
-                        pre_lse = (
-                            self._full((pad_len, 4), sentinel, lse_dt)
-                            if has_lse
-                            else None
-                        )
-                        self._verify_cast(
-                            in_arg,
-                            rc,
-                            ref,
-                            out=_unwrap_single(pre_outs),
-                            ao=True,
-                            il=il,
-                            ol=pre_lse,
-                            sm=sm,
-                            hd=hd,
-                        )
-                        for g_out in pre_outs:
-                            self.assertTrue(torch.all(g_out[n_out:] == sentinel).item())
-                        if pre_lse is not None:
-                            self.assertTrue(
-                                torch.all(pre_lse[n_out:] == sentinel).item()
-                            )
-
-                        f_hd: dict[str, GrpCollHandle | None] = {}
-                        _, got_sx, _ = self._verify_cast(
-                            in_arg, rc, ref, il=il, seq=pad_len, sm=sm, hd=f_hd
-                        )
-                        for g_t in wrap_to_list(got_sx):
-                            self.assertEqual(g_t.size(0), pad_len)
-                        symm_h = f_hd["group_cast"]
-                        assert isinstance(symm_h, GrpCollSymmHandle)
-                        self.assertEqual(symm_h.num_recv_tokens, pad_len)
-                    else:
-                        self._verify_cast(in_arg, rc, ref, ao=sm, il=il, sm=sm, hd=hd)
-                    self._verify_cast(
-                        in_arg, rc, ref, ao=True, il=il, zc=True, sm=sm, hd=hd
+                if pad_len is not None:
+                    sentinel = -77.0
+                    pre_outs = [
+                        self._full((pad_len, *sh), sentinel, dt) for sh in shapes
+                    ]
+                    pre_lse = (
+                        self._full((pad_len, 4), sentinel, lse_dt) if has_lse else None
                     )
+                    self._verify_cast(
+                        in_arg,
+                        rc,
+                        ref,
+                        out=_unwrap_single(pre_outs),
+                        ao=True,
+                        il=il,
+                        ol=pre_lse,
+                        hd=hd,
+                    )
+                    for g_out in pre_outs:
+                        self.assertTrue(torch.all(g_out[n_out:] == sentinel).item())
+                    if pre_lse is not None:
+                        self.assertTrue(torch.all(pre_lse[n_out:] == sentinel).item())
+
+                    f_hd: dict[str, GrpCollHandle | None] = {}
+                    _, got_sx, _ = self._verify_cast(
+                        in_arg, rc, ref, il=il, seq=pad_len, hd=f_hd
+                    )
+                    for g_t in wrap_to_list(got_sx):
+                        self.assertEqual(g_t.size(0), pad_len)
+                    symm_h = f_hd["group_cast"]
+                    assert isinstance(symm_h, GrpCollSymmHandle)
+                    self.assertEqual(symm_h.num_recv_tokens, pad_len)
+                else:
+                    for ao in (False, True):
+                        self._verify_cast(in_arg, rc, ref, ao=ao, il=il, hd=hd)
+                self._verify_cast(in_arg, rc, ref, ao=True, il=il, zc=True, hd=hd)
 
     def _run_lse_heads_and_unaligned_4b_fallback(self, rc: SymmCastRouteCase) -> None:
         rank = self.rank
@@ -2621,16 +2610,14 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                 32000 + h_idx * 50 + (1 if lse_dt == _FP64 else 0) + rank,
             )
             ref = self._run_a2av_cast_reference([x], lse, rc)
-            for sm in (False, True):
-                self._verify_cast(x, rc, ref, ao=True, il=lse, zc=True, sm=sm, hd=hd)
+            self._verify_cast(x, rc, ref, ao=True, il=lse, zc=True, hd=hd)
 
         for h, lse_dt in itertools.product((4, 7, 64), (_FP32, _FP64)):
             ul_lse = self._make_unaligned_lse_slice(
                 in_tok, h, lse_dt, 35000 + h * 10 + rank
             )
             ref = self._run_a2av_cast_reference([x], ul_lse, rc)
-            for sm in (False, True):
-                self._verify_cast(x, rc, ref, il=ul_lse, sm=sm, hd=hd)
+            self._verify_cast(x, rc, ref, il=ul_lse, hd=hd)
 
     def _run_zero_copy_multi_epoch_and_streams(self, rc: SymmCastRouteCase) -> None:
         rank = self.rank
@@ -2650,9 +2637,7 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
             lse = self._seed((in_tok, 3), _FP32, 45000 + ep * 37 + rank)
             ref = self._run_a2av_cast_reference([x], lse, rc)
             with torch.cuda.stream(def_s):
-                work = self._call_cast(
-                    x, rc, ao=True, il=lse, zc=True, sm=(ep % 2 == 1), hd=hd
-                )
+                work = self._call_cast(x, rc, ao=True, il=lse, zc=True, hd=hd)
                 assert isinstance(work, GrpCollSymmCastResult)
                 self.assertEqual(work.slot_idx, (work.epoch - 1) % gc_buf.num_slots)
                 gx, gl = work.wait_post_process()
@@ -2677,11 +2662,10 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
             x = self._seed((in_tok, 2, 64), _BF16, 50000 + rank)
             ref = self._run_a2av_cast_reference([x], None, rc)
             hd: dict[str, GrpCollHandle | None] = {}
-            for sm in (False, True):
-                gx = self._run_with_kernel_barrier(
-                    lambda kb: self._run_cast(x, rc, sm=sm, kb=kb, hd=hd)
-                )
-                self._assert_match(gx, None, ref, check_uint8=False)
+            gx = self._run_with_kernel_barrier(
+                lambda kb: self._run_cast(x, rc, kb=kb, hd=hd)
+            )
+            self._assert_match(gx, None, ref, check_uint8=False)
 
         _, _, _, _, in_tok, n_out = self._cast_local_route(mixed_case)
         x = self._seed((in_tok, 2, 64), _BF16, 52000 + rank)
@@ -2690,7 +2674,7 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
         hd = {}
 
         with switch_env("MAGI_ATTENTION_GRPCOLL_SYMM_DEBUG_WAIT_TIMEOUT_MS", "5000"):
-            for step in range(6):
+            for _ in range(6):
                 self._verify_cast(
                     x,
                     mixed_case,
@@ -2698,7 +2682,6 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                     ao=True,
                     il=lse,
                     zc=True,
-                    sm=(step % 2 == 1),
                     hd=hd,
                 )
 
@@ -2717,7 +2700,6 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                         ao=True,
                         il=lse,
                         zc=True,
-                        sm=(step % 4 == 2),
                         hd=hd,
                     )
                     assert isinstance(w, GrpCollSymmCastResult)
@@ -2734,7 +2716,6 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                         ao=True,
                         il=lse,
                         ol=pre_lse,
-                        sm=True,
                         hd=hd,
                     ).wait_post_process(pre_out, pre_lse)
         finally:
@@ -2932,7 +2913,6 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                 ref_r,
                 il=l_r,
                 zc=(step % 2 == 1),
-                sm=(step >= 2),
                 buf=qo_name,
                 hd=hd,
             )
@@ -2949,7 +2929,6 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                 mixed_case,
                 ao=True,
                 zc=True,
-                sm=(b_idx % 2 == 1),
                 buf=qo_name,
                 hd=hd,
             )
@@ -2958,9 +2937,7 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
 
         xv = self._seed((in_tok, 2, 64), _BF16, 74500 + rank)
         ref_v = self._run_a2av_cast_reference([xv], None, mixed_case)
-        wv = self._call_cast(
-            xv, mixed_case, ao=True, zc=True, sm=True, buf=qo_name, hd=hd
-        )
+        wv = self._call_cast(xv, mixed_case, ao=True, zc=True, buf=qo_name, hd=hd)
         assert isinstance(wv, GrpCollSymmCastResult)
 
         if torch.cuda.device_count() >= 2:
@@ -3017,10 +2994,7 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
         )
         ref_sa2 = self._run_a2av_cast_reference([x_sa2], l_sa2, sa2_rc)
         sa2_hd: dict[str, GrpCollHandle | None] = {}
-        for sm in (False, True):
-            self._verify_cast(
-                x_sa2, mixed_case, ref_sa2, il=l_sa2, align=2, sm=sm, hd=sa2_hd
-            )
+        self._verify_cast(x_sa2, mixed_case, ref_sa2, il=l_sa2, align=2, hd=sa2_hd)
 
         x_rt = self._seed((4, 2, 64), _BF16, 77000 + rank)
         rt_22 = self._self_cast_route([2, 2])
@@ -3139,7 +3113,7 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                     m = ep % 4
                     if m == 2:
                         with torch.cuda.stream(def_s):
-                            self._verify_cast(xe, rc, ref, il=le, sm=True, hd=hd)
+                            self._verify_cast(xe, rc, ref, il=le, hd=hd)
                     else:
                         ls, cs = (s1 if m in (0, 1) else s2), (
                             s2 if m in (0, 3) else def_s
@@ -3147,7 +3121,7 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
                         ls.wait_stream(def_s)
                         with torch.cuda.stream(ls):
                             w = self._call_cast(
-                                xe, rc, ao=(m == 1), il=le, zc=True, sm=True, hd=hd
+                                xe, rc, ao=(m == 1), il=le, zc=True, hd=hd
                             )
                             assert isinstance(w, GrpCollSymmCastResult)
                             if m != 1:
@@ -3435,7 +3409,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 sentinel = -77.0
                 ce_ref: tuple[list[torch.Tensor], torch.Tensor | None] | None = None
 
-                for sm in (False, True):
+                for ao in (False, True):
                     out_bufs = [_pad_rows(t.clone(), pad_out, sentinel) for t in inits]
                     l_buf = (
                         _pad_rows(init_l.clone(), pad_out, sentinel)
@@ -3448,11 +3422,10 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         rc,
                         ref_ex,
                         out=u_out,
-                        ao=sm,
+                        ao=ao,
                         op=op,
                         il=il,
                         ol=l_buf,
-                        sm=sm,
                         det=True,
                         hd=hd,
                     )
@@ -3460,7 +3433,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         self._assert_match(
                             gx, gl, ref_a2av, bw=False, tol=1e-14, lse_tol=1e-14
                         )
-                    if not sm:
+                    if not ao:
                         ce_ref = (
                             [t[:n_out].clone() for t in wrap_to_list(gx)],
                             gl[:n_out].clone() if gl is not None else None,
@@ -3544,50 +3517,48 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         cd=c_dt,
                     )
 
-                    for sm in (False, True) if dt == c_dt else (False,):
-                        o_seq: int | None = None
-                        if acc:
-                            assert inits is not None
-                            o_arg: torch.Tensor | list[
-                                torch.Tensor
-                            ] | None = _unwrap_single([t.clone() for t in inits])
-                            ol_arg = init_l.clone() if init_l is not None else None
-                        elif p_idx % 3 == 0:
-                            o_arg = _unwrap_single(
-                                [
-                                    self._full((out_tok, 4, 64), float("nan"), dt)
-                                    for _ in range(ng)
-                                ]
-                            )
-                            ol_arg = (
-                                self._full((out_tok, 4), float("nan"), _FP32)
-                                if op == "lse"
-                                else None
-                            )
-                        else:
-                            o_arg, ol_arg = None, None
-                            if p_idx % 3 == 1:
-                                o_seq = out_tok + 3
+                    o_seq: int | None = None
+                    if acc:
+                        assert inits is not None
+                        o_arg: torch.Tensor | list[
+                            torch.Tensor
+                        ] | None = _unwrap_single([t.clone() for t in inits])
+                        ol_arg = init_l.clone() if init_l is not None else None
+                    elif p_idx % 3 == 0:
+                        o_arg = _unwrap_single(
+                            [
+                                self._full((out_tok, 4, 64), float("nan"), dt)
+                                for _ in range(ng)
+                            ]
+                        )
+                        ol_arg = (
+                            self._full((out_tok, 4), float("nan"), _FP32)
+                            if op == "lse"
+                            else None
+                        )
+                    else:
+                        o_arg, ol_arg = None, None
+                        if p_idx % 3 == 1:
+                            o_seq = out_tok + 3
 
-                        u_in = _unwrap_single(inputs)
-                        r_kw = dict(
-                            op=op, acc=acc, cd=c_dt, il=l_arg, det=True, hd=hd, bw=is_bw
-                        )
-                        gx, gl = self._verify_reduce(
-                            u_in,
-                            rc,
-                            ref,
-                            out=o_arg,
-                            ao=(p_idx % 2 == 0),
-                            ol=ol_arg,
-                            sm=sm,
-                            seq=o_seq,
-                            **r_kw,
-                        )
-                        if o_seq is not None:
-                            self.assertEqual(wrap_to_list(gx)[0].size(0), o_seq)
-                            if gl is not None:
-                                self.assertEqual(gl.size(0), o_seq)
+                    u_in = _unwrap_single(inputs)
+                    r_kw = dict(
+                        op=op, acc=acc, cd=c_dt, il=l_arg, det=True, hd=hd, bw=is_bw
+                    )
+                    gx, gl = self._verify_reduce(
+                        u_in,
+                        rc,
+                        ref,
+                        out=o_arg,
+                        ao=(p_idx % 2 == 0),
+                        ol=ol_arg,
+                        seq=o_seq,
+                        **r_kw,
+                    )
+                    if o_seq is not None:
+                        self.assertEqual(wrap_to_list(gx)[0].size(0), o_seq)
+                        if gl is not None:
+                            self.assertEqual(gl.size(0), o_seq)
 
     def _run_lse_heads_neg_inf_and_unaligned_slices(
         self, mixed_case: SymmReduceRouteCase
@@ -3640,24 +3611,23 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                     init_lse=init_l,
                     acc=acc,
                 )
-                for sm in (False, True):
-                    o_cl = init_o.clone() if init_o is not None else None
-                    l_cl = init_l.clone() if init_l is not None else None
-                    l_kw = dict(ao=True, acc=acc, il=in_l, ol=l_cl, sm=sm, hd=hd)
-                    gx, gl = self._verify_reduce(x, mixed_case, ref, out=o_cl, **l_kw)
-                    assert isinstance(gx, torch.Tensor) and gl is not None
-                    self.assertFalse(
-                        torch.isnan(gx).any().item() or torch.isnan(gl).any().item()
-                    )
-                    if out_tok > 0:
-                        self.assertTrue(torch.all(gl[:, 0] == float("-inf")).item())
-                        cur = 0
-                        for sz, srcs in zip(out_sp, src_idxs):
-                            if sz > 0:
-                                exp_v = float("inf") if (acc and not srcs) else 0.0
-                                self.assertTrue(
-                                    torch.all(gx[cur : cur + sz, 0, :] == exp_v).item()
-                                )
+                o_cl = init_o.clone() if init_o is not None else None
+                l_cl = init_l.clone() if init_l is not None else None
+                l_kw = dict(ao=True, acc=acc, il=in_l, ol=l_cl, hd=hd)
+                gx, gl = self._verify_reduce(x, mixed_case, ref, out=o_cl, **l_kw)
+                assert isinstance(gx, torch.Tensor) and gl is not None
+                self.assertFalse(
+                    torch.isnan(gx).any().item() or torch.isnan(gl).any().item()
+                )
+                if out_tok > 0:
+                    self.assertTrue(torch.all(gl[:, 0] == float("-inf")).item())
+                    cur = 0
+                    for sz, srcs in zip(out_sp, src_idxs):
+                        if sz > 0:
+                            exp_v = float("inf") if (acc and not srcs) else 0.0
+                            self.assertTrue(
+                                torch.all(gx[cur : cur + sz, 0, :] == exp_v).item()
+                            )
                             cur += sz
 
         uf_hd: dict[str, GrpCollHandle | None] = {}
@@ -3760,7 +3730,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 cast_case,
                 ao=True,
                 zc=True,
-                sm=(step % 2 == 1),
                 buf=gc_def,
                 hd=il_hd,
             )
@@ -3802,13 +3771,13 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             _, _, _, _, in_tok, _ = self._reduce_local_route(rc)
             x = self._seed((in_tok, 2, 64), _FP32, 500000 + rank)
             hd: dict[str, GrpCollHandle | None] = {}
-            for sm, c_dt in ((False, _FP32), (True, _FP32), (False, _BF16)):
+            for c_dt in (_FP32, _BF16):
                 ref = self._exact_ref([x], rc, acc=False, cd=c_dt)
                 tol = 2e-2 if c_dt == _BF16 else 1e-4
                 for det in (True, False):
                     gx = self._run_with_kernel_barrier(
                         lambda kb: self._run_reduce(
-                            x, rc, acc=False, cd=c_dt, sm=sm, kb=kb, det=det, hd=hd
+                            x, rc, acc=False, cd=c_dt, kb=kb, det=det, hd=hd
                         )
                     )
                     self._assert_match(gx, None, ref, bw=det, tol=tol)
@@ -3856,7 +3825,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                     cd=cd,
                     il=lse,
                     ol=sd_l[step],
-                    sm=(step == 2),
                     hd=hd,
                 )
         finally:
@@ -3870,16 +3838,14 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
         nb_o, nb_l = [init_o.clone() for _ in range(4)], [
             init_l.clone() for _ in range(4)
         ]
-        for warm_sm in (False, True):
-            self._run_reduce(
-                x,
-                mixed_case,
-                out=init_o.clone(),
-                il=lse,
-                ol=init_l.clone(),
-                sm=warm_sm,
-                hd=hd,
-            )
+        self._run_reduce(
+            x,
+            mixed_case,
+            out=init_o.clone(),
+            il=lse,
+            ol=init_l.clone(),
+            hd=hd,
+        )
         dist.barrier(self.process_group, device_ids=[torch.cuda.current_device()])
         torch.cuda.synchronize()
 
@@ -3895,7 +3861,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 ao=True,
                 il=lse,
                 ol=nb_l[s],
-                sm=(s % 2 == 1),
                 hd=hd,
             )
             for s in range(4)
@@ -3927,8 +3892,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 acc_reduce=True,
                 comm_dtype=_FP32,
                 input_lse=lse,
-                async_op=True,
-                force_sm_send=True,
             )
             d_evs = [
                 gr_buf.native_buffer.group_reduce(
@@ -3997,7 +3960,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                     op=op,
                     il=li,
                     ol=got_l,
-                    sm=(it % 3 == 2),
                     hd=hd,
                 )
             self._assert_match(got_x, got_l, ([ref_x], ref_l))
@@ -4062,7 +4024,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         cd=c_dt,
                         il=le,
                         ol=olb,
-                        sm=(ep % 3 == 2),
                         buf=qo_name,
                         hd=hd,
                     )
@@ -4243,11 +4204,11 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             ),
             (
                 "SymmBuffer instance",
-                lambda: buf_b.group_cast(inputs=[sx], plan=pc1, force_sm_send=True),
+                lambda: buf_b.group_cast(inputs=[sx], plan=pc1),
             ),
             (
                 "TransferPlanKind::kCast",
-                lambda: buf_a.group_cast(inputs=[sx], plan=pr1, force_sm_send=True),
+                lambda: buf_a.group_cast(inputs=[sx], plan=pr1),
             ),
         ):
             self._expect_err(RuntimeError, pat, fn)
@@ -4426,11 +4387,29 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             TypeError,
             "defer_epilogue",
             lambda: gr_buf.native_buffer.group_reduce(  # type: ignore[call-arg]
-                inputs=[x1],
-                plan=p2,
-                acc_reduce=False,
-                async_op=False,
-                defer_epilogue=True,
+                inputs=[x1], plan=p2, acc_reduce=False, defer_epilogue=True
+            ),
+        )
+        self._expect_err(
+            TypeError,
+            "async_op",
+            lambda: gr_buf.native_buffer.group_reduce(  # type: ignore[call-arg]
+                inputs=[x1], plan=p2, acc_reduce=False, async_op=False
+            ),
+        )
+        self._expect_err(
+            TypeError,
+            "force_sm_send",
+            lambda: gr_buf.native_buffer.group_reduce(  # type: ignore[call-arg]
+                inputs=[x1], plan=p2, acc_reduce=False, force_sm_send=True
+            ),
+        )
+        pc2 = gr_buf.native_buffer.prepare_plan(self._compile_self_plan(False, 2, 512))
+        self._expect_err(
+            TypeError,
+            "force_sm_send",
+            lambda: gr_buf.native_buffer.group_cast(  # type: ignore[call-arg]
+                inputs=[x1], plan=pc2, force_sm_send=True
             ),
         )
 
@@ -4458,10 +4437,10 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 b_pat * float(p_src + 1)
             ).contiguous()
             b_hd: dict[str, GrpCollHandle | None] = {}
-            for ao, sm in itertools.product((False, True), repeat=2):
+            for ao in (False, True):
                 self.assertTrue(
                     torch.equal(
-                        self._run_reduce(b_in, b_rc, ao=ao, acc=False, sm=sm, hd=b_hd),
+                        self._run_reduce(b_in, b_rc, ao=ao, acc=False, hd=b_hd),
                         b_exp,
                     )
                 )
@@ -4613,27 +4592,16 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 )
                 self.assertTrue(torch.equal(got_l, l_exp))
 
-    def _run_multimem_single_hop_and_deterministic_toggle_matrix(
+    def _run_fanin_skew_and_deterministic_toggle_matrix(
         self, mixed_case: SymmReduceRouteCase, asym_case: SymmReduceRouteCase
     ) -> None:
         ws, rank = self.world_size, self.rank
-        gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
-            self.process_group, GrpCollBufferName.GroupReduceDefault
-        )
-        cc_major, _ = torch.cuda.get_device_capability(self.device)
-        if ws == 1:
-            self.assertFalse(gr_buf.context.supports_multimem)
-        elif cc_major >= 9:
-            self.assertTrue(gr_buf.context.supports_multimem)
-
         routes: list[SymmReduceRouteCase] = [mixed_case, asym_case]
         if ws >= 2:
-            routes.append(
-                self._make_all_fanin_reduce_route("mm_sym_fanin_unaligned", 37)
-            )
+            routes.append(self._make_all_fanin_reduce_route("sym_fanin_unaligned", 37))
         if ws >= 3:
             routes.append(
-                self._make_skew_rank0_reduce_route("mm_skew_remote_only_to_rank0", 53)
+                self._make_skew_rank0_reduce_route("skew_remote_only_to_rank0", 53)
             )
 
         dt_cfgs = (
@@ -4643,11 +4611,6 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             (_FP64, _FP64, 1, 1e-11),
             (_FP32, _BF16, 2, 2e-2),
             (_BF16, _FP32, 1, 2e-2),
-        )
-        modes = (
-            (False, False),
-            (True, False),
-            (True, True),
         )
 
         for rc in routes:
@@ -4669,17 +4632,17 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 )
                 ref = self._exact_ref(inputs, rc, init_outs=inits, acc=acc, cd=c_dt)
                 u_in = _unwrap_single(inputs)
-                mm_kw = dict(acc=acc, cd=c_dt, det=False, hd=hd, bw=False, tol=tol)
-                for ao, sm in modes:
+                r_kw = dict(acc=acc, cd=c_dt, det=False, hd=hd, bw=False, tol=tol)
+                for ao in (False, True):
                     o_arg = (
                         _unwrap_single([t.clone() for t in inits])
                         if inits is not None
                         else None
                     )
-                    self._verify_reduce(u_in, rc, ref, out=o_arg, ao=ao, sm=sm, **mm_kw)
+                    self._verify_reduce(u_in, rc, ref, out=o_arg, ao=ao, **r_kw)
 
         if ws >= 2:
-            tog_rc = self._make_all_fanin_reduce_route("mm_toggle_shared_acc", 64)
+            tog_rc = self._make_all_fanin_reduce_route("toggle_shared_acc", 64)
             tog_hd: dict[str, GrpCollHandle | None] = {}
             sh_acc = self._seed((64, 8, 32), _FP32, 980000 + rank)
             ref_acc = sh_acc.clone()
@@ -4709,7 +4672,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             pat = self._make_periodic_pattern(
                 (b_tok, 16, 128), 19.0, 9.0, 0.03125, _BF16
             )
-            sk_rc = self._make_skew_rank0_reduce_route("mm_bulk_skew", b_tok)
+            sk_rc = self._make_skew_rank0_reduce_route("bulk_skew", b_tok)
             sk_in = pat[:0] if rank == 0 else (pat * float(rank)).contiguous()
             sk_init = (pat * 0.5).contiguous() if rank == 0 else pat[:0]
             sk_hd: dict[str, GrpCollHandle | None] = {}
@@ -4741,17 +4704,17 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             u_red_rc, u_cast_rc = self._make_ring_reduce_route(
                 "u_red", u_tok
             ), self._ring_cast_route(u_tok, "u_cast")
-            mm_hd: dict[str, GrpCollHandle | None] = {}
+            skew_hd: dict[str, GrpCollHandle | None] = {}
             uni_hd: dict[str, GrpCollHandle | None] = {}
             cast_hd: dict[str, GrpCollHandle | None] = {}
             gc_def = GrpCollBufferName.GroupCastDefault
-            mm_w, uni_w = [], []
+            skew_w, uni_w = [], []
             for _ in range(8):
                 mo = sk_init.clone()
                 wm = self._call_reduce(
-                    sk_in, sk_rc, out=mo, ao=True, buf=gc_def, det=False, hd=mm_hd
+                    sk_in, sk_rc, out=mo, ao=True, buf=gc_def, det=False, hd=skew_hd
                 )
-                mm_w.append((wm, mo))
+                skew_w.append((wm, mo))
                 wc = self._call_cast(
                     c_in, u_cast_rc, ao=True, zc=True, buf=gc_def, hd=cast_hd
                 )
@@ -4761,7 +4724,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 uo, uf = torch.zeros_like(u_in, dtype=_FP32), u_in.float()
                 u_kw = dict(ao=True, cd=_BF16, buf=gc_def, det=False, hd=uni_hd)
                 uni_w.append((self._call_reduce(uf, u_red_rc, out=uo, **u_kw), uo))
-            for wm, mo in mm_w:
+            for wm, mo in skew_w:
                 wm.wait_post_process()
                 if rank == 0:
                     torch.testing.assert_close(mo.float(), sk_ref, atol=2e-2, rtol=2e-2)
@@ -4809,9 +4772,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             )
 
             if ws >= 2:
-                odd_rc = self._make_odd_straddling_reduce_route(
-                    "mm_odd_straddling_splits"
-                )
+                odd_rc = self._make_odd_straddling_reduce_route("odd_straddling_splits")
                 _, _, _, _, o_in, o_out = self._reduce_local_route(odd_rc)
                 o_hd: dict[str, GrpCollHandle | None] = {}
                 for (o_dt, o_tol), acc in itertools.product(
@@ -4982,22 +4943,22 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                 det=True,
             )
 
-            odd_rc = self._make_odd_straddling_reduce_route("unequal_mm_odd_straddling")
+            odd_rc = self._make_odd_straddling_reduce_route("unequal_odd_straddling")
             _, _, _, _, o_in, o_out = self._reduce_local_route(odd_rc)
             o_hd: dict[str, GrpCollHandle | None] = {}
-            mm_dts = (
+            odd_dts = (
                 (_BF16, _BF16, _BF16, 6e-2),
                 (_FP32, _BF16, _FP32, 6e-2),
                 (_FP32, _FP32, _FP32, 1e-4),
             )
-            for (s_idx, mm_sh), (in_dt, c_dt, out_dt, tol) in itertools.product(
-                enumerate((((1, 24), (1, 16), (1, 8)), mla)), mm_dts
+            for (s_idx, odd_sh), (in_dt, c_dt, out_dt, tol) in itertools.product(
+                enumerate((((1, 24), (1, 16), (1, 8)), mla)), odd_dts
             ):
                 m_in = self._seed_group(
-                    o_in, mm_sh, in_dt, 1130000 + s_idx * 100 + rank * 5
+                    o_in, odd_sh, in_dt, 1130000 + s_idx * 100 + rank * 5
                 )
                 m_init = self._seed_group(
-                    o_out, mm_sh, out_dt, 1135000 + s_idx * 100 + rank * 5
+                    o_out, odd_sh, out_dt, 1135000 + s_idx * 100 + rank * 5
                 )
                 for acc in (False, True):
                     m_ref = self._exact_ref(
@@ -5048,9 +5009,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             self._run_sync_fast_path_stream_switching_and_utmastg_readback(
                 r_cases[2], r_cases[3]
             )
-            self._run_multimem_single_hop_and_deterministic_toggle_matrix(
-                r_cases[2], r_cases[3]
-            )
+            self._run_fanin_skew_and_deterministic_toggle_matrix(r_cases[2], r_cases[3])
             self._run_direct_symm_output_and_tma_bulk_optimizations(r_cases[2])
             self._run_unequal_width_multigroup_reduce_matrix(r_cases[2], r_cases[3])
         dist.barrier(device_ids=[torch.cuda.current_device()])

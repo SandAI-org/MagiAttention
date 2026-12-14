@@ -342,7 +342,6 @@ def group_reduce(
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
     *,
-    zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
     deterministic: bool = False,
@@ -368,7 +367,6 @@ def group_reduce(
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
     *,
-    zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
     deterministic: bool = False,
@@ -394,7 +392,6 @@ def group_reduce(
     input_lse: torch.Tensor | None = None,
     output_lse: torch.Tensor | None = None,
     *,
-    zero_copy: bool = False,
     buffer_name: str | GrpCollBufferName | None = None,
     kernel_barrier: KernelBarrier | None = None,
     deterministic: bool = False,
@@ -487,20 +484,14 @@ def group_reduce(
                 and head dimensions of input/output tensors (with right-padded ``seqlen`` allowed when matching
                 right-padded ``input`` / ``output`` buffers under ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``).
 
-        zero_copy (bool): not supported by ``group_reduce``; passing ``True`` raises ``ValueError``.
-            Defaults to ``False``.
         buffer_name (str | GrpCollBufferName | None): named communication buffer selector. Under
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm``, ``None`` maps to ``GrpCollBufferName.GroupReduceDefault``.
             Defaults to ``None``.
         kernel_barrier (KernelBarrier | None): optional device-side kernel barrier arrived at by the
             communication launch. Defaults to ``None``.
-        input_ready_event (torch.cuda.Event | None): optional pre-recorded CUDA event signaling that
-            input tensors are ready for consumption (supported exclusively when
-            ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` and hierarchical comm is disabled). When provided,
-            ``comm_stream`` waits on this pre-recorded CUDA event instead of recording a fresh
-            per-call ``slot_ev_in_`` fence on ``caller_stream`` in ``zero_copy=True`` mode
-            (while non-zero-copy calls still fence ``caller_stream`` to protect ``CUDACachingAllocator``
-            output buffers). Defaults to ``None``.
+        deterministic (bool): when ``True``, enforces deterministic reduction order on the ``symm``,
+            hierarchical, and ``all2all_v`` backends (ignored by ``MAGI_ATTENTION_NATIVE_GRPCOLL=1``).
+            Defaults to ``False``.
         kwargs: additional keyword arguments, varying from different implementations
             (e.g. passing a shared ``native_grpcoll_handle_dict`` caches ``GrpCollSymmHandle`` across calls so
             ``MAGI_ATTENTION_NATIVE_GRPCOLL=symm`` avoids repeating ``dist.all_gather_object`` host metadata setup
@@ -509,9 +500,6 @@ def group_reduce(
     Returns:
         work_with_post_process_fn (WorkWithPostProcessFn): async work with the post-process function
     """
-
-    if zero_copy:
-        raise ValueError("zero_copy=True is not supported by group_reduce")
 
     if env.comm.is_hierarchical_comm_enable():
         if isinstance(input, list) or isinstance(output, list):

@@ -51,7 +51,6 @@ struct alignas(16) SendControlArgs {
   uint8_t is_reduce_phase = 0;
   uint8_t direct_out_notify_mask = 0;
   uint8_t direct_out_wait_mask = 0;
-  uint8_t publish_release_world_size = 0;
 };
 
 SYMM_STATIC_ASSERT(
@@ -236,17 +235,8 @@ __device__ __forceinline__ void send_epilogue(const LsaPeerAddrs& peer_ws_addrs,
     if (is_last_cta != 0u) {
       publish_remote_data_ready_warp(peer_ws_addrs, ctrl.buf_idx, ctrl.slot_idx, ctrl.self_rank, ctrl.remote_notify_mask, ctrl.epoch);
       if (ctrl.remote_wait_mask != 0u) {
-        const char* phase_f_name = (ctrl.is_reduce_phase != 0u) ? "reduce_phase_f_data_ready" : "cast_phase_f_data_ready";
-        wait_workspace_signal_mask<true>(ctrl.local_ws, ctrl.buf_idx, ctrl.slot_idx, ctrl.self_rank, ctrl.remote_wait_mask, ctrl.epoch, ctrl.timeout_ms, phase_f_name);
-      }
-      if (ctrl.publish_release_world_size > 1u) {
-        const int lane = static_cast<int>(threadIdx.x);
-        if (lane < static_cast<int>(ctrl.publish_release_world_size) && lane != ctrl.self_rank) {
-          void* peer_ws = reinterpret_cast<void*>(peer_ws_addrs.addr[lane]);
-          SYMM_DEVICE_ASSERT(peer_ws != nullptr, "Null peer workspace address for release rank %d", lane);
-          uint64_t* cell = SymmWorkspace::released_from_ptr(peer_ws, ctrl.buf_idx, ctrl.slot_idx, ctrl.self_rank);
-          st_release_sys_u64(cell, ctrl.epoch);
-        }
+        wait_workspace_signal_mask<true>(
+            ctrl.local_ws, ctrl.buf_idx, ctrl.slot_idx, ctrl.self_rank, ctrl.remote_wait_mask, ctrl.epoch, ctrl.timeout_ms, "cast_phase_f_data_ready");
       }
     }
   }
@@ -292,26 +282,6 @@ __device__ __forceinline__ void reduce_epilogue_publish_release(
         st_release_sys_u64(cell, epoch);
       }
     }
-  }
-}
-
-// Single-warp slot release kernel compatible with explicit streams and legacy NULL stream 0:
-// publishes released_from = epoch_val to all remote peers in parallel via st.release.sys.global.u64.
-template <int kBlockThreads = kWarpSize>
-__global__ __launch_bounds__(kBlockThreads) void publish_release_kernel(
-    const __grid_constant__ LsaPeerAddrs peer_ws_addrs,
-    int buf_idx,
-    int slot_idx,
-    int self_rank,
-    int world_size,
-    uint64_t epoch_val) {
-  SYMM_STATIC_ASSERT(kBlockThreads == kWarpSize, "publish_release_kernel requires one warp");
-  const int lane = static_cast<int>(threadIdx.x);
-  if (lane < world_size && lane != self_rank) {
-    void* peer_ws = reinterpret_cast<void*>(peer_ws_addrs.addr[lane]);
-    SYMM_DEVICE_ASSERT(peer_ws != nullptr, "Null peer workspace address for rank %d", lane);
-    uint64_t* cell = SymmWorkspace::released_from_ptr(peer_ws, buf_idx, slot_idx, self_rank);
-    st_release_sys_u64(cell, epoch_val);
   }
 }
 

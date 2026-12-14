@@ -40,8 +40,7 @@ _WorkT = TypeVar("_WorkT", bound=WorkWithPostProcessFn)
 
 def _pop_common_kwargs(
     kwargs: dict[str, Any],
-) -> tuple[bool, int | None, int, dict[str, GrpCollHandle | None] | None]:
-    force_sm = bool(kwargs.pop("force_sm_send", False))
+) -> tuple[int | None, int, dict[str, GrpCollHandle | None] | None]:
     out_seqlen: int | None = kwargs.pop("output_seqlen", None)
     align = int(kwargs.pop("split_alignment", 1))
     for unused_key in ("internode_output_seqlen", "intra_group", "inter_group"):
@@ -51,7 +50,7 @@ def _pop_common_kwargs(
     )
     if align < 1:
         raise ValueError(f"split_alignment must be >= 1, got {align}")
-    return force_sm, out_seqlen, align, hdict
+    return out_seqlen, align, hdict
 
 
 def _wrap_inputs(
@@ -252,7 +251,11 @@ def symm_group_cast_impl(
     buf_name = kwargs.pop("buffer_name", "default")
     kernel_barrier = kwargs.pop("kernel_barrier", None)
     zero_copy = bool(kwargs.pop("zero_copy", False))
-    force_sm, out_seqlen, align, hdict = _pop_common_kwargs(kwargs)
+    out_seqlen, align, hdict = _pop_common_kwargs(kwargs)
+    if kwargs:
+        raise TypeError(
+            f"Unexpected keyword arguments in symm_group_cast_impl: {sorted(kwargs.keys())}"
+        )
     xs = _wrap_inputs("symm_group_cast_impl", input)
     outs = wrap_to_list(output) if output is not None else None
 
@@ -324,7 +327,6 @@ def symm_group_cast_impl(
         output_lse=eff_out_lse,
         zero_copy=zero_copy,
         async_op=async_op,
-        force_sm_send=force_sm,
         kernel_barrier=kernel_barrier,
         input_ready_event=input_ready_event,
     )
@@ -420,7 +422,7 @@ def symm_group_reduce_impl(
         else buffer_name
     )
     kwargs.pop("native_group_reduce_meta_dict", None)
-    force_sm, out_seqlen, align, hdict = _pop_common_kwargs(kwargs)
+    out_seqlen, align, hdict = _pop_common_kwargs(kwargs)
     if kwargs:
         raise TypeError(
             f"Unexpected keyword arguments in symm_group_reduce_impl: {sorted(kwargs.keys())}"
@@ -521,7 +523,6 @@ def symm_group_reduce_impl(
         input_lse=input_lse if is_lse else None,
         output_lse=eff_out_lse,
         async_op=async_op,
-        force_sm_send=force_sm,
         kernel_barrier=kernel_barrier,
         deterministic=bool(deterministic),
     )

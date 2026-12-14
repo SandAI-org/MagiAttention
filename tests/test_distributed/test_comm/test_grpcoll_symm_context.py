@@ -139,8 +139,9 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             exp_v = float((((l_rank - 1) % l_ws) + 1) * 1000 + buf_idx * 17 + tag)
             prepared = buf.prepare_plan(plan)
             outs, _, _, _, ev = buf.group_cast(
-                [_full_cell(src_v)], prepared, zero_copy=False, async_op=False
+                [_full_cell(src_v)], prepared, zero_copy=False
             )
+            ev.wait(int(torch.cuda.current_stream(dev).cuda_stream))
             ev.release()
             self.assertTrue(torch.equal(outs[0], _full_cell(exp_v)))
 
@@ -160,8 +161,8 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 prepared,
                 reduce_op="sum",
                 acc_reduce=False,
-                async_op=False,
             )
+            ev.wait(int(torch.cuda.current_stream(dev).cuda_stream))
             ev.release()
             self.assertTrue(torch.equal(outs[0], _full_cell(exp_v)))
 
@@ -247,20 +248,18 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         torch.equal(out1, _full_cell(20.0 + prev_rank_1 * 3.0))
                     )
 
-                def _run_2g_reduce(
-                    outs: list[torch.Tensor],
-                    async_op: bool = True,
-                ) -> Any:
+                def _run_2g_reduce(outs: list[torch.Tensor]) -> Any:
                     return bufs[3].group_reduce(
                         inputs=[in_g0, in_g1],
                         plan=reduce_2g_prepared,
                         outputs=outs,
                         reduce_op="sum",
                         acc_reduce=True,
-                        async_op=async_op,
                     )[2]
 
-                _run_2g_reduce([adj_t0, adj_t1], async_op=False).release()
+                adj_ev = _run_2g_reduce([adj_t0, adj_t1])
+                adj_ev.wait(int(torch.cuda.current_stream(dev).cuda_stream))
+                adj_ev.release()
                 _assert_2g_acc(adj_t0, adj_t1)
                 ctx.clear_symm_tensors()
 
@@ -293,24 +292,24 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 self.assertGreater(pool_grown.numel(), pool_init.numel())
                 self.assertEqual(pool_grown.data_ptr() % 4096, 0)
 
-                # Slice two 256B-aligned regions and run 1-hop 2-group group_reduce (sync & async).
+                # Slice two 256B-aligned regions and run 1-hop 2-group group_reduce.
                 g0_bytes = 4 * 32 * 4
                 view_g0 = pool_grown[:g0_bytes].view(torch.float32).view(4, 32)
                 view_g1 = (
                     pool_grown[512 : 512 + g0_bytes].view(torch.float32).view(4, 32)
                 )
-                for use_async in (False, True):
-                    view_g0.fill_(10.0)
-                    view_g1.fill_(20.0)
-                    dir_done = _run_2g_reduce([view_g0, view_g1], async_op=use_async)
-                    dir_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
-                    dir_done.release()
-                    _assert_2g_acc(view_g0, view_g1)
+                view_g0.fill_(10.0)
+                view_g1.fill_(20.0)
+                dir_done = _run_2g_reduce([view_g0, view_g1])
+                dir_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
+                dir_done.release()
+                _assert_2g_acc(view_g0, view_g1)
 
-                # Growing direct-output pool while a deferred reduce is pending must flush cleanly.
+                # Growing direct-output pool while a deferred reduce is pending must flush cleanly
+                # (this also acquires reduce_stream() while external_hp_streams are held, reaching active_streams == 5).
                 view_g0.fill_(1.0)
                 view_g1.fill_(2.0)
-                pending_done = _run_2g_reduce([view_g0, view_g1], async_op=True)
+                pending_done = _run_2g_reduce([view_g0, view_g1])
                 pool_grown2 = bufs[3].ensure_direct_output_pool(2 * 1024 * 1024)
                 self.assertGreater(pool_grown2.numel(), pool_grown.numel())
                 pending_done.release()
@@ -321,8 +320,8 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                     inputs=[in_g0],
                     plan=buf0_cast_prepared,
                     zero_copy=True,
-                    async_op=False,
                 )
+                zc_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
                 zc_done.release()
                 try:
                     with self.assertRaisesRegex(RuntimeError, "zero-copy slot"):
@@ -346,7 +345,6 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                     inputs=[staged_in],
                     plan=buf0_cast_prepared,
                     zero_copy=False,
-                    async_op=True,
                     input_ready_event=int(ev_in.cuda_event),
                 )
                 ev_done.wait(int(torch.cuda.current_stream(dev).cuda_stream))
@@ -611,8 +609,8 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         inputs=[x_slot],
                         plan=cast_buf_prepared,
                         zero_copy=True,
-                        async_op=False,
                     )
+                    done_ev.wait(stream_ptr)
                     done_ev.release()
                     self.assertTrue(torch.equal(recv_outs[0], exp_slot))
                     observed_slots.append(int(slot_idx))

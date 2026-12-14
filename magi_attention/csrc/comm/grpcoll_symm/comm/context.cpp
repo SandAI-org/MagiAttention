@@ -430,7 +430,6 @@ size_t grow_or_register_buffer_window(
     int device_id,
     int buf_idx,
     int active_leases,
-    bool enable_multimem,
     bool is_direct_pool) {
   const char* fn_name = is_direct_pool ? "ensure_direct_output_pool" : "ensure_data_window";
   const char* window_label = is_direct_pool ? "symmetric direct output pool" : "symmetric data window";
@@ -445,11 +444,11 @@ size_t grow_or_register_buffer_window(
             " zero-copy slot lease(s) are active");
     if (win.is_registered()) {
       CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-      SymmWindow new_win(comm, target_bytes, group_size, device_id, /*init_stream=*/nullptr, /*enable_multimem=*/enable_multimem);
+      SymmWindow new_win(comm, target_bytes, group_size, device_id);
       win.deregister();
       win = std::move(new_win);
     } else {
-      win = SymmWindow(comm, target_bytes, group_size, device_id, /*init_stream=*/nullptr, /*enable_multimem=*/enable_multimem);
+      win = SymmWindow(comm, target_bytes, group_size, device_id);
     }
   }
   return win.size();
@@ -553,7 +552,7 @@ void SymmAllocation::reset() {
   NCCL_CHECK(ncclMemFree(old_ptr));
 }
 
-SymmWindow::SymmWindow(ncclComm* comm, size_t size, int n_ranks, int device_id, cudaStream_t init_stream, bool enable_multimem)
+SymmWindow::SymmWindow(ncclComm* comm, size_t size, int n_ranks, int device_id, cudaStream_t init_stream)
     : allocation_(size, device_id, init_stream), comm_(comm), n_ranks_(n_ranks), device_id_(device_id) {
   SYMM_HOST_ASSERT(comm_ != nullptr, "SymmWindow requires a non-null ncclComm_t");
   SYMM_HOST_ASSERT(n_ranks_ >= 1 && n_ranks_ <= kMaxLsaRanks, "SymmWindow n_ranks must be within [1, kMaxLsaRanks]");
@@ -573,15 +572,7 @@ SymmWindow::SymmWindow(ncclComm* comm, size_t size, int n_ranks, int device_id, 
       lsa_peer_ptrs_[static_cast<size_t>(r)] = peer_ptr;
       lsa_peer_addrs_[static_cast<size_t>(r)] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(peer_ptr));
     }
-    if (enable_multimem && n_ranks_ >= 2) {
-      void* mc_ptr = nullptr;
-      NCCL_CHECK(ncclGetLsaMultimemDevicePointer(win_, 0, &mc_ptr));
-      SYMM_HOST_ASSERT(
-          mc_ptr != nullptr && reinterpret_cast<uintptr_t>(mc_ptr) % kSlotAlignBytes == 0, "ncclGetLsaMultimemDevicePointer returned a null or misaligned pointer");
-      lsa_multimem_ptr_ = mc_ptr;
-    }
   } catch (...) {
-    lsa_multimem_ptr_ = nullptr;
     if (win_ != nullptr) {
       (void)ncclCommWindowDeregister(comm_, win_);
       drain_nccl_comm_noexcept(comm_);
@@ -598,8 +589,7 @@ SymmWindow::SymmWindow(SymmWindow&& other) noexcept
       n_ranks_(std::exchange(other.n_ranks_, 0)),
       device_id_(std::exchange(other.device_id_, -1)),
       lsa_peer_ptrs_(std::exchange(other.lsa_peer_ptrs_, std::array<void*, kMaxLsaRanks>{})),
-      lsa_peer_addrs_(std::exchange(other.lsa_peer_addrs_, std::array<uint64_t, kMaxLsaRanks>{})),
-      lsa_multimem_ptr_(std::exchange(other.lsa_multimem_ptr_, nullptr)) {}
+      lsa_peer_addrs_(std::exchange(other.lsa_peer_addrs_, std::array<uint64_t, kMaxLsaRanks>{})) {}
 
 SymmWindow& SymmWindow::operator=(SymmWindow&& other) noexcept {
   if (this != &other) {
@@ -617,7 +607,6 @@ SymmWindow& SymmWindow::operator=(SymmWindow&& other) noexcept {
     device_id_ = std::exchange(other.device_id_, -1);
     lsa_peer_ptrs_ = std::exchange(other.lsa_peer_ptrs_, std::array<void*, kMaxLsaRanks>{});
     lsa_peer_addrs_ = std::exchange(other.lsa_peer_addrs_, std::array<uint64_t, kMaxLsaRanks>{});
-    lsa_multimem_ptr_ = std::exchange(other.lsa_multimem_ptr_, nullptr);
   }
   return *this;
 }
@@ -633,13 +622,11 @@ SymmWindow::~SymmWindow() noexcept {
     n_ranks_ = 0;
     lsa_peer_ptrs_.fill(nullptr);
     lsa_peer_addrs_.fill(0);
-    lsa_multimem_ptr_ = nullptr;
   }
 }
 
 void SymmWindow::deregister() {
   if (win_ == nullptr) {
-    lsa_multimem_ptr_ = nullptr;
     allocation_.reset();
     return;
   }
@@ -649,7 +636,6 @@ void SymmWindow::deregister() {
   n_ranks_ = 0;
   lsa_peer_ptrs_.fill(nullptr);
   lsa_peer_addrs_.fill(0);
-  lsa_multimem_ptr_ = nullptr;
 
   // Deregister window handle and drain any async communicator worker prior to releasing physical memory.
   const ncclResult_t dereg_res = ncclCommWindowDeregister(old_comm, old_win);
@@ -714,9 +700,6 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
       props.nRanks == group_size_ && props.rank == group_rank_,
       "NCCL communicator (rank=" + std::to_string(props.rank) + ", nRanks=" + std::to_string(props.nRanks) +
           ") does not match ProcessGroup (rank=" + std::to_string(group_rank_) + ", size=" + std::to_string(group_size_) + ")");
-
-  const int cc_major = get_cuda_device_attribute(device_id_, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
-  multimem_enabled_ = (props.multimemSupport != 0) && (cc_major >= 9) && (group_size_ >= 2);
 
   // Validate hardware stream-connection headroom and group bounds before checking LSA team
   // rank order or issuing collective NCCL window registration, and register context lifetime
@@ -786,7 +769,6 @@ void SymmContext::close_impl(bool from_dtor) {
   retired_num_slots_.fill(0);
   buffer_attached_.fill(false);
   active_slot_leases_.fill(0);
-  multimem_enabled_ = false;
   comm_ = nullptr;
   closed_ = true;
 }
@@ -795,8 +777,7 @@ size_t SymmContext::ensure_data_window(int buf_idx, size_t min_bytes) {
   check_open();
   check_buf_idx(buf_idx);
   const size_t idx = static_cast<size_t>(buf_idx);
-  return grow_or_register_buffer_window(
-      data_windows_[idx], comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], multimem_enabled_, /*is_direct_pool=*/false);
+  return grow_or_register_buffer_window(data_windows_[idx], comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], /*is_direct_pool=*/false);
 }
 
 bool SymmContext::has_data_window(int buf_idx) const {
@@ -827,12 +808,6 @@ void* SymmContext::peer_data_ptr(int buf_idx, int lsa_rank) const {
   return data_window(buf_idx).lsa_peer_ptr(lsa_rank);
 }
 
-void* SymmContext::multimem_data_ptr(int buf_idx) const {
-  void* mc_ptr = data_window(buf_idx).lsa_multimem_ptr();
-  SYMM_HOST_ASSERT(mc_ptr != nullptr, "Multimem pointer is unavailable on data SymmWindow for buf_idx=" + std::to_string(buf_idx));
-  return mc_ptr;
-}
-
 void SymmContext::deregister_data_window(int buf_idx) {
   check_open();
   check_buf_idx(buf_idx);
@@ -846,7 +821,7 @@ at::Tensor SymmContext::ensure_direct_output_pool(int buf_idx, size_t min_bytes)
   const size_t idx = static_cast<size_t>(buf_idx);
   SymmWindow& pool_win = direct_out_windows_[idx];
   const size_t win_bytes =
-      grow_or_register_buffer_window(pool_win, comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], false, /*is_direct_pool=*/true);
+      grow_or_register_buffer_window(pool_win, comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx], /*is_direct_pool=*/true);
 
   SYMM_HOST_ASSERT(win_bytes <= static_cast<size_t>(std::numeric_limits<int64_t>::max()), "ensure_direct_output_pool window size exceeds int64_t");
   const auto opts = torch::TensorOptions().dtype(at::kByte).device(torch::kCUDA, device_id_);
@@ -896,7 +871,7 @@ at::Tensor SymmContext::allocate_symm_tensor(const std::vector<int64_t>& sizes, 
   const size_t alloc_bytes = align_up(std::max<size_t>(kSlotAlignBytes, raw_bytes), kSlotAlignBytes);
 
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
-  auto user_win = std::make_shared<SymmWindow>(comm_, alloc_bytes, group_size_, device_id_, /*init_stream=*/nullptr, /*enable_multimem=*/false);
+  auto user_win = std::make_shared<SymmWindow>(comm_, alloc_bytes, group_size_, device_id_);
   void* local_ptr = user_win->local_ptr();
   user_windows_.push_back(std::move(user_win));
 

@@ -853,9 +853,9 @@ class TestGrpCollSymmSequenceBase(LoopbackTcpStoreMixin, DistTestBase):
             group_cast(probe, None, sp, sp, dsts, srcs, group=pg, zero_copy=True)
         with (
             switch_env({"MAGI_ATTENTION_NATIVE_GRPCOLL": "symm"}),
-            self.assertRaisesRegex(ValueError, "zero_copy=True"),
+            self.assertRaises(TypeError),
         ):
-            group_reduce(
+            group_reduce(  # type: ignore[call-overload]
                 probe, probe.clone(), sp, sp, srcs, dsts, group=pg, zero_copy=True
             )
 

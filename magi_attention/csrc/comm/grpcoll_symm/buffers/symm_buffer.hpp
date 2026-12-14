@@ -42,8 +42,7 @@ class SymmBuffer;
 
 enum class ReduceBackend : uint8_t {
   kOwner = 0,
-  kMultimem = 1,
-  kDirectAtomic = 2,
+  kDirectAtomic = 1,
 };
 
 enum class SendBackend : uint8_t {
@@ -56,7 +55,6 @@ enum class SendBackend : uint8_t {
 struct ReduceExecution {
   ReduceBackend reduce = ReduceBackend::kOwner;
   SendBackend send = SendBackend::kTma;
-  int send_max_ctas = 0;
 };
 
 class PreparedPlan {
@@ -89,12 +87,6 @@ class PreparedPlan {
   const ReduceSrcEntry* reduce_src_entries() const noexcept {
     return reduce_src_entries_;
   }
-  const ChunkTask* mm_chunk_tasks() const noexcept {
-    return mm_chunk_tasks_;
-  }
-  const MultimemReduceSplitDesc* mm_reduce_splits() const noexcept {
-    return mm_reduce_splits_;
-  }
   const ChunkTask* direct_chunk_tasks() const noexcept {
     return direct_chunk_tasks_;
   }
@@ -122,8 +114,6 @@ class PreparedPlan {
       const ChunkTask* chunk_tasks,
       const ReduceSplitDesc* reduce_splits,
       const ReduceSrcEntry* reduce_src_entries,
-      const ChunkTask* mm_chunk_tasks,
-      const MultimemReduceSplitDesc* mm_reduce_splits,
       const ChunkTask* direct_chunk_tasks)
       : plan_(std::move(plan)),
         descriptors_(std::move(descriptors)),
@@ -133,8 +123,6 @@ class PreparedPlan {
         chunk_tasks_(chunk_tasks),
         reduce_splits_(reduce_splits),
         reduce_src_entries_(reduce_src_entries),
-        mm_chunk_tasks_(mm_chunk_tasks),
-        mm_reduce_splits_(mm_reduce_splits),
         direct_chunk_tasks_(direct_chunk_tasks) {}
 
   TransferPlan plan_;
@@ -145,8 +133,6 @@ class PreparedPlan {
   const ChunkTask* chunk_tasks_ = nullptr;
   const ReduceSplitDesc* reduce_splits_ = nullptr;
   const ReduceSrcEntry* reduce_src_entries_ = nullptr;
-  const ChunkTask* mm_chunk_tasks_ = nullptr;
-  const MultimemReduceSplitDesc* mm_reduce_splits_ = nullptr;
   const ChunkTask* direct_chunk_tasks_ = nullptr;
 };
 
@@ -201,8 +187,6 @@ class SymmBuffer {
       const std::optional<at::Tensor>& input_lse = std::nullopt,
       const std::optional<at::Tensor>& output_lse = std::nullopt,
       bool zero_copy = false,
-      bool async_op = false,
-      bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
       cudaEvent_t input_ready_event = nullptr);
@@ -216,8 +200,6 @@ class SymmBuffer {
       std::optional<at::ScalarType> comm_dtype = std::nullopt,
       const std::optional<at::Tensor>& input_lse = std::nullopt,
       const std::optional<at::Tensor>& output_lse = std::nullopt,
-      bool async_op = false,
-      bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
       bool deterministic = false);
@@ -249,9 +231,6 @@ class SymmBuffer {
     size_t num_splits = 0;
     const ReduceSrcEntry* d_entries = nullptr;
     size_t num_entries = 0;
-    const MultimemReduceSplitDesc* d_mm_splits = nullptr;
-    size_t num_mm_splits = 0;
-    const uint8_t* mc_slot_base = nullptr;
     uint8_t* local_slot_base = nullptr;
     int num_groups = 0;
     size_t out_num_tokens = 0;
@@ -259,8 +238,6 @@ class SymmBuffer {
     size_t num_heads = 0;
     size_t head_dim = 0;
     std::array<uint32_t, kMaxDataGroups> group_base_units{};
-    std::array<uint32_t, kMaxDataGroups> mm_group_base_units{};
-    std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units{};
     SymmDType out_symm_dtype = SymmDType::kBFloat16;
     SymmDType comm_symm_dtype = SymmDType::kBFloat16;
     SymmDType lse_symm_dtype = SymmDType::kFloat32;
@@ -336,7 +313,6 @@ class SymmBuffer {
   PooledCudaEvent direct_pool_consumed_event_;
   LsaPeerAddrs peer_ws_addrs_{};
   std::array<bool, kMaxSlots> slot_in_use_{};
-  std::array<bool, kMaxSlots> slot_prev_used_multimem_{};
   std::array<bool, kMaxSlots> slot_prev_used_direct_symm_out_{};
   std::array<uint64_t, kMaxSlots> slot_active_epoch_{};
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_in_{};

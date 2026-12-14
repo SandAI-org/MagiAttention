@@ -178,8 +178,7 @@ __device__ __forceinline__ void convert_aligned_vec(AlignedVec<CommT, kVec>& dst
 enum class ReduceCastSubMode : uint8_t {
   kTmaDataCast = 0,
   kTmaRawCopy = 1,
-  kZeroFill = 2,
-  kLseWordCopy = 3,
+  kLseWordCopy = 2,
 };
 
 struct ReduceCastSubChunk {
@@ -222,16 +221,6 @@ __device__ __forceinline__ bool fetch_next_reduce_cast_subchunk(
       task.dst_lsa_rank < kMaxLsaRanks && slot_peer_addrs.addr[task.dst_lsa_rank] != 0, "Invalid dst_lsa_rank=%u", static_cast<unsigned>(task.dst_lsa_rank));
 
   uint8_t* dst_base = reinterpret_cast<uint8_t*>(slot_peer_addrs.addr[task.dst_lsa_rank] + task.dst_byte_offset());
-
-  if ((task.flags & kChunkTaskFlagZeroFill) != 0u) {
-    SYMM_DEVICE_ASSERT(
-        ((reinterpret_cast<uintptr_t>(dst_base) | static_cast<uintptr_t>(task.nbytes)) & 0xFu) == 0u,
-        "Zero-fill ChunkTask requires 16-byte alignment on dst and nbytes");
-    out = ReduceCastSubChunk{nullptr, dst_base, 0u, task.nbytes, task.nbytes >> 4, ReduceCastSubMode::kZeroFill};
-    io_task_idx += task_stride;
-    io_elem_off = 0;
-    return true;
-  }
 
   if (task.group_idx == kLseGroupIdx) {
     SYMM_DEVICE_ASSERT(input_lse_ptr != nullptr, "Null input_lse_ptr for LSE ChunkTask");
@@ -379,20 +368,6 @@ __device__ __forceinline__ void reduce_cast_process_task_range(
       }
       stage = next_stage;
       prefetched_g2s = prefetch_next;
-    } else if (cur.mode == ReduceCastSubMode::kZeroFill) {
-      auto* dst_u4 = static_cast<uint4*>(cur.dst_ptr);
-      for (uint32_t idx = threadIdx.x; idx < cur.count; idx += static_cast<uint32_t>(kBlockThreads)) {
-        dst_u4[idx] = uint4{0u, 0u, 0u, 0u};
-      }
-      if (has_next && reduce_cast_uses_tma(next.mode)) {
-        if (threadIdx.x == 0) {
-          mbarrier_arrive_expect_tx(&smem->mbar[stage], next.src_bytes);
-          cp_async_bulk_g2s_evict_first(smem->src_buf[stage], next.src_ptr, next.src_bytes, &smem->mbar[stage]);
-        }
-        prefetched_g2s = true;
-      } else {
-        prefetched_g2s = false;
-      }
     } else {
       const auto* src_u32 = static_cast<const uint32_t*>(cur.src_ptr);
       auto* dst_u32 = static_cast<uint32_t*>(cur.dst_ptr);
@@ -475,8 +450,7 @@ __device__ __forceinline__ ResolvedDirectAtomicChunk<OutT> resolve_direct_atomic
     const ReduceSendInputPtrs& input_ptrs,
     const DirectOutputPeerAddrs& out_peer_addrs,
     const SendControlArgs& ctrl) {
-  SYMM_DEVICE_ASSERT(
-      task.nbytes > 0 && task.nbytes <= kMaxTmaChunkBytes && (task.flags & kChunkTaskFlagZeroFill) == 0u, "Invalid direct ChunkTask nbytes=%u", task.nbytes);
+  SYMM_DEVICE_ASSERT(task.nbytes > 0 && task.nbytes <= kMaxTmaChunkBytes, "Invalid direct ChunkTask nbytes=%u", task.nbytes);
   SYMM_DEVICE_ASSERT(task.group_idx < kMaxDataGroups, "Direct atomic ChunkTask invalid group_idx=%u", static_cast<unsigned>(task.group_idx));
   SYMM_DEVICE_ASSERT(
       task.dst_lsa_rank < kMaxLsaRanks && out_peer_addrs.group[task.group_idx].addr[task.dst_lsa_rank] != 0,

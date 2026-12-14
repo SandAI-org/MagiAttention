@@ -62,28 +62,22 @@ struct TransferPlan {
   std::array<size_t, kMaxDataGroups> comm_tb = {0, 0, 0};
   std::array<size_t, kMaxDataGroups> output_tb = {0, 0, 0};
 
-  // Token counts and total staging payload bytes on this rank.
+  // Local input and output token counts on this rank.
   size_t in_num_tokens = 0;
   size_t out_num_tokens = 0;
-  size_t staging_num_tokens = 0;
-  uint64_t total_staging_bytes = 0;
-  size_t total_send_tokens = 0;
-  size_t total_recv_tokens = 0;
 
-  // Slot layout on this rank and window sizing across all ranks in the group.
+  // Local slot layout and group-wide window slot sizing.
   CastSlotLayout local_cast_layout;
   ReduceSlotLayout local_reduce_layout;
-  size_t local_slot_bytes = 0;
-  std::vector<size_t> slot_bytes_per_rank;
   size_t max_slot_bytes = 0;
 
-  // True iff the plan qualifies for 0-SM Copy Engine bulk transfers (bounded segment
-  // count and large average contiguous segment size without dtype conversion or LSE).
+  // True iff the plan qualifies for 0-SM Copy Engine bulk transfers (bounded segment count
+  // and large average contiguous segment size; group_cast allows LSE while group_reduce
+  // requires no dtype conversion or LSE).
   bool can_use_ce = false;
   bool requires_dtype_cast = false;
 
   // Peer handshake bitmasks (remote LSA ranks in [0, world_size), excluding self rank).
-  bool has_self_target = false;
   bool has_self_source = false;
   PeerSet peers{};
 
@@ -96,24 +90,6 @@ struct TransferPlan {
   bool all_senders_prefer_bulk_ce = false;
   std::vector<ReduceSplitDesc> reduce_splits;
   std::vector<ReduceSrcEntry> reduce_src_entries;
-
-  // NVSwitch LSA multimem single-hop sum-reduction descriptors on this rank
-  // (populated when kind == TransferPlanKind::kReduce && can_use_multimem).
-  bool can_use_multimem = false;
-  bool mm_defer_prefer_unicast_ce = false;
-  // True when 1-hop direct remote TMA atomic reduction (all_outputs_symm) has <= per-rank
-  // unidirectional full-duplex NVLink wire bottleneck max(TX, RX) compared to multimem.
-  bool mm_prefer_direct_symm_out = false;
-  // True when 2-hop point-to-point staging + local owner reduction (!all_outputs_symm) has <=
-  // per-rank total send+recv traffic compared to multimem.
-  bool mm_prefer_two_hop_pt2pt = false;
-  size_t total_mm_tokens = 0;
-  uint64_t total_mm_bytes = 0;
-  std::array<uint32_t, kMaxDataGroups> mm_group_base_units = {0, 0, 0};
-  std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units = {0, 0, 0};
-  PeerSet mm_peers{};
-  std::vector<ChunkTask> mm_chunk_tasks;
-  std::vector<MultimemReduceSplitDesc> mm_reduce_splits;
 };
 
 TransferPlan compile_group_cast_plan(

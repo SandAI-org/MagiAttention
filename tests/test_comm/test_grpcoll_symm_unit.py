@@ -158,7 +158,7 @@ class TestGrpCollSymmUnit(TestCase):
             req_cast=True,
         )
         self.assertTrue(fan3.max_slot_bytes > 0 and fan3.max_slot_bytes % 4096 == 0)
-        self.assertEqual(fan3.can_use_multimem, ws >= 2)
+        self.assertEqual(fan3.num_direct_chunk_tasks, 0)
 
         for in_tb, c_tb, o_tb, nh, eb, pat in (
             ([192, 128], None, None, 4, 4, "identical"),
@@ -357,143 +357,189 @@ class TestGrpCollSymmUnit(TestCase):
             self.assertGreaterEqual(plan.max_slot_bytes, toks * tb)
             self.assertEqual(plan.num_chunk_tasks, expected_r0_chunks if r == 0 else 0)
 
-    def test_compile_group_reduce_plan_multimem_eligibility_and_rank_uniformity(
+    def test_group_reduce_public_and_symm_buffer_signature_cleanup(
         self,
     ) -> None:
         det_param = inspect.signature(group_reduce).parameters["deterministic"]
         self.assertIs(det_param.default, False)
         self.assertEqual(det_param.kind, inspect.Parameter.KEYWORD_ONLY)
+        self.assertNotIn("zero_copy", inspect.signature(group_reduce).parameters)
+        for removed_kw in ("defer_epilogue", "force_sm_send"):
+            self.assertNotIn(
+                removed_kw,
+                inspect.signature(SymmGrpCollBuffer.group_reduce).parameters,
+            )
         self.assertNotIn(
-            "defer_epilogue",
-            inspect.signature(SymmGrpCollBuffer.group_reduce).parameters,
+            "force_sm_send",
+            inspect.signature(SymmGrpCollBuffer.group_cast).parameters,
         )
 
-        def _all_ranks(
-            w: int,
-            ins: list[list[int]],
-            outs: list[list[int]],
-            dsts: list[list[int]],
-            srcs: list[list[list[int]]],
-            tb: int = 4096,
-        ) -> list[Any]:
-            return [
-                _compile_reduce(w, ins, outs, dsts, srcs, tb, rank=r) for r in range(w)
-            ]
+        dummy = torch.empty((4, 16))
+        no_pg: Any = None
+        with switch_env(
+            {
+                "MAGI_ATTENTION_NATIVE_GRPCOLL": "symm",
+                "MAGI_ATTENTION_HIERARCHICAL_COMM": "0",
+            }
+        ):
+            with self.assertRaisesRegex(TypeError, "force_sm_send"):
+                group_cast(
+                    dummy,
+                    None,
+                    [4],
+                    [4],
+                    [[0]],
+                    [0],
+                    group=no_pg,
+                    force_sm_send=True,
+                )
+            with self.assertRaisesRegex(TypeError, "force_sm_send"):
+                group_reduce(
+                    dummy,
+                    dummy,
+                    [4],
+                    [4],
+                    [0],
+                    [[0]],
+                    group=no_pg,
+                    force_sm_send=True,
+                )
+            with self.assertRaisesRegex(TypeError, "zero_copy"):
+                group_reduce(  # type: ignore[call-overload]
+                    dummy,
+                    dummy,
+                    [4],
+                    [4],
+                    [0],
+                    [[0]],
+                    group=no_pg,
+                    zero_copy=True,
+                )
 
-        ws1_plan = _compile_reduce(1, [[16]], [[16]], [[0]], [[[0]]], 128)
-        self.assertFalse(ws1_plan.can_use_multimem)
-        self.assertEqual(ws1_plan.total_mm_tokens, 0)
+    def test_compile_plan_ce_eligibility_and_cross_rank_uniformity(self) -> None:
+        tb = 4096
+        tok_4m = (4 * 1024 * 1024) // tb
+        tok_8m = (8 * 1024 * 1024) // tb
+        tok_16m = (16 * 1024 * 1024) // tb
 
-        lse_plan = _compile_reduce(
-            4,
-            [[16] * 4] * 4,
-            [[16]] * 4,
-            [list(range(4))] * 4,
-            [[list(range(4))]] * 4,
-            128,
+        # Small payload (< 8 MiB/seg): neither Cast nor Reduce enables CE.
+        c_small = _compile_cast(
+            2,
+            [[tok_4m], [tok_4m]],
+            [[tok_4m], [tok_4m]],
+            [[[1]], [[0]]],
+            [[1], [0]],
+            tb,
+        )
+        r_small = _compile_reduce(
+            2,
+            [[tok_4m], [tok_4m]],
+            [[tok_4m], [tok_4m]],
+            [[1], [0]],
+            [[[1]], [[0]]],
+            tb,
+        )
+        self.assertFalse(c_small.can_use_ce)
+        self.assertFalse(r_small.can_use_ce)
+        self.assertFalse(r_small.all_senders_prefer_bulk_ce)
+
+        # Bulk payload (>= 8 MiB/seg): Cast allows LSE, Reduce requires no LSE / no dtype cast.
+        c_bulk = _compile_cast(
+            2,
+            [[tok_8m], [tok_8m]],
+            [[tok_8m], [tok_8m]],
+            [[[1]], [[0]]],
+            [[1], [0]],
+            tb,
+        )
+        c_lse = _compile_cast(
+            2,
+            [[tok_16m], [tok_16m]],
+            [[tok_16m], [tok_16m]],
+            [[[1]], [[0]]],
+            [[1], [0]],
+            tb,
             nh=4,
             eb=4,
         )
-        self.assertFalse(lse_plan.can_use_multimem)
+        self.assertTrue(c_bulk.can_use_ce)
+        self.assertTrue(c_lse.can_use_ce)
 
-        ws = 8
-        a2a_in = [[64] * (ws - 1) for _ in range(ws)]
-        a2a_dst = [[d for d in range(ws) if d != r] for r in range(ws)]
-        a2a_src = [[[s] for s in range(ws) if s != r] for r in range(ws)]
-        for p_a2a in _all_ranks(ws, a2a_in, a2a_in, a2a_dst, a2a_src):
-            self.assertFalse(p_a2a.can_use_multimem)
-            self.assertEqual(p_a2a.total_mm_tokens, 0)
-
-        toks_64m = (64 * 1024 * 1024) // 4096
-        sym_in = [[toks_64m] * (ws - 1) for _ in range(ws)]
-        sym_out = [[toks_64m] for _ in range(ws)]
-        sym_src = [[[s for s in range(ws) if s != r]] for r in range(ws)]
-        for r, p in enumerate(_all_ranks(ws, sym_in, sym_out, a2a_dst, sym_src)):
-            flags = (
-                p.can_use_multimem,
-                p.mm_defer_prefer_unicast_ce,
-                p.mm_prefer_direct_symm_out,
-                p.mm_prefer_two_hop_pt2pt,
-                p.total_mm_tokens,
+        for r in range(2):
+            r_bulk = _compile_reduce(
+                2,
+                [[tok_8m], [tok_8m]],
+                [[tok_8m], [tok_8m]],
+                [[1], [0]],
+                [[[1]], [[0]]],
+                tb,
+                rank=r,
             )
-            self.assertEqual(flags, (True, True, True, False, ws * toks_64m), f"r={r}")
+            self.assertTrue(r_bulk.can_use_ce)
+            self.assertTrue(r_bulk.all_senders_prefer_bulk_ce)
 
-        skew_in = [[] if r == 0 else [toks_64m] for r in range(ws)]
-        skew_dst = [[] if r == 0 else [0] for r in range(ws)]
-        skew_out = [[toks_64m] if r == 0 else [] for r in range(ws)]
-        skew_src = [[list(range(1, ws))] if r == 0 else [] for r in range(ws)]
-        for r, p in enumerate(_all_ranks(ws, skew_in, skew_out, skew_dst, skew_src)):
-            s_flags = (
-                p.can_use_multimem,
-                p.mm_defer_prefer_unicast_ce,
-                p.mm_prefer_direct_symm_out,
-                p.mm_prefer_two_hop_pt2pt,
-                p.total_mm_tokens,
-            )
-            self.assertEqual(s_flags, (True, False, False, False, toks_64m), f"r={r}")
-
-        for k_owners in range(1, ws + 1):
-            k_out = [[toks_64m] if r < k_owners else [] for r in range(ws)]
-            k_src = [
-                [[s for s in range(ws) if s != r]] if r < k_owners else []
-                for r in range(ws)
-            ]
-            k_in, k_dst = _transpose_splits(ws, k_out, k_src)
-            for r, p_k in enumerate(_all_ranks(ws, k_in, k_out, k_dst, k_src)):
-                self.assertEqual(
-                    p_k.mm_prefer_direct_symm_out,
-                    k_owners >= ws - 1,
-                    f"k={k_owners} r={r}",
-                )
-                self.assertFalse(p_k.mm_prefer_two_hop_pt2pt, f"k={k_owners} r={r}")
-
-        mix_out = [[5, 7, 9] if r == 0 else [4] for r in range(ws)]
-        mix_src = [
-            [[], [1], [1, 2, 3]] if r == 0 else [[(r + 1) % ws, (r + 2) % ws]]
-            for r in range(ws)
-        ]
-        mix_in, mix_dst = _transpose_splits(ws, mix_out, mix_src)
-        for p_mix in _all_ranks(ws, mix_in, mix_out, mix_dst, mix_src, tb=256):
-            self.assertTrue(p_mix.can_use_multimem)
-            self.assertEqual(p_mix.total_mm_tokens, 9 + (ws - 1) * 4)
-
-        sp_out = [[(8 * 1024 * 1024) // 4096] for _ in range(ws)]
-        sp_src = [[[r, (r + 1) % ws]] for r in range(ws)]
-        sp_in, sp_dst = _transpose_splits(ws, sp_out, sp_src)
-        for p_sp in _all_ranks(ws, sp_in, sp_out, sp_dst, sp_src):
-            self.assertFalse(p_sp.can_use_multimem)
-
-        two_to_one_out = [[toks_64m] if r == 0 else [] for r in range(ws)]
-        two_to_one_src = [[[ws - 2, ws - 1]] if r == 0 else [] for r in range(ws)]
-        two_to_one_in, two_to_one_dst = _transpose_splits(
-            ws, two_to_one_out, two_to_one_src
+        r_lse = _compile_reduce(
+            2,
+            [[tok_16m], [tok_16m]],
+            [[tok_16m], [tok_16m]],
+            [[1], [0]],
+            [[[1]], [[0]]],
+            tb,
+            nh=4,
+            eb=4,
         )
-        for r, p_2to1 in enumerate(
-            _all_ranks(
-                ws, two_to_one_in, two_to_one_out, two_to_one_dst, two_to_one_src
-            )
-        ):
-            self.assertFalse(p_2to1.mm_prefer_direct_symm_out, f"r={r}")
-            self.assertFalse(p_2to1.mm_prefer_two_hop_pt2pt, f"r={r}")
+        r_cast = _compile_reduce(
+            2,
+            [[tok_8m], [tok_8m]],
+            [[tok_8m], [tok_8m]],
+            [[1], [0]],
+            [[[1]], [[0]]],
+            tb,
+            c_tb=tb,
+            o_tb=tb,
+            req_cast=True,
+        )
+        self.assertFalse(r_lse.can_use_ce)
+        self.assertFalse(r_lse.all_senders_prefer_bulk_ce)
+        self.assertFalse(r_cast.can_use_ce)
+        self.assertFalse(r_cast.all_senders_prefer_bulk_ce)
 
-        seg_toks, num_segs = 2048, 4
-        chunks_per_seg = ws // num_segs
-        for seg in range(num_segs):
-            c_lo, c_hi = max(1, seg * chunks_per_seg), (seg + 1) * chunks_per_seg
-            bc_out, bc_src = [], []
-            for owner in range(ws):
-                srcs = [
-                    s
-                    for s in range(ws)
-                    if s > owner and c_lo <= ((s - owner) % ws) < c_hi
-                ]
-                bc_out.append([seg_toks] if srcs else [])
-                bc_src.append([srcs] if srcs else [])
-            bc_in, bc_dst = _transpose_splits(ws, bc_out, bc_src)
-            for r, p_bc in enumerate(_all_ranks(ws, bc_in, bc_out, bc_dst, bc_src)):
-                if p_bc.can_use_multimem:
-                    self.assertTrue(p_bc.mm_prefer_direct_symm_out, f"seg={seg} r={r}")
-                    self.assertTrue(p_bc.mm_prefer_two_hop_pt2pt, f"seg={seg} r={r}")
+        # Exceeding kMaxCeSegments (64): 65 non-coalescing 8 MiB segments disables CE.
+        in_65 = [[tok_8m] * 65, [], []]
+        dst_65 = [[1 if i % 2 == 0 else 2 for i in range(65)], [], []]
+        out_65 = [[], [tok_8m] * 33, [tok_8m] * 32]
+        src_65 = [[], [[0]] * 33, [[0]] * 32]
+        r_65 = _compile_reduce(3, in_65, out_65, dst_65, src_65, tb, rank=0)
+        self.assertFalse(r_65.can_use_ce)
+        self.assertFalse(r_65.all_senders_prefer_bulk_ce)
+
+        # Asymmetric sender sizes: rank 0 bulk, rank 1 small -> all_senders_prefer_bulk_ce is False on ALL ranks.
+        r_asym = [
+            _compile_reduce(
+                2,
+                [[tok_8m], [tok_4m]],
+                [[tok_4m], [tok_8m]],
+                [[1], [0]],
+                [[[1]], [[0]]],
+                tb,
+                rank=r,
+            )
+            for r in range(2)
+        ]
+        self.assertEqual([p.can_use_ce for p in r_asym], [True, False])
+        self.assertEqual([p.all_senders_prefer_bulk_ce for p in r_asym], [False, False])
+
+        # Silent rank 0 + bulk active sender rank 1 -> all_senders_prefer_bulk_ce is True on ALL ranks.
+        r_one_active = [
+            _compile_reduce(
+                2, [[], [tok_8m]], [[tok_8m], []], [[], [0]], [[[1]], []], tb, rank=r
+            )
+            for r in range(2)
+        ]
+        self.assertEqual([p.can_use_ce for p in r_one_active], [False, True])
+        self.assertEqual(
+            [p.all_senders_prefer_bulk_ce for p in r_one_active], [True, True]
+        )
 
     def test_group_cast_input_ready_event_rejects_non_symm_backends(self) -> None:
         dummy, fake_ev = torch.empty((4, 16)), torch.cuda.Event()

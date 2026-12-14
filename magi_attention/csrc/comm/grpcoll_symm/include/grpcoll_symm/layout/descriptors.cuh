@@ -40,10 +40,6 @@ constexpr size_t kMaxLseHeads = 128;
 SYMM_STATIC_ASSERT(kMaxDataOffsetBytes == (uint64_t{64} << 30), "Data offset span must equal 64 GiB");
 SYMM_STATIC_ASSERT(kMaxLseOffsetBytes == (uint64_t{16} << 30), "LSE offset span must equal 16 GiB");
 
-// ChunkTask flags bitmask:
-// - kChunkTaskFlagZeroFill: writes 16B-aligned zeros into dst_lsa_rank's slot without reading input_ptrs.
-constexpr uint8_t kChunkTaskFlagZeroFill = 1u << 0;
-
 // 16-byte SM send task descriptor (<= kMaxTmaChunkBytes destination payload per task).
 // Data groups 0..2 address source tensor and destination slot offsets in 16-byte units;
 // LSE group 3 addresses source tensor and destination slot offsets in 4-byte units.
@@ -53,7 +49,7 @@ struct alignas(16) ChunkTask {
   uint32_t nbytes;
   uint16_t dst_lsa_rank;
   uint8_t group_idx;
-  uint8_t flags;
+  uint8_t pad0;
 
   __host__ __device__ __forceinline__ constexpr size_t src_byte_offset() const {
     return static_cast<size_t>(src_off_units) * unit_bytes(group_idx);
@@ -126,46 +122,5 @@ SYMM_STATIC_ASSERT(sizeof(DirectOutputPeerAddrs) == 224 && alignof(DirectOutputP
 SYMM_STATIC_ASSERT(
     std::is_standard_layout_v<DirectOutputPeerAddrs>&& std::is_trivially_copyable_v<DirectOutputPeerAddrs>,
     "DirectOutputPeerAddrs must be standard-layout and trivially copyable");
-
-enum class MultimemSplitMode : uint32_t {
-  kMultimem = 0u,
-  kUnicast = 1u,
-  kZeroSource = 2u,
-};
-
-// 16-byte owner reduction descriptor for NVSwitch multimem single-hop sum reduction,
-// ordered monotonically by token_off in natural output token order.
-// mode selects per-split reduction source:
-// - kMultimem   (0): 128-bit multimem.ld_reduce.global.add from mc_slot_base + mm_base_units[g] * 16 + staging_tok_off * comm_tb[g]
-// - kUnicast    (1): 128-bit ld.global.cs.v4.u32 from local_slot_base + uni_base_units[g] * 16 + staging_tok_off * comm_tb[g]
-// - kZeroSource (2): 0-source uncovered split (writes 0 when !acc_reduce, skipped when acc_reduce)
-struct alignas(16) MultimemReduceSplitDesc {
-  uint32_t token_off;
-  uint32_t num_tokens;
-  uint32_t staging_tok_off;
-  MultimemSplitMode mode;
-};
-
-SYMM_STATIC_ASSERT(sizeof(MultimemReduceSplitDesc) == 16 && alignof(MultimemReduceSplitDesc) == 16, "MultimemReduceSplitDesc must be 16 bytes and 16-byte aligned");
-SYMM_STATIC_ASSERT(
-    std::is_standard_layout_v<MultimemReduceSplitDesc>&& std::is_trivially_copyable_v<MultimemReduceSplitDesc>,
-    "MultimemReduceSplitDesc must be standard-layout and trivially copyable");
-
-// Per-group staging base units and warp-tile partition prefix passed by value to reduce_multimem_sum_kernel.
-struct alignas(16) ReduceMultimemGroupHints {
-  size_t vecs_per_token[kMaxDataGroups];
-  size_t total_vecs[kMaxDataGroups];
-  size_t tile_prefix[kMaxDataGroups + 1];
-  uint32_t mm_base_units[kMaxDataGroups];
-  uint32_t uni_base_units[kMaxDataGroups];
-  uint64_t pad0;
-};
-
-SYMM_STATIC_ASSERT(
-    sizeof(ReduceMultimemGroupHints) == 112 && alignof(ReduceMultimemGroupHints) == 16,
-    "ReduceMultimemGroupHints must be 112 bytes and 16-byte aligned");
-SYMM_STATIC_ASSERT(
-    std::is_standard_layout_v<ReduceMultimemGroupHints>&& std::is_trivially_copyable_v<ReduceMultimemGroupHints>,
-    "ReduceMultimemGroupHints must be standard-layout and trivially copyable");
 
 } // namespace magi_attn_comm::grpcoll_symm

@@ -32,15 +32,13 @@ void launch_cast_tma_send(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl,
-    int max_ctas) {
+    const SendControlArgs& ctrl) {
   using namespace kernel_launch_detail;
-  SYMM_HOST_ASSERT(max_ctas >= 1, "launch_cast_tma_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
 
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(CastTmaSmem) : 0;
   const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kCastTmaWarps));
-  const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
+  const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(kSendMaxCtas)));
 
   CastInputPtrs dev_input_ptrs{};
   for (int g = 0; g < kMaxDataGroups; ++g) {
@@ -52,14 +50,6 @@ void launch_cast_tma_send(
   }
   cast_tma_send_kernel<kCastTmaSendThreads>
       <<<grid_x, kCastTmaSendThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
-  CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val) {
-  if (world_size <= 1) {
-    return;
-  }
-  publish_release_kernel<kWarpSize><<<1u, kWarpSize, 0, stream>>>(peer_ws_addrs, buf_idx, slot_idx, self_rank, world_size, epoch_val);
   CUDA_KERNEL_LAUNCH_CHECK();
 }
 

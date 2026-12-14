@@ -100,10 +100,6 @@ constexpr size_t kMaxTmaChunkBytes = 32768;
 constexpr size_t kMaxCeSegments = 64;
 constexpr uint64_t kMinAvgCeSegmentBytes = 8ULL * 1024ULL * 1024ULL;
 
-// Minimum total multimem payload size above which non-symmetric 2-hop point-to-point reduction
-// overrides NVSwitch multimem when per-rank bottleneck traffic favors point-to-point routing.
-constexpr uint64_t kMinNonSymmDirectCostBytes = 256ULL * 1024ULL;
-
 // Slot base alignment matches NCCL symmetric window alignment (4096 B).
 constexpr size_t kSlotAlignBytes = 4096;
 

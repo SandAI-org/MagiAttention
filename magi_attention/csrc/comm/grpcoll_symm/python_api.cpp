@@ -49,12 +49,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
   py::class_<TransferPlan>(m, "TransferPlan")
       .def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes)
+      .def_readonly("can_use_ce", &TransferPlan::can_use_ce)
+      .def_readonly("all_senders_prefer_bulk_ce", &TransferPlan::all_senders_prefer_bulk_ce)
       .def_readonly("requires_dtype_cast", &TransferPlan::requires_dtype_cast)
-      .def_readonly("can_use_multimem", &TransferPlan::can_use_multimem)
-      .def_readonly("mm_defer_prefer_unicast_ce", &TransferPlan::mm_defer_prefer_unicast_ce)
-      .def_readonly("mm_prefer_direct_symm_out", &TransferPlan::mm_prefer_direct_symm_out)
-      .def_readonly("mm_prefer_two_hop_pt2pt", &TransferPlan::mm_prefer_two_hop_pt2pt)
-      .def_readonly("total_mm_tokens", &TransferPlan::total_mm_tokens)
       .def_property_readonly("num_chunk_tasks", [](const TransferPlan& p) { return p.chunk_tasks.size(); })
       .def_property_readonly("num_direct_chunk_tasks", [](const TransferPlan& p) { return p.direct_chunk_tasks.size(); });
 
@@ -162,7 +159,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("device_id", &SymmContext::device_id)
       .def_property_readonly("group_rank", &SymmContext::group_rank)
       .def_property_readonly("group_size", &SymmContext::group_size)
-      .def_property_readonly("supports_multimem", &SymmContext::supports_multimem)
       .def("allocate_symm_tensor", &SymmContext::allocate_symm_tensor, py::arg("sizes"), py::arg("dtype"))
       .def("clear_symm_tensors", &SymmContext::clear_symm_tensors);
 
@@ -194,8 +190,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              const std::optional<at::Tensor>& input_lse,
              const std::optional<at::Tensor>& output_lse,
              bool zero_copy,
-             bool async_op,
-             bool force_sm_send,
              std::optional<magi_attn_ext::KernelBarrier> kernel_barrier,
              int64_t debug_wait_timeout_ms,
              uintptr_t input_ready_event) {
@@ -206,8 +200,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                 input_lse,
                 output_lse,
                 zero_copy,
-                async_op,
-                force_sm_send,
                 std::move(kernel_barrier),
                 debug_wait_timeout_ms,
                 reinterpret_cast<cudaEvent_t>(input_ready_event));
@@ -218,8 +210,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("input_lse") = py::none(),
           py::arg("output_lse") = py::none(),
           py::arg("zero_copy") = false,
-          py::arg("async_op") = false,
-          py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
           py::arg("input_ready_event") = 0)
@@ -234,8 +224,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("comm_dtype") = py::none(),
           py::arg("input_lse") = py::none(),
           py::arg("output_lse") = py::none(),
-          py::arg("async_op") = false,
-          py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
           py::arg("deterministic") = false)
