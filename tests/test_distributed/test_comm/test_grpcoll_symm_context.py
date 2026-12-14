@@ -137,8 +137,9 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
         ) -> None:
             src_v = float((l_rank + 1) * 1000 + buf_idx * 17 + tag)
             exp_v = float((((l_rank - 1) % l_ws) + 1) * 1000 + buf_idx * 17 + tag)
+            prepared = buf.prepare_plan(plan)
             outs, _, _, _, ev = buf.group_cast(
-                [_full_cell(src_v)], plan, zero_copy=False, async_op=False
+                [_full_cell(src_v)], prepared, zero_copy=False, async_op=False
             )
             ev.release()
             self.assertTrue(torch.equal(outs[0], _full_cell(exp_v)))
@@ -153,9 +154,10 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
         ) -> None:
             src_v = float((l_rank + 1) * 2000 + buf_idx * 19 + tag)
             exp_v = float((((l_rank - 1) % l_ws) + 1) * 2000 + buf_idx * 19 + tag)
+            prepared = buf.prepare_plan(plan)
             outs, _, ev = buf.group_reduce(
                 [_full_cell(src_v)],
-                plan,
+                prepared,
                 reduce_op="sum",
                 acc_reduce=False,
                 async_op=False,
@@ -215,7 +217,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         r"must exceed active_device_symm_streams \+ 1 \(5\)",
                     ),
                 ):
-                    bufs[3].upload_plan_descriptors(cast_plan)
+                    bufs[3].prepare_plan(cast_plan)
 
                 # Exhaust 31 entries of PyTorch's 32-entry high-priority stream pool before
                 # acquiring comm_stream(3) and reduce_stream() (active_streams == 5).
@@ -234,6 +236,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 adj_t0.fill_(10.0)
                 adj_t1.fill_(20.0)
                 _, reduce_2g_plan = _make_ring_plans(rank, ws, input_tb=(128, 128))
+                reduce_2g_prepared = bufs[3].prepare_plan(reduce_2g_plan)
                 in_g0 = _full_cell(float(rank + 1))
                 in_g1 = _full_cell(float((rank + 1) * 3))
                 prev_rank_1 = float(((rank - 1) % ws) + 1)
@@ -250,7 +253,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 ) -> Any:
                     return bufs[3].group_reduce(
                         inputs=[in_g0, in_g1],
-                        plan=reduce_2g_plan,
+                        plan=reduce_2g_prepared,
                         outputs=outs,
                         reduce_op="sum",
                         acc_reduce=True,
@@ -313,8 +316,12 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 pending_done.release()
 
                 # Growing direct-output pool while a zero-copy slot lease is active on that buf_idx fails fast.
+                buf0_cast_prepared = bufs[0].prepare_plan(cast_plan)
                 _, _, zc_slot, zc_epoch, zc_done = bufs[0].group_cast(
-                    inputs=[in_g0], plan=cast_plan, zero_copy=True, async_op=False
+                    inputs=[in_g0],
+                    plan=buf0_cast_prepared,
+                    zero_copy=True,
+                    async_op=False,
                 )
                 zc_done.release()
                 try:
@@ -337,7 +344,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                     ev_in.record(prod_stream)
                 ev_cast_outs, _, _, _, ev_done = bufs[0].group_cast(
                     inputs=[staged_in],
-                    plan=cast_plan,
+                    plan=buf0_cast_prepared,
                     zero_copy=False,
                     async_op=True,
                     input_ready_event=int(ev_in.cuda_event),
@@ -592,6 +599,7 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 exp_slot = _full_cell(float(((rank - 1) % ws) + 1))
                 observed_slots: list[int] = []
                 stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+                cast_buf_prepared = cast_buf.native_buffer.prepare_plan(cast_plan)
                 for _ in range(3):
                     (
                         recv_outs,
@@ -600,7 +608,10 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         epoch,
                         done_ev,
                     ) = cast_buf.native_buffer.group_cast(
-                        inputs=[x_slot], plan=cast_plan, zero_copy=True, async_op=False
+                        inputs=[x_slot],
+                        plan=cast_buf_prepared,
+                        zero_copy=True,
+                        async_op=False,
                     )
                     done_ev.release()
                     self.assertTrue(torch.equal(recv_outs[0], exp_slot))

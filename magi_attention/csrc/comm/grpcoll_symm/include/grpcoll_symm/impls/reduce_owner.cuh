@@ -153,12 +153,12 @@ __device__ __forceinline__ AccT reduce_fma_rn(AccT a, AccT b, AccT c) {
   }
 }
 
-__device__ __forceinline__ size_t find_reduce_split_idx(const ReduceSplitDesc* __restrict__ splits, size_t num_splits, uint32_t sched_tok) {
+__device__ __forceinline__ size_t find_reduce_split_idx(const ReduceSplitDesc* __restrict__ splits, size_t num_splits, uint32_t out_tok) {
   size_t lo = 0;
   size_t hi = num_splits;
   while (lo + 1 < hi) {
     const size_t mid = lo + ((hi - lo) >> 1);
-    if (splits[mid].sched_token_off <= sched_tok) {
+    if (splits[mid].token_off <= out_tok) {
       lo = mid;
     } else {
       hi = mid;
@@ -237,17 +237,17 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
       continue;
     }
 
-    size_t sched_tok_sz = 0;
+    size_t out_tok_sz = 0;
     size_t rem = 0;
     if (use_u32_div) {
       const uint32_t t32 = static_cast<uint32_t>(tile_idx);
       const uint32_t tok32 = t32 / group_tiles_u32;
       const uint32_t rem32 = t32 - tok32 * group_tiles_u32;
-      sched_tok_sz = static_cast<size_t>(tok32);
+      out_tok_sz = static_cast<size_t>(tok32);
       rem = static_cast<size_t>(rem32);
     } else {
-      sched_tok_sz = tile_idx / group_tiles_per_token;
-      rem = tile_idx - sched_tok_sz * group_tiles_per_token;
+      out_tok_sz = tile_idx / group_tiles_per_token;
+      rem = tile_idx - out_tok_sz * group_tiles_per_token;
     }
     int g = 0;
     if (num_groups > 1 && rem >= hints.tile_prefix[1]) {
@@ -257,26 +257,26 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const size_t elems_per_token = hints.elems_per_token[g];
     const size_t vecs_per_token = hints.vecs_per_token[g];
 
-    const uint32_t sched_tok = static_cast<uint32_t>(sched_tok_sz);
-    if (!has_cached_split || sched_tok < cached_sp.sched_token_off || (sched_tok - cached_sp.sched_token_off) >= cached_sp.num_tokens) {
-      const size_t split_idx = find_reduce_split_idx(d_splits, num_splits, sched_tok);
+    const uint32_t out_tok = static_cast<uint32_t>(out_tok_sz);
+    if (!has_cached_split || out_tok < cached_sp.token_off || (out_tok - cached_sp.token_off) >= cached_sp.num_tokens) {
+      const size_t split_idx = find_reduce_split_idx(d_splits, num_splits, out_tok);
       cached_sp = d_splits[split_idx];
       has_cached_split = true;
     }
     const ReduceSplitDesc sp = cached_sp;
     SYMM_DEVICE_ASSERT(
-        sched_tok >= sp.sched_token_off && (sched_tok - sp.sched_token_off) < sp.num_tokens,
-        "sched_tok=%u outside ReduceSplitDesc [%u, %u)",
-        sched_tok,
-        sp.sched_token_off,
-        sp.sched_token_off + sp.num_tokens);
+        out_tok >= sp.token_off && (out_tok - sp.token_off) < sp.num_tokens,
+        "out_tok=%u outside ReduceSplitDesc [%u, %u)",
+        out_tok,
+        sp.token_off,
+        sp.token_off + sp.num_tokens);
 
-    const uint32_t num_srcs = sp.num_srcs();
+    const uint32_t num_srcs = sp.num_srcs;
     if (acc_reduce && num_srcs == 0) {
       continue;
     }
 
-    const size_t tok_in_split = static_cast<size_t>(sched_tok - sp.sched_token_off);
+    const size_t tok_in_split = static_cast<size_t>(out_tok - sp.token_off);
 
     const size_t tile_vec_base = tile_in_tok * kWarpTileVecs;
     if (tile_vec_base >= vecs_per_token) {
@@ -286,12 +286,11 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const size_t valid_vecs = rem_vecs < kWarpTileVecs ? rem_vecs : kWarpTileVecs;
     const bool full_tile = (valid_vecs == kWarpTileVecs);
 
-    const size_t out_tok_sz = static_cast<size_t>(sp.out_token_off) + tok_in_split;
     auto* out_group_ptr = static_cast<OutT*>(output_ptrs.ptr[g]);
     OutT* out_tile_ptr = out_group_ptr + out_tok_sz * elems_per_token + tile_vec_base * static_cast<size_t>(kVec);
     const uint8_t* staged_group_base = local_slot_base + static_cast<size_t>(hints.group_base_units[g]) * kDataUnitBytes;
     const size_t staged_tok_elem_off = tok_in_split * elems_per_token + tile_vec_base * static_cast<size_t>(kVec);
-    const uint32_t entry_off = sp.src_entry_off();
+    const uint32_t entry_off = sp.src_entry_off;
 
     if constexpr (kEnableSingleSrcTmaG2S) {
       if (num_srcs == 1u) {
@@ -626,31 +625,30 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
       continue;
     }
 
-    const size_t sched_tok_sz = th_idx / num_heads;
+    const size_t out_tok_sz = th_idx / num_heads;
     const size_t h = th_idx % num_heads;
-    const uint32_t sched_tok = static_cast<uint32_t>(sched_tok_sz);
+    const uint32_t out_tok = static_cast<uint32_t>(out_tok_sz);
 
-    if (!has_cached_split || sched_tok < cached_sp.sched_token_off || (sched_tok - cached_sp.sched_token_off) >= cached_sp.num_tokens) {
-      const size_t split_idx = find_reduce_split_idx(d_splits, num_splits, sched_tok);
+    if (!has_cached_split || out_tok < cached_sp.token_off || (out_tok - cached_sp.token_off) >= cached_sp.num_tokens) {
+      const size_t split_idx = find_reduce_split_idx(d_splits, num_splits, out_tok);
       cached_sp = d_splits[split_idx];
       has_cached_split = true;
     }
     const ReduceSplitDesc sp = cached_sp;
     SYMM_DEVICE_ASSERT(
-        sched_tok >= sp.sched_token_off && (sched_tok - sp.sched_token_off) < sp.num_tokens,
-        "sched_tok=%u outside ReduceSplitDesc [%u, %u)",
-        sched_tok,
-        sp.sched_token_off,
-        sp.sched_token_off + sp.num_tokens);
+        out_tok >= sp.token_off && (out_tok - sp.token_off) < sp.num_tokens,
+        "out_tok=%u outside ReduceSplitDesc [%u, %u)",
+        out_tok,
+        sp.token_off,
+        sp.token_off + sp.num_tokens);
 
-    const uint32_t num_srcs = sp.num_srcs();
+    const uint32_t num_srcs = sp.num_srcs;
     if (acc_reduce && num_srcs == 0) {
       continue;
     }
 
-    const size_t tok_in_split = static_cast<size_t>(sched_tok - sp.sched_token_off);
+    const size_t tok_in_split = static_cast<size_t>(out_tok - sp.token_off);
 
-    const size_t out_tok_sz = static_cast<size_t>(sp.out_token_off) + tok_in_split;
     const size_t out_lse_idx = out_tok_sz * num_heads + h;
     LseMathT init_out_lse = -std::numeric_limits<LseMathT>::infinity();
     if (acc_reduce && lane_id == 0) {
@@ -659,8 +657,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
 
     const size_t out_head_elem_base = out_tok_sz * elems_per_token + h * head_dim;
     const size_t staged_head_elem_base = tok_in_split * elems_per_token + h * head_dim;
-    const size_t staged_lse_elem_off = tok_in_split * num_heads + h;
-    const uint32_t entry_off = sp.src_entry_off();
+    const uint32_t entry_off = sp.src_entry_off;
+    const auto* staged_lse_base = reinterpret_cast<const LseT*>(local_slot_base);
 
     for (size_t d_base = 0; d_base < head_dim; d_base += kColsPerPass) {
       LseMathT out_lse = init_out_lse;
@@ -693,8 +691,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
         LseMathT inp_w_lane0 = LseMathT(0);
 
         if (lane_id == 0) {
-          const auto* staged_lse_ptr = reinterpret_cast<const LseT*>(local_slot_base + entry.lse_byte_offset());
-          const LseMathT inp_lse = static_cast<LseMathT>(staged_lse_ptr[staged_lse_elem_off]);
+          const LseMathT inp_lse = static_cast<LseMathT>(staged_lse_base[(static_cast<size_t>(entry.staging_tok_off) + tok_in_split) * num_heads + h]);
           const LseMathT min_lse = lse_math_min(inp_lse, out_lse);
           const LseMathT max_lse = lse_math_max(inp_lse, out_lse);
           const LseMathT reduced_lse = max_lse + lse_math_log1p(lse_safe_sub_exp(min_lse, max_lse));

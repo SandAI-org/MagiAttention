@@ -40,106 +40,114 @@ namespace magi_attn_comm::grpcoll_symm {
 
 class SymmBuffer;
 
-struct PlanDescriptorBytes {
-  size_t tasks = 0;
-  size_t splits = 0;
-  size_t entries = 0;
-  size_t mm_tasks = 0;
-  size_t mm_splits = 0;
-  size_t direct_tasks = 0;
-
-  bool operator==(const PlanDescriptorBytes&) const noexcept = default;
-  size_t det_total() const noexcept {
-    return tasks + splits + entries;
-  }
-  size_t mm_total() const noexcept {
-    return mm_tasks + mm_splits;
-  }
-  size_t total() const noexcept {
-    return det_total() + mm_total() + direct_tasks;
-  }
+enum class ReduceBackend : uint8_t {
+  kOwner = 0,
+  kMultimem = 1,
+  kDirectAtomic = 2,
 };
 
-class PreStagedDescriptors {
+enum class SendBackend : uint8_t {
+  kCopyEngine = 0,
+  kTma = 1,
+  kTmaCast = 2,
+  kTmaAtomic = 3,
+};
+
+struct ReduceExecution {
+  ReduceBackend reduce = ReduceBackend::kOwner;
+  SendBackend send = SendBackend::kTma;
+  int send_max_ctas = 0;
+};
+
+class PreparedPlan {
  public:
+  PreparedPlan(const PreparedPlan&) = delete;
+  PreparedPlan& operator=(const PreparedPlan&) = delete;
+
+  const TransferPlan& plan() const noexcept {
+    return plan_;
+  }
   uint64_t buffer_instance_id() const noexcept {
     return buffer_instance_id_;
-  }
-  uint64_t plan_id() const noexcept {
-    return plan_id_;
   }
   int device_id() const noexcept {
     return device_id_;
   }
   TransferPlanKind kind() const noexcept {
-    return kind_;
-  }
-  size_t tasks_bytes() const noexcept {
-    return bytes_.tasks;
-  }
-  size_t splits_bytes() const noexcept {
-    return bytes_.splits;
-  }
-  size_t entries_bytes() const noexcept {
-    return bytes_.entries;
-  }
-  size_t mm_tasks_bytes() const noexcept {
-    return bytes_.mm_tasks;
-  }
-  size_t mm_splits_bytes() const noexcept {
-    return bytes_.mm_splits;
-  }
-  size_t direct_tasks_bytes() const noexcept {
-    return bytes_.direct_tasks;
-  }
-  size_t total_bytes() const noexcept {
-    return bytes_.total();
+    return plan_.kind;
   }
 
  private:
   friend class SymmBuffer;
 
-  const at::Tensor& buffer() const noexcept {
-    return buffer_;
+  const ChunkTask* chunk_tasks() const noexcept {
+    return chunk_tasks_;
   }
-  const PlanDescriptorBytes& section_bytes() const noexcept {
-    return bytes_;
+  const ReduceSplitDesc* reduce_splits() const noexcept {
+    return reduce_splits_;
+  }
+  const ReduceSrcEntry* reduce_src_entries() const noexcept {
+    return reduce_src_entries_;
+  }
+  const ChunkTask* mm_chunk_tasks() const noexcept {
+    return mm_chunk_tasks_;
+  }
+  const MultimemReduceSplitDesc* mm_reduce_splits() const noexcept {
+    return mm_reduce_splits_;
+  }
+  const ChunkTask* direct_chunk_tasks() const noexcept {
+    return direct_chunk_tasks_;
   }
 
-  void ensure_ready_on_stream(cudaStream_t exec_stream) const {
-    if (upload_done_event_ == nullptr || !upload_done_event_->valid()) {
+  void ensure_ready_on_stream(const at::cuda::CUDAStream& exec_stream) const {
+    if (descriptors_.numel() == 0) {
       return;
     }
-    if (upload_done_event_->query()) {
-      upload_done_event_->release();
-      return;
+    if (upload_done_event_.valid()) {
+      if (upload_done_event_.query()) {
+        upload_done_event_.release();
+      } else {
+        upload_done_event_.wait_if_different_stream(exec_stream.stream());
+      }
     }
-    upload_done_event_->wait_if_different_stream(exec_stream);
+    descriptors_.record_stream(exec_stream);
   }
 
-  PreStagedDescriptors(
-      at::Tensor buffer,
-      std::shared_ptr<PooledCudaEvent> upload_done_event,
+  PreparedPlan(
+      TransferPlan plan,
+      at::Tensor descriptors,
+      PooledCudaEvent upload_done_event,
       uint64_t buffer_instance_id,
-      uint64_t plan_id,
       int device_id,
-      TransferPlanKind kind,
-      const PlanDescriptorBytes& bytes = {})
-      : buffer_(std::move(buffer)),
+      const ChunkTask* chunk_tasks,
+      const ReduceSplitDesc* reduce_splits,
+      const ReduceSrcEntry* reduce_src_entries,
+      const ChunkTask* mm_chunk_tasks,
+      const MultimemReduceSplitDesc* mm_reduce_splits,
+      const ChunkTask* direct_chunk_tasks)
+      : plan_(std::move(plan)),
+        descriptors_(std::move(descriptors)),
         upload_done_event_(std::move(upload_done_event)),
         buffer_instance_id_(buffer_instance_id),
-        plan_id_(plan_id),
         device_id_(device_id),
-        kind_(kind),
-        bytes_(bytes) {}
+        chunk_tasks_(chunk_tasks),
+        reduce_splits_(reduce_splits),
+        reduce_src_entries_(reduce_src_entries),
+        mm_chunk_tasks_(mm_chunk_tasks),
+        mm_reduce_splits_(mm_reduce_splits),
+        direct_chunk_tasks_(direct_chunk_tasks) {}
 
-  at::Tensor buffer_;
-  std::shared_ptr<PooledCudaEvent> upload_done_event_;
+  TransferPlan plan_;
+  at::Tensor descriptors_;
+  mutable PooledCudaEvent upload_done_event_;
   uint64_t buffer_instance_id_ = 0;
-  uint64_t plan_id_ = 0;
   int device_id_ = -1;
-  TransferPlanKind kind_ = TransferPlanKind::kCast;
-  PlanDescriptorBytes bytes_{};
+  const ChunkTask* chunk_tasks_ = nullptr;
+  const ReduceSplitDesc* reduce_splits_ = nullptr;
+  const ReduceSrcEntry* reduce_src_entries_ = nullptr;
+  const ChunkTask* mm_chunk_tasks_ = nullptr;
+  const MultimemReduceSplitDesc* mm_reduce_splits_ = nullptr;
+  const ChunkTask* direct_chunk_tasks_ = nullptr;
 };
 
 class SymmBuffer {
@@ -184,11 +192,11 @@ class SymmBuffer {
   size_t ensure_capacity(size_t min_slot_bytes);
   at::Tensor ensure_direct_output_pool(size_t min_bytes);
   void mark_direct_output_pool_consumed(std::optional<cudaStream_t> stream = std::nullopt);
-  PreStagedDescriptors upload_plan_descriptors(const TransferPlan& plan);
+  std::shared_ptr<PreparedPlan> prepare_plan(const TransferPlan& plan);
 
   CastReturnTuple group_cast(
       const std::vector<at::Tensor>& inputs,
-      const TransferPlan& plan,
+      const std::shared_ptr<PreparedPlan>& prepared_plan,
       const std::optional<std::vector<at::Tensor>>& outputs = std::nullopt,
       const std::optional<at::Tensor>& input_lse = std::nullopt,
       const std::optional<at::Tensor>& output_lse = std::nullopt,
@@ -197,12 +205,11 @@ class SymmBuffer {
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
-      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt,
       cudaEvent_t input_ready_event = nullptr);
 
   ReduceReturnTuple group_reduce(
       const std::vector<at::Tensor>& inputs,
-      const TransferPlan& plan,
+      const std::shared_ptr<PreparedPlan>& prepared_plan,
       const std::optional<std::vector<at::Tensor>>& outputs = std::nullopt,
       const std::string& reduce_op = "sum",
       bool acc_reduce = true,
@@ -213,7 +220,6 @@ class SymmBuffer {
       bool force_sm_send = false,
       std::optional<magi_attn_ext::KernelBarrier> kernel_barrier = std::nullopt,
       int64_t debug_wait_timeout_ms = 0,
-      const std::optional<PreStagedDescriptors>& pre_staged_descriptors = std::nullopt,
       bool deterministic = false);
 
   void release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_t release_stream = nullptr);
@@ -221,28 +227,11 @@ class SymmBuffer {
  private:
   using TensorVec = std::vector<at::Tensor>;
   using OptTensor = std::optional<at::Tensor>;
-  using OptPreStaged = std::optional<PreStagedDescriptors>;
+  using SharedPreparedPlan = std::shared_ptr<PreparedPlan>;
   using OptKernelBarrier = std::optional<magi_attn_ext::KernelBarrier>;
   using CeSegList = std::vector<CeSegment>;
   using DataConstPtrs = std::array<const void*, kMaxDataGroups>;
   using SharedEvent = std::shared_ptr<PooledCudaEvent>;
-
-  struct SlotDeviceStaging {
-    void* dev_ptr = nullptr;
-    size_t capacity_bytes = 0;
-  };
-
-  struct PinnedStagingBuffer {
-    void* pinned_ptr = nullptr;
-    size_t capacity_bytes = 0;
-    PooledCudaEvent h2d_done_event;
-  };
-
-  struct DescriptorSection {
-    const void* host_ptr = nullptr;
-    size_t nbytes = 0;
-    const char* null_err_msg = nullptr;
-  };
 
   struct SlotStepCtx {
     int slot_idx = 0;
@@ -255,8 +244,7 @@ class SymmBuffer {
   struct ReduceEpilogueParams {
     int slot_idx = 0;
     uint64_t epoch = 0;
-    bool use_multimem = false;
-    bool use_direct_symm_out = false;
+    ReduceBackend backend = ReduceBackend::kOwner;
     const ReduceSplitDesc* d_splits = nullptr;
     size_t num_splits = 0;
     const ReduceSrcEntry* d_entries = nullptr;
@@ -281,8 +269,7 @@ class SymmBuffer {
     bool deterministic = false;
     int rank = 0;
     int64_t debug_wait_timeout_ms = 0;
-    std::array<int, kMaxLsaRanks> remote_wait_ranks{};
-    size_t num_remote_wait_ranks = 0;
+    PeerMask remote_wait_mask = 0;
   };
 
   struct DeferredReduceState {
@@ -292,7 +279,7 @@ class SymmBuffer {
     cudaStream_t caller_raw_stream = nullptr;
     TensorVec result_outputs;
     OptTensor result_output_lse;
-    OptTensor keepalive_pre_staged;
+    SharedPreparedPlan keepalive_plan;
     ReduceEpilogueParams ep;
   };
 
@@ -303,24 +290,26 @@ class SymmBuffer {
     SYMM_HOST_ASSERT(slot_idx >= 0 && slot_idx < num_slots_, "slot_idx out of range [0, num_slots)");
   }
 
-  at::cuda::CUDAStream enter_collective_stream(const TransferPlan& plan, TransferPlanKind kind, const char* op_name, int64_t timeout_ms, size_t num_inputs) const;
+  at::cuda::CUDAStream enter_collective_stream(const SharedPreparedPlan& prepared, TransferPlanKind kind, const char* op_name, int64_t timeout_ms, size_t num_inputs)
+      const;
   void assert_no_active_zero_copy_slots(const char* action_prefix, const char* suffix = "") const;
-  void validate_pre_staged_descriptors(const PreStagedDescriptors& staged, const TransferPlan& plan, const PlanDescriptorBytes& expected, int dev_id) const;
+  bool resolve_direct_symm_outputs(
+      const TransferPlan& plan,
+      const TensorVec& outputs,
+      const std::array<size_t, kMaxDataGroups>& out_tb,
+      size_t out_elem_bytes,
+      DirectOutputPeerAddrs& out_peer_addrs) const;
   int prepare_next_slot();
   LsaPeerAddrs make_slot_peer_addrs(int world_size, size_t slot_byte_base) const;
-  size_t append_pinned_staging(size_t cap_bytes);
-  size_t prepare_descriptor_staging(int slot, const OptPreStaged& pre, size_t dyn_bytes, const at::cuda::CUDAStream& s0);
-  void stage_sections(int slot, size_t pin, const DescriptorSection* secs, const void** out, size_t n, cudaStream_t s, const char* tag = nullptr);
-  void* stage_descriptors(int slot_idx, size_t pinned_idx, const void* host_src, size_t nbytes, cudaStream_t stream);
   void emit_wait_epoch(cudaStream_t s, uint64_t* const* addrs, const int* peers, size_t n, const SlotStepCtx& step, const char* phase, uint64_t target) const;
-  void emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& step, uint8_t wait_mask, bool fuse_in_kernel, bool wait_epilogue, const char* phase_name);
-  void emit_ce_send(const at::cuda::CUDAStream& s, const SlotStepCtx& step, uint8_t mask, const CeSegList& segs, const DataConstPtrs& ins, const void* lse);
-  SendControlArgs make_send_ctrl(const SlotStepCtx& step, uint8_t notify, uint8_t wait_rel, uint8_t wait, uint8_t is_reduce) const;
+  void emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& step, PeerMask wait_mask, bool fuse_in_kernel, bool wait_epilogue, const char* phase_name);
+  void emit_ce_send(const at::cuda::CUDAStream& s, const SlotStepCtx& step, PeerMask mask, const CeSegList& segs, const DataConstPtrs& ins, const void* lse);
+  SendControlArgs make_send_ctrl(const SlotStepCtx& step, PeerMask notify, PeerMask wait_rel, PeerMask wait, uint8_t is_reduce) const;
   void emit_reduce_data_ready_wait(cudaStream_t s, const ReduceEpilogueParams& ep, const char* phase_name) const;
   void run_reduce_epilogue(cudaStream_t s, const ReduceEpilogueParams& ep, const TensorVec& outs, const OptTensor& out_lse, int ctas);
   ReduceReturnTuple commit_deferred(
       const at::cuda::CUDAStream& cs,
-      const OptPreStaged& pre,
+      const SharedPreparedPlan& prepared,
       const ReduceEpilogueParams& ep,
       TensorVec outs,
       OptTensor lse,
@@ -331,8 +320,6 @@ class SymmBuffer {
   bool flush_deferred_reduce_slot(int slot_idx, cudaStream_t wait_stream, bool prefer_wait_stream, bool from_release);
   bool flush_deferred_reduce_up_to(uint64_t target_epoch, cudaStream_t target_wait_stream, bool prefer_wait_stream_for_target, bool from_release);
   void flush_all_deferred_reduces(bool from_release);
-  size_t acquire_pinned_staging(size_t nbytes);
-  void reserve_descriptor_staging(int slot_idx, size_t nbytes, cudaStream_t stream);
   void release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream);
 
   std::shared_ptr<SymmContext> ctx_;
@@ -356,9 +343,7 @@ class SymmBuffer {
   std::array<PooledCudaEvent, kMaxSlots> slot_ev_sent_{};
   std::array<PooledCudaEvent, kMaxSlots> release_event_{};
   std::array<PooledCudaEvent, kMaxSlots> recv_ready_event_{};
-  std::array<SlotDeviceStaging, kMaxSlots> slot_staging_{};
   std::array<DeferredReduceState, kMaxSlots> deferred_reduce_{};
-  std::vector<PinnedStagingBuffer> pinned_staging_pool_;
 
   std::vector<void*> ce_dsts_;
   std::vector<const void*> ce_srcs_;

@@ -1283,10 +1283,12 @@ class DistAttnRuntime:
         lse_elem_bytes: int = 0,
     ) -> None:
         buf = grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name)
-        plan, _ = buf._get_or_compile_cast_plan(
+        prepared = buf._get_or_compile_cast_plan(
             handle, input_tb, num_heads, lse_elem_bytes
         )
-        self._record_symm_req_bytes(req_bytes, grp, buf_name, int(plan.max_slot_bytes))
+        self._record_symm_req_bytes(
+            req_bytes, grp, buf_name, int(prepared.plan.max_slot_bytes)
+        )
 
     def _compile_reduce_and_record(
         self,
@@ -1302,7 +1304,7 @@ class DistAttnRuntime:
         lse_elem_bytes: int = 0,
     ) -> None:
         buf = grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name)
-        plan, _ = buf._get_or_compile_reduce_plan(
+        prepared = buf._get_or_compile_reduce_plan(
             handle,
             input_tb,
             comm_tb,
@@ -1311,7 +1313,9 @@ class DistAttnRuntime:
             lse_elem_bytes,
             requires_dtype_cast,
         )
-        self._record_symm_req_bytes(req_bytes, grp, buf_name, int(plan.max_slot_bytes))
+        self._record_symm_req_bytes(
+            req_bytes, grp, buf_name, int(prepared.plan.max_slot_bytes)
+        )
 
     def _precompile_stage_cast_plans(
         self,

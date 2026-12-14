@@ -73,6 +73,10 @@ constexpr int kMaxSlots = 8;
 // Maximum intra-node LSA peer count (supports world_size = 1..8).
 constexpr int kMaxLsaRanks = 8;
 
+// Bitmask over intra-node LSA ranks [0, kMaxLsaRanks).
+using PeerMask = uint8_t;
+static_assert(sizeof(PeerMask) * 8 >= kMaxLsaRanks, "PeerMask must cover all kMaxLsaRanks peers");
+
 // cuStreamBatchMemOp enforces count < 256 per call; 254 WAIT_VALUE_64 ops
 // plus 1 trailing CU_STREAM_MEM_OP_BARRIER(SYS) keeps the batch size <= 255.
 constexpr int kMaxWaitOpsPerBatch = 254;

@@ -45,8 +45,12 @@ struct CeSegment {
   uint8_t flags = 0;
 };
 
+struct PeerSet {
+  PeerMask notify_mask = 0;
+  PeerMask wait_mask = 0;
+};
+
 struct TransferPlan {
-  uint64_t plan_id = 0;
   TransferPlanKind kind = TransferPlanKind::kCast;
   int rank = 0;
   int world_size = 1;
@@ -79,11 +83,10 @@ struct TransferPlan {
   bool can_use_ce = false;
   bool requires_dtype_cast = false;
 
-  // Peer handshake sets (strictly ascending remote LSA ranks in [0, world_size), excluding rank).
+  // Peer handshake bitmasks (remote LSA ranks in [0, world_size), excluding self rank).
   bool has_self_target = false;
   bool has_self_source = false;
-  std::vector<int> remote_notify_ranks;
-  std::vector<int> remote_wait_ranks;
+  PeerSet peers{};
 
   // Sender transfer descriptors on this rank.
   std::vector<CeSegment> ce_segments;
@@ -110,8 +113,7 @@ struct TransferPlan {
   uint64_t total_mm_bytes = 0;
   std::array<uint32_t, kMaxDataGroups> mm_group_base_units = {0, 0, 0};
   std::array<uint32_t, kMaxDataGroups> mm_unicast_group_base_units = {0, 0, 0};
-  std::vector<int> mm_remote_notify_ranks;
-  std::vector<int> mm_remote_wait_ranks;
+  PeerSet mm_peers{};
   std::vector<CeSegment> mm_ce_segments;
   std::vector<ChunkTask> mm_chunk_tasks;
   std::vector<MultimemReduceSplitDesc> mm_reduce_splits;

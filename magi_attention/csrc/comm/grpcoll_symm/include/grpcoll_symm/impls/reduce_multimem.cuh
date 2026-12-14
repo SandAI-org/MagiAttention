@@ -67,12 +67,12 @@ __host__ __device__ __forceinline__ constexpr size_t reduce_multimem_warp_tile_v
 
 #ifdef __CUDACC__
 
-__device__ __forceinline__ size_t find_multimem_split_idx(const MultimemReduceSplitDesc* __restrict__ splits, size_t num_splits, uint32_t sched_tok) {
+__device__ __forceinline__ size_t find_multimem_split_idx(const MultimemReduceSplitDesc* __restrict__ splits, size_t num_splits, uint32_t out_tok) {
   size_t lo = 0;
   size_t hi = num_splits;
   while (lo + 1 < hi) {
     const size_t mid = lo + ((hi - lo) >> 1);
-    if (splits[mid].sched_token_off <= sched_tok) {
+    if (splits[mid].token_off <= out_tok) {
       lo = mid;
     } else {
       hi = mid;
@@ -189,31 +189,30 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
     const size_t valid_vecs = rem_vecs < kWarpTileVecs ? rem_vecs : kWarpTileVecs;
     const size_t vec_bytes_per_token = vecs_per_token * static_cast<size_t>(kVec) * sizeof(CommT);
 
-    const uint32_t start_sched_tok = static_cast<uint32_t>(tile_vec_start / vecs_per_token);
-    if (!has_cached_split || start_sched_tok < cached_sp.sched_token_off || (start_sched_tok - cached_sp.sched_token_off) >= cached_sp.num_tokens) {
-      cached_split_idx = find_multimem_split_idx(d_splits, num_splits, start_sched_tok);
+    const uint32_t start_out_tok = static_cast<uint32_t>(tile_vec_start / vecs_per_token);
+    if (!has_cached_split || start_out_tok < cached_sp.token_off || (start_out_tok - cached_sp.token_off) >= cached_sp.num_tokens) {
+      cached_split_idx = find_multimem_split_idx(d_splits, num_splits, start_out_tok);
       cached_sp = d_splits[cached_split_idx];
       has_cached_split = true;
     }
 
     const MultimemReduceSplitDesc sp = cached_sp;
-    const size_t split_vec_begin = static_cast<size_t>(sp.sched_token_off) * vecs_per_token;
-    const size_t split_vec_end = (static_cast<size_t>(sp.sched_token_off) + static_cast<size_t>(sp.num_tokens)) * vecs_per_token;
+    const size_t split_vec_begin = static_cast<size_t>(sp.token_off) * vecs_per_token;
+    const size_t split_vec_end = (static_cast<size_t>(sp.token_off) + static_cast<size_t>(sp.num_tokens)) * vecs_per_token;
     auto* out_group_ptr = static_cast<OutT*>(output_ptrs.ptr[g]);
 
     if (tile_vec_start >= split_vec_begin && (tile_vec_start + kWarpTileVecs) <= split_vec_end) {
-      const MultimemSplitMode sp_mode = sp.mode();
+      const MultimemSplitMode sp_mode = sp.mode;
       if (acc_reduce && sp_mode == MultimemSplitMode::kZeroSource) {
         continue;
       }
 
       const size_t split_rel_vec = tile_vec_start - split_vec_begin;
-      const size_t out_vec_base = static_cast<size_t>(sp.out_token_off) * vecs_per_token + split_rel_vec;
-      OutT* out_tile_ptr = out_group_ptr + out_vec_base * static_cast<size_t>(kVec);
+      OutT* out_tile_ptr = out_group_ptr + tile_vec_start * static_cast<size_t>(kVec);
 
       AlignedVec<CommT, kVec> mm_vec[kUnroll];
       if (sp_mode == MultimemSplitMode::kMultimem) {
-        const size_t group_byte_off = static_cast<size_t>(hints.mm_base_units[g]) * kDataUnitBytes + static_cast<size_t>(sp.staging_tok_off()) * vec_bytes_per_token;
+        const size_t group_byte_off = static_cast<size_t>(hints.mm_base_units[g]) * kDataUnitBytes + static_cast<size_t>(sp.staging_tok_off) * vec_bytes_per_token;
         const auto* mc_split_ptr = reinterpret_cast<const CommT*>(mc_slot_base + group_byte_off);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -221,7 +220,7 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
           multimem_load_reduce_vec<CommT, kVec>(mm_vec[u], mc_split_ptr + vec_off * static_cast<size_t>(kVec));
         }
       } else if (sp_mode == MultimemSplitMode::kUnicast) {
-        const size_t group_byte_off = static_cast<size_t>(hints.uni_base_units[g]) * kDataUnitBytes + static_cast<size_t>(sp.staging_tok_off()) * vec_bytes_per_token;
+        const size_t group_byte_off = static_cast<size_t>(hints.uni_base_units[g]) * kDataUnitBytes + static_cast<size_t>(sp.staging_tok_off) * vec_bytes_per_token;
         const auto* uni_split_ptr = reinterpret_cast<const CommT*>(local_slot_base + group_byte_off);
 #pragma unroll
         for (int u = 0; u < kUnroll; ++u) {
@@ -321,29 +320,29 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
           continue;
         }
         const size_t global_vec = tile_vec_start + vec_in_tile;
-        const uint32_t sched_tok = static_cast<uint32_t>(global_vec / vecs_per_token);
-        if (sched_tok < lane_sp.sched_token_off || (sched_tok - lane_sp.sched_token_off) >= lane_sp.num_tokens) {
-          const size_t split_idx = find_multimem_split_idx(d_splits, num_splits, sched_tok);
+        const uint32_t out_tok = static_cast<uint32_t>(global_vec / vecs_per_token);
+        if (out_tok < lane_sp.token_off || (out_tok - lane_sp.token_off) >= lane_sp.num_tokens) {
+          const size_t split_idx = find_multimem_split_idx(d_splits, num_splits, out_tok);
           lane_sp = d_splits[split_idx];
         }
 
-        const MultimemSplitMode lane_mode = lane_sp.mode();
+        const MultimemSplitMode lane_mode = lane_sp.mode;
         if (acc_reduce && lane_mode == MultimemSplitMode::kZeroSource) {
           continue;
         }
 
-        const size_t lane_split_vec_begin = static_cast<size_t>(lane_sp.sched_token_off) * vecs_per_token;
+        const size_t lane_split_vec_begin = static_cast<size_t>(lane_sp.token_off) * vecs_per_token;
         const size_t lane_rel_vec = global_vec - lane_split_vec_begin;
 
         AlignedVec<CommT, kVec> mm_v;
         if (lane_mode == MultimemSplitMode::kMultimem) {
           const size_t group_byte_off =
-              static_cast<size_t>(hints.mm_base_units[g]) * kDataUnitBytes + static_cast<size_t>(lane_sp.staging_tok_off()) * vec_bytes_per_token;
+              static_cast<size_t>(hints.mm_base_units[g]) * kDataUnitBytes + static_cast<size_t>(lane_sp.staging_tok_off) * vec_bytes_per_token;
           const auto* mc_split_ptr = reinterpret_cast<const CommT*>(mc_slot_base + group_byte_off);
           multimem_load_reduce_vec<CommT, kVec>(mm_v, mc_split_ptr + lane_rel_vec * static_cast<size_t>(kVec));
         } else if (lane_mode == MultimemSplitMode::kUnicast) {
           const size_t group_byte_off =
-              static_cast<size_t>(hints.uni_base_units[g]) * kDataUnitBytes + static_cast<size_t>(lane_sp.staging_tok_off()) * vec_bytes_per_token;
+              static_cast<size_t>(hints.uni_base_units[g]) * kDataUnitBytes + static_cast<size_t>(lane_sp.staging_tok_off) * vec_bytes_per_token;
           const auto* uni_split_ptr = reinterpret_cast<const CommT*>(local_slot_base + group_byte_off);
           mm_v.load_cs(uni_split_ptr + lane_rel_vec * static_cast<size_t>(kVec));
         }
@@ -357,9 +356,8 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
             res_v.data.elems[v] = symm_cast_scalar<OutT>(AccT(0));
           }
         } else if (acc_reduce) {
-          const size_t out_vec_idx = static_cast<size_t>(lane_sp.out_token_off) * vecs_per_token + lane_rel_vec;
           AlignedVec<OutT, kVec> old_v;
-          old_v.load(out_group_ptr + out_vec_idx * static_cast<size_t>(kVec));
+          old_v.load(out_group_ptr + global_vec * static_cast<size_t>(kVec));
 #pragma unroll
           for (int v = 0; v < kVec; ++v) {
             const AccT sum_val = symm_cast_scalar<AccT>(old_v.data.elems[v]) + symm_cast_scalar<AccT>(mm_v.data.elems[v]);
@@ -381,18 +379,17 @@ __global__ __launch_bounds__(kBlockThreads, 2) void reduce_multimem_sum_kernel(
         MultimemReduceSplitDesc run_sp = sp;
         while (cur_vec < tile_vec_end) {
           const uint32_t cur_tok = static_cast<uint32_t>(cur_vec / vecs_per_token);
-          while (run_idx + 1 < num_splits && (cur_tok < run_sp.sched_token_off || (cur_tok - run_sp.sched_token_off) >= run_sp.num_tokens)) {
+          while (run_idx + 1 < num_splits && (cur_tok < run_sp.token_off || (cur_tok - run_sp.token_off) >= run_sp.num_tokens)) {
             ++run_idx;
             run_sp = d_splits[run_idx];
           }
-          const size_t run_sp_begin = static_cast<size_t>(run_sp.sched_token_off) * vecs_per_token;
-          const size_t run_sp_end = (static_cast<size_t>(run_sp.sched_token_off) + static_cast<size_t>(run_sp.num_tokens)) * vecs_per_token;
+          const size_t run_sp_end = (static_cast<size_t>(run_sp.token_off) + static_cast<size_t>(run_sp.num_tokens)) * vecs_per_token;
           const size_t run_end = tile_vec_end < run_sp_end ? tile_vec_end : run_sp_end;
           const size_t run_vecs = run_end - cur_vec;
-          const MultimemSplitMode run_mode = run_sp.mode();
+          const MultimemSplitMode run_mode = run_sp.mode;
 
           if (!(acc_reduce && run_mode == MultimemSplitMode::kZeroSource)) {
-            OutT* out_run_ptr = out_group_ptr + (static_cast<size_t>(run_sp.out_token_off) * vecs_per_token + (cur_vec - run_sp_begin)) * static_cast<size_t>(kVec);
+            OutT* out_run_ptr = out_group_ptr + cur_vec * static_cast<size_t>(kVec);
             const OutT* smem_run_ptr = smem_stage_out + (cur_vec - tile_vec_start) * static_cast<size_t>(kVec);
             const uint32_t run_bytes = static_cast<uint32_t>(run_vecs * kOutVecBytes);
             if constexpr (kUseBulkAtomicAdd) {

@@ -2491,6 +2491,8 @@ class _SymmCollectiveDistTestBase(LoopbackTcpStoreMixin, DistTestBase):
     ) -> tuple[torch.Tensor | list[torch.Tensor], torch.Tensor | None]:
         bw = bool(kw.pop("bw", kw.pop("bitwise", True)))
         tol = float(kw.pop("tol", 1e-2))
+        atol = float(kw.pop("atol", tol))
+        rtol = float(kw.pop("rtol", atol))
         ltol = float(kw.pop("lse_tol", 1e-5))
         il = kw.get("il", kw.get("in_lse"))
         raw_op = kw.get("op")
@@ -2500,7 +2502,9 @@ class _SymmCollectiveDistTestBase(LoopbackTcpStoreMixin, DistTestBase):
         got = self._run_reduce(input, rc, **kw)
         got_x, got_lse = got if eff_op == "lse" else (got, None)
         label = ctx or (f"{rc.name}/{eff_op}" if rc is not None else eff_op)
-        self._assert_match(got_x, got_lse, ref, label, bw=bw, tol=tol, lse_tol=ltol)
+        self._assert_match(
+            got_x, got_lse, ref, label, bw=bw, atol=atol, rtol=rtol, lse_tol=ltol
+        )
         return got_x, got_lse
 
     def _assert_no_all_gather(self, fn: Callable[[], _T]) -> _T:
@@ -3094,7 +3098,9 @@ class TestSymmGroupCastBase(_SymmCollectiveDistTestBase):
             orig_h.dst_indices_per_rank,
             orig_h.src_index_per_rank,
         )
-        ov_plan = symm.compile_group_cast_plan(rank, ws, *c_tbls, [256])
+        ov_plan = rec_qo.native_buffer.prepare_plan(
+            symm.compile_group_cast_plan(rank, ws, *c_tbls, [256])
+        )
         ep_pre = rec_qo.epoch
         self._expect_err(
             RuntimeError,
@@ -3217,12 +3223,52 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
     timeout: int = 900
     _scale_non_dyadic: bool = True
 
+    def _assert_bf16_reduce_by_split(
+        self,
+        got_outs: torch.Tensor | list[torch.Tensor],
+        ref: tuple[list[torch.Tensor], torch.Tensor | None],
+        out_splits: Sequence[int],
+        src_indices: Sequence[Sequence[int]],
+        is_direct_1hop: bool,
+        ctx: str,
+    ) -> None:
+        ref_outs, ref_lse = ref
+        self.assertIsNone(ref_lse, msg=ctx)
+        got_list = wrap_to_list(got_outs)
+        self.assertEqual(len(got_list), len(ref_outs), msg=ctx)
+        bf16_rtol = 1.6e-2
+        off = 0
+        for sp_idx, (sz, srcs) in enumerate(zip(out_splits, src_indices)):
+            if sz == 0:
+                continue
+            k = len(srcs)
+            if k == 0:
+                bw, atol, rtol = True, 0.0, 0.0
+            elif not is_direct_1hop:
+                bw, atol, rtol = False, 4e-2, bf16_rtol
+            elif k == 1:
+                bw, atol, rtol = False, 1e-2, bf16_rtol
+            else:
+                bw, atol, rtol = False, 1.5e-2 * k, bf16_rtol
+            for g_idx, (got_g, ref_g) in enumerate(zip(got_list, ref_outs)):
+                self._assert_tensor_eq(
+                    got_g[off : off + sz],
+                    ref_g[off : off + sz],
+                    f"{ctx}/sp={sp_idx}(k={k})/g={g_idx}",
+                    bw,
+                    True,
+                    atol,
+                    rtol,
+                )
+            off += sz
+        self.assertEqual(off, ref_outs[0].size(0), msg=ctx)
+
     def _run_direct_symm_slice_matrix(
         self,
         gr_buf: SymmGrpCollBuffer,
         routes: list[SymmReduceRouteCase],
         cases: Sequence[
-            tuple[torch.dtype, torch.dtype, Sequence[tuple[int, ...]], float]
+            tuple[torch.dtype, torch.dtype, Sequence[tuple[int, ...]], float | None]
         ],
         layout: tuple[int, int, float],
         seeds: tuple[int, int, int, int],
@@ -3247,7 +3293,7 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                     self.assertEqual(int(pt.count_nonzero().item()), 0)
 
             for rc in routes:
-                _, _, _, _, in_tok, out_tok = self._reduce_local_route(rc)
+                _, out_sp, _, src_idxs, in_tok, out_tok = self._reduce_local_route(rc)
                 s_off = dt_idx * seed_stride + rank * rank_mul
                 inputs = self._seed_group(in_tok, shapes, in_dt, seed_in + s_off)
                 inits = self._seed_group(out_tok, shapes, out_dt, seed_out + s_off)
@@ -3262,17 +3308,31 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                         vg.copy_(inits[g])
                         views.append(vg)
                     u_in, u_vw = _unwrap_single(inputs), _unwrap_single(views)
-                    self._verify_reduce(
-                        u_in,
-                        rc,
-                        ref,
-                        out=u_vw,
-                        ao=ao,
-                        cd=out_dt,
-                        hd=hd,
-                        bw=False,
-                        tol=tol,
-                    )
+                    if tol is None:
+                        got = self._run_reduce(
+                            u_in, rc, out=u_vw, ao=ao, cd=out_dt, hd=hd
+                        )
+                        assert not isinstance(got, tuple)
+                        self._assert_bf16_reduce_by_split(
+                            got,
+                            ref,
+                            out_sp,
+                            src_idxs,
+                            is_direct_1hop=(in_dt == _BF16),
+                            ctx=f"{rc.name}/ao={ao}/in={in_dt}",
+                        )
+                    else:
+                        self._verify_reduce(
+                            u_in,
+                            rc,
+                            ref,
+                            out=u_vw,
+                            ao=ao,
+                            cd=out_dt,
+                            hd=hd,
+                            bw=False,
+                            tol=tol,
+                        )
                     for pg in pools:
                         self.assertTrue(
                             bool(torch.all(pg[:rank_off] == sentinel).item())
@@ -3285,17 +3345,36 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
                     pools[0].fill_(0.0)
                     mg0 = pools[0][rank_off : rank_off + out_tok]
                     mg0.copy_(inits[0])
-                    self._verify_reduce(
-                        inputs,
-                        rc,
-                        ref,
-                        out=[mg0, inits[1].clone()],
-                        ao=True,
-                        cd=out_dt,
-                        hd=hd,
-                        bw=False,
-                        tol=tol,
-                    )
+                    if tol is None:
+                        got_fb = self._run_reduce(
+                            inputs,
+                            rc,
+                            out=[mg0, inits[1].clone()],
+                            ao=True,
+                            cd=out_dt,
+                            hd=hd,
+                        )
+                        assert not isinstance(got_fb, tuple)
+                        self._assert_bf16_reduce_by_split(
+                            got_fb,
+                            ref,
+                            out_sp,
+                            src_idxs,
+                            is_direct_1hop=False,
+                            ctx=f"{rc.name}/mixed_fb/in={in_dt}",
+                        )
+                    else:
+                        self._verify_reduce(
+                            inputs,
+                            rc,
+                            ref,
+                            out=[mg0, inits[1].clone()],
+                            ao=True,
+                            cd=out_dt,
+                            hd=hd,
+                            bw=False,
+                            tol=tol,
+                        )
             del pools
             gr_buf.clear_symm_tensors()
 
@@ -3834,7 +3913,9 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
             )
             tb = in_tok and int(x[0].numel() * x.element_size()) or 512
             p_args = ([in_sp], [out_sp], [dst_idx], [src_idxs], [tb], [tb], [tb])
-            raw_plan = symm.compile_group_reduce_plan(0, 1, *p_args, 4, 4, False)
+            raw_plan = gr_buf.native_buffer.prepare_plan(
+                symm.compile_group_reduce_plan(0, 1, *p_args, 4, 4, False)
+            )
             p_o, p_l = [init_o.clone() for _ in range(4)], [
                 init_l.clone() for _ in range(4)
             ]
@@ -4147,46 +4228,26 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
         buf_b = grpcoll_buffer_mgr.get_symm_buffer(
             self.process_group, qo_name
         ).native_buffer
-        rp1, rp2 = self._compile_self_plan(True), self._compile_self_plan(True)
-        cp1, cp2 = self._compile_self_plan(False), self._compile_self_plan(False)
-        sr1, sr2 = buf_a.upload_plan_descriptors(rp1), buf_a.upload_plan_descriptors(
-            rp2
-        )
-        sc1, sc2 = buf_a.upload_plan_descriptors(cp1), buf_a.upload_plan_descriptors(
-            cp2
-        )
+        pr1 = buf_a.prepare_plan(self._compile_self_plan(True))
+        pc1 = buf_a.prepare_plan(self._compile_self_plan(False))
         epa, epb = buf_a.epoch, buf_b.epoch
 
         for pat, fn in (
             (
                 "SymmBuffer instance",
-                lambda: buf_b.group_reduce(
-                    inputs=[sx], plan=rp1, acc_reduce=False, pre_staged_descriptors=sr1
-                ),
+                lambda: buf_b.group_reduce(inputs=[sx], plan=pr1, acc_reduce=False),
             ),
             (
-                "plan_id",
-                lambda: buf_a.group_reduce(
-                    inputs=[sx], plan=rp1, acc_reduce=False, pre_staged_descriptors=sr2
-                ),
+                "TransferPlanKind::kReduce",
+                lambda: buf_a.group_reduce(inputs=[sx], plan=pc1, acc_reduce=False),
             ),
             (
                 "SymmBuffer instance",
-                lambda: buf_b.group_cast(
-                    inputs=[sx],
-                    plan=cp1,
-                    force_sm_send=True,
-                    pre_staged_descriptors=sc1,
-                ),
+                lambda: buf_b.group_cast(inputs=[sx], plan=pc1, force_sm_send=True),
             ),
             (
-                "plan_id",
-                lambda: buf_a.group_cast(
-                    inputs=[sx],
-                    plan=cp1,
-                    force_sm_send=True,
-                    pre_staged_descriptors=sc2,
-                ),
+                "TransferPlanKind::kCast",
+                lambda: buf_a.group_cast(inputs=[sx], plan=pr1, force_sm_send=True),
             ),
         ):
             self._expect_err(RuntimeError, pat, fn)
@@ -4359,9 +4420,8 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
         gr_buf = grpcoll_buffer_mgr.get_symm_buffer(
             self.process_group, GrpCollBufferName.GroupReduceDefault
         )
-        x1, p2 = self._full((2, 4, 32), 1.0, _FP32), self._compile_self_plan(
-            True, 2, 512
-        )
+        x1 = self._full((2, 4, 32), 1.0, _FP32)
+        p2 = gr_buf.native_buffer.prepare_plan(self._compile_self_plan(True, 2, 512))
         self._expect_err(
             TypeError,
             "defer_epilogue",
@@ -4734,10 +4794,10 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
         try:
             g1, g2 = ((4, 64),), ((4, 64), (4, 64))
             cases_a = (
-                (_BF16, _BF16, g2, 6e-2),
+                (_BF16, _BF16, g2, None),
                 (_FP16, _FP16, g1, 1e-2),
                 (_FP32, _FP32, g2, 1e-4),
-                (_FP32, _BF16, g2, 6e-2),
+                (_FP32, _BF16, g2, None),
             )
             self._run_direct_symm_slice_matrix(
                 gr_buf,
@@ -4956,8 +5016,8 @@ class TestSymmGroupReduceBase(_SymmCollectiveDistTestBase):
 
         try:
             cases_b = (
-                (_BF16, _BF16, mla, 6e-2),
-                (_FP32, _BF16, mla, 6e-2),
+                (_BF16, _BF16, mla, None),
+                (_FP32, _BF16, mla, None),
                 (_FP32, _FP32, mla, 1e-4),
             )
             self._run_direct_symm_slice_matrix(

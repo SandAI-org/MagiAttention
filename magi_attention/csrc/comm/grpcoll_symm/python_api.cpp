@@ -142,7 +142,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("lse_elem_bytes") = 0,
       py::arg("requires_dtype_cast") = false);
 
-  py::class_<PreStagedDescriptors>(m, "PreStagedDescriptors");
+  py::class_<PreparedPlan, std::shared_ptr<PreparedPlan>>(m, "PreparedPlan")
+      .def_property_readonly("plan", &PreparedPlan::plan, py::return_value_policy::reference_internal);
 
   py::class_<PooledCudaEvent, std::shared_ptr<PooledCudaEvent>>(m, "PooledCudaEvent")
       .def(
@@ -184,12 +185,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             self.mark_direct_output_pool_consumed(target_stream);
           },
           py::arg("stream") = py::none())
-      .def("upload_plan_descriptors", &SymmBuffer::upload_plan_descriptors, py::arg("plan"))
+      .def("prepare_plan", &SymmBuffer::prepare_plan, py::arg("plan"))
       .def(
           "group_cast",
           [](SymmBuffer& self,
              const std::vector<at::Tensor>& inputs,
-             const TransferPlan& plan,
+             const std::shared_ptr<PreparedPlan>& plan,
              const std::optional<std::vector<at::Tensor>>& outputs,
              const std::optional<at::Tensor>& input_lse,
              const std::optional<at::Tensor>& output_lse,
@@ -198,7 +199,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
              bool force_sm_send,
              std::optional<magi_attn_ext::KernelBarrier> kernel_barrier,
              int64_t debug_wait_timeout_ms,
-             const std::optional<PreStagedDescriptors>& pre_staged_descriptors,
              uintptr_t input_ready_event) {
             return self.group_cast(
                 inputs,
@@ -211,7 +211,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                 force_sm_send,
                 std::move(kernel_barrier),
                 debug_wait_timeout_ms,
-                pre_staged_descriptors,
                 reinterpret_cast<cudaEvent_t>(input_ready_event));
           },
           py::arg("inputs"),
@@ -224,7 +223,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
-          py::arg("pre_staged_descriptors") = py::none(),
           py::arg("input_ready_event") = 0)
       .def(
           "group_reduce",
@@ -241,7 +239,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("force_sm_send") = false,
           py::arg("kernel_barrier") = py::none(),
           py::arg("debug_wait_timeout_ms") = 0,
-          py::arg("pre_staged_descriptors") = py::none(),
           py::arg("deterministic") = false)
       .def(
           "release_slot",

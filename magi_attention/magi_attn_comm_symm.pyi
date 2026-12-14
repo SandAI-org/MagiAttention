@@ -23,7 +23,7 @@ from magi_attention.magi_attn_ext import KernelBarrier
 
 __all__: list[str] = [
     "PooledCudaEvent",
-    "PreStagedDescriptors",
+    "PreparedPlan",
     "SymmBuffer",
     "SymmContext",
     "TransferPlan",
@@ -63,8 +63,10 @@ class TransferPlan:
     @property
     def num_direct_chunk_tasks(self) -> int: ...
 
-class PreStagedDescriptors:
+class PreparedPlan:
     def __init__(self, _non_constructible: typing.NoReturn, /) -> None: ...
+    @property
+    def plan(self) -> TransferPlan: ...
 
 class PooledCudaEvent:
     def __init__(self, _non_constructible: typing.NoReturn, /) -> None: ...
@@ -114,11 +116,11 @@ class SymmBuffer:
     def ensure_capacity(self, min_slot_bytes: int) -> int: ...
     def ensure_direct_output_pool(self, min_bytes: int) -> torch.Tensor: ...
     def mark_direct_output_pool_consumed(self, stream: int | None = None) -> None: ...
-    def upload_plan_descriptors(self, plan: TransferPlan) -> PreStagedDescriptors: ...
+    def prepare_plan(self, plan: TransferPlan) -> PreparedPlan: ...
     def group_cast(
         self,
         inputs: collections.abc.Sequence[torch.Tensor],
-        plan: TransferPlan,
+        plan: PreparedPlan,
         outputs: collections.abc.Sequence[torch.Tensor] | None = None,
         input_lse: torch.Tensor | None = None,
         output_lse: torch.Tensor | None = None,
@@ -127,13 +129,12 @@ class SymmBuffer:
         force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         debug_wait_timeout_ms: int = 0,
-        pre_staged_descriptors: PreStagedDescriptors | None = None,
         input_ready_event: int = 0,
     ) -> tuple[list[torch.Tensor], torch.Tensor | None, int, int, PooledCudaEvent]: ...
     def group_reduce(
         self,
         inputs: collections.abc.Sequence[torch.Tensor],
-        plan: TransferPlan,
+        plan: PreparedPlan,
         outputs: collections.abc.Sequence[torch.Tensor] | None = None,
         reduce_op: str = "sum",
         acc_reduce: bool = True,
@@ -144,7 +145,6 @@ class SymmBuffer:
         force_sm_send: bool = False,
         kernel_barrier: KernelBarrier | None = None,
         debug_wait_timeout_ms: int = 0,
-        pre_staged_descriptors: PreStagedDescriptors | None = None,
         deterministic: bool = False,
     ) -> tuple[list[torch.Tensor], torch.Tensor | None, PooledCudaEvent]: ...
     def release_slot(

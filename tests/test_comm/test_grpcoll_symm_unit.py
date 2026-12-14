@@ -535,7 +535,17 @@ class TestGrpCollSymmUnit(TestCase):
         src_s = [[[s] for s in range(ws)] for _ in range(ws)]
 
         p_1g = _compile_reduce(ws, in_s, in_s, dst_i, src_s, 4096, c_tb=4096, o_tb=4096)
-        p_2g = _compile_reduce(
+        p_2g_same = _compile_reduce(
+            ws,
+            in_s,
+            in_s,
+            dst_i,
+            src_s,
+            [4096, 4096],
+            c_tb=[4096, 4096],
+            o_tb=[4096, 4096],
+        )
+        p_2g_cast = _compile_reduce(
             ws,
             in_s,
             in_s,
@@ -546,14 +556,19 @@ class TestGrpCollSymmUnit(TestCase):
             o_tb=[4096, 4096],
             req_cast=True,
         )
+        p_eq_width_cast = _compile_reduce(
+            ws, in_s, in_s, dst_i, src_s, 4096, c_tb=4096, o_tb=4096, req_cast=True
+        )
         p_lse = _compile_reduce(ws, in_s, in_s, dst_i, src_s, 4096, nh=8, eb=4)
         self.assertEqual(
             (
                 p_1g.num_direct_chunk_tasks,
-                p_2g.num_direct_chunk_tasks,
+                p_2g_same.num_direct_chunk_tasks,
+                p_2g_cast.num_direct_chunk_tasks,
+                p_eq_width_cast.num_direct_chunk_tasks,
                 p_lse.num_direct_chunk_tasks,
             ),
-            (8, 16, 0),
+            (8, 16, 0, 0, 0),
         )
 
         skew_in = [[] if r == 0 else [32] for r in range(ws)]
@@ -1635,7 +1650,7 @@ class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
 
         for cls in (
             magi_attn_comm_symm.TransferPlan,
-            magi_attn_comm_symm.PreStagedDescriptors,
+            magi_attn_comm_symm.PreparedPlan,
             magi_attn_comm_symm.PooledCudaEvent,
         ):
             with self.assertRaises(TypeError):

@@ -39,6 +39,7 @@ void launch_reduce_cast_send(
   using namespace kernel_launch_detail;
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_reduce_cast_send requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
+  SYMM_HOST_ASSERT(input_dtype != comm_dtype, "launch_reduce_cast_send requires input_dtype != comm_dtype");
 
   const uint32_t grid_x = num_tasks == 0 ? 1u : static_cast<uint32_t>(std::min<size_t>(num_tasks, static_cast<size_t>(max_ctas)));
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(ReduceCastTmaSmem) : 0;
@@ -48,11 +49,13 @@ void launch_reduce_cast_send(
     using SrcT = typename decltype(src_tag)::type;
     dispatch_symm_dtype(comm_dtype, "Unsupported comm_dtype in launch_reduce_cast_send", [&](auto comm_tag) {
       using CommT = typename decltype(comm_tag)::type;
-      if (dynamic_smem_bytes > 0) {
-        ensure_kernel_max_dynamic_smem<&reduce_cast_send_kernel<SrcT, CommT, kReduceCastSendThreads>, sizeof(ReduceCastTmaSmem)>("launch_reduce_cast_send");
+      if constexpr (!std::is_same_v<SrcT, CommT>) {
+        if (dynamic_smem_bytes > 0) {
+          ensure_kernel_max_dynamic_smem<&reduce_cast_send_kernel<SrcT, CommT, kReduceCastSendThreads>, sizeof(ReduceCastTmaSmem)>("launch_reduce_cast_send");
+        }
+        reduce_cast_send_kernel<SrcT, CommT, kReduceCastSendThreads>
+            <<<grid_x, kReduceCastSendThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
       }
-      reduce_cast_send_kernel<SrcT, CommT, kReduceCastSendThreads>
-          <<<grid_x, kReduceCastSendThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
     });
   });
   CUDA_KERNEL_LAUNCH_CHECK();
@@ -63,8 +66,7 @@ void launch_direct_reduce_send(
     const ChunkTask* d_tasks,
     size_t num_tasks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
-    SymmDType input_dtype,
-    SymmDType output_dtype,
+    SymmDType dtype,
     const DirectOutputPeerAddrs& out_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
@@ -75,29 +77,16 @@ void launch_direct_reduce_send(
 
   const ReduceSendInputPtrs dev_input_ptrs = make_reduce_send_input_ptrs(input_ptrs);
 
-  dispatch_symm_dtype(input_dtype, "Unsupported input_dtype in launch_direct_reduce_send", [&](auto src_tag) {
-    using SrcT = typename decltype(src_tag)::type;
-    dispatch_symm_dtype</*kAllowFloat64=*/false>(output_dtype, "launch_direct_reduce_send supports only bf16, fp16, and fp32 output_dtype", [&](auto out_tag) {
-      using OutT = typename decltype(out_tag)::type;
-      if constexpr (std::is_same_v<SrcT, OutT>) {
-        const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(DirectTmaAtomicSmem) : 0;
-        if (dynamic_smem_bytes > 0) {
-          ensure_kernel_max_dynamic_smem<&direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>, sizeof(DirectTmaAtomicSmem)>("launch_direct_reduce_send");
-        }
-        const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kDirectTmaAtomicWarps));
-        const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
-        direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>
-            <<<grid_x, kDirectTmaAtomicThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, out_peer_addrs, peer_ws_addrs, ctrl);
-      } else {
-        const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(ReduceCastTmaSmem) : 0;
-        if (dynamic_smem_bytes > 0) {
-          ensure_kernel_max_dynamic_smem<&direct_cast_atomic_send_kernel<SrcT, OutT, kReduceCastSendThreads>, sizeof(ReduceCastTmaSmem)>("launch_direct_reduce_send");
-        }
-        const uint32_t grid_x = num_tasks == 0 ? 1u : static_cast<uint32_t>(std::min<size_t>(num_tasks, static_cast<size_t>(max_ctas)));
-        direct_cast_atomic_send_kernel<SrcT, OutT, kReduceCastSendThreads>
-            <<<grid_x, kReduceCastSendThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, out_peer_addrs, peer_ws_addrs, ctrl);
-      }
-    });
+  dispatch_symm_dtype</*kAllowFloat64=*/false>(dtype, "launch_direct_reduce_send supports only bf16, fp16, and fp32 dtype", [&](auto out_tag) {
+    using OutT = typename decltype(out_tag)::type;
+    const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(DirectTmaAtomicSmem) : 0;
+    if (dynamic_smem_bytes > 0) {
+      ensure_kernel_max_dynamic_smem<&direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>, sizeof(DirectTmaAtomicSmem)>("launch_direct_reduce_send");
+    }
+    const size_t needed_ctas = num_tasks == 0 ? 1u : ceil_div(num_tasks, static_cast<size_t>(kDirectTmaAtomicWarps));
+    const uint32_t grid_x = static_cast<uint32_t>(std::min<size_t>(needed_ctas, static_cast<size_t>(max_ctas)));
+    direct_tma_atomic_send_kernel<OutT, kDirectTmaAtomicThreads>
+        <<<grid_x, kDirectTmaAtomicThreads, dynamic_smem_bytes, stream>>>(d_tasks, num_tasks, dev_input_ptrs, out_peer_addrs, peer_ws_addrs, ctrl);
   });
   CUDA_KERNEL_LAUNCH_CHECK();
 }

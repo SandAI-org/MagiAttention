@@ -67,28 +67,13 @@ struct alignas(16) ChunkTask {
 SYMM_STATIC_ASSERT(sizeof(ChunkTask) == 16 && alignof(ChunkTask) == 16, "ChunkTask must be 16 bytes and 16-byte aligned");
 SYMM_STATIC_ASSERT(std::is_standard_layout_v<ChunkTask>&& std::is_trivially_copyable_v<ChunkTask>, "ChunkTask must be standard-layout and trivially copyable");
 
-constexpr uint32_t kMaxReduceSrcEntryOffset = 0x0FFFFFFFu;
-
 // 16-byte owner reduction descriptor for one contiguous local output split,
-// ordered monotonically by sched_token_off in peer-arrival schedule order.
-// src_entry_packed packs 28-bit src_entry_off in [0:27] and 4-bit num_srcs in [28:31].
+// ordered monotonically by token_off in natural output token order.
 struct alignas(16) ReduceSplitDesc {
-  uint32_t sched_token_off;
-  uint32_t out_token_off;
+  uint32_t token_off;
   uint32_t num_tokens;
-  uint32_t src_entry_packed;
-
-  static __host__ __device__ __forceinline__ constexpr uint32_t pack_src_entry(uint32_t entry_off, uint32_t num_srcs) noexcept {
-    return (entry_off & kMaxReduceSrcEntryOffset) | (num_srcs << 28);
-  }
-
-  __host__ __device__ __forceinline__ constexpr uint32_t src_entry_off() const noexcept {
-    return src_entry_packed & kMaxReduceSrcEntryOffset;
-  }
-
-  __host__ __device__ __forceinline__ constexpr uint32_t num_srcs() const noexcept {
-    return src_entry_packed >> 28;
-  }
+  uint32_t src_entry_off;
+  uint32_t num_srcs;
 };
 
 SYMM_STATIC_ASSERT(sizeof(ReduceSplitDesc) == 16 && alignof(ReduceSplitDesc) == 16, "ReduceSplitDesc must be 16 bytes and 16-byte aligned");
@@ -96,26 +81,15 @@ SYMM_STATIC_ASSERT(
     std::is_standard_layout_v<ReduceSplitDesc>&& std::is_trivially_copyable_v<ReduceSplitDesc>,
     "ReduceSplitDesc must be standard-layout and trivially copyable");
 
-// 16-byte staged contribution entry within an owner reduction split.
+// 4-byte staged contribution entry within an owner reduction split.
 // Entries for each split are ordered in strictly ascending src_rank order for deterministic reduction.
-// staging_tok_off is the starting token index within each data group's staging region;
-// lse_staging_off4 is in 4-byte units from the owner slot base.
-struct alignas(16) ReduceSrcEntry {
+// staging_tok_off is the starting token index within each data group's staging region and within
+// the slot-base LSE region (slot offset 0).
+struct alignas(4) ReduceSrcEntry {
   uint32_t staging_tok_off;
-  uint32_t lse_staging_off4;
-  uint32_t src_rank;
-  uint32_t reserved;
-
-  __host__ __device__ __forceinline__ constexpr size_t group_byte_offset(uint32_t group_base_units, size_t comm_tb_bytes, size_t tok_in_split) const {
-    return static_cast<size_t>(group_base_units) * kDataUnitBytes + (static_cast<size_t>(staging_tok_off) + tok_in_split) * comm_tb_bytes;
-  }
-
-  __host__ __device__ __forceinline__ constexpr size_t lse_byte_offset() const {
-    return static_cast<size_t>(lse_staging_off4) * kLseUnitBytes;
-  }
 };
 
-SYMM_STATIC_ASSERT(sizeof(ReduceSrcEntry) == 16 && alignof(ReduceSrcEntry) == 16, "ReduceSrcEntry must be 16 bytes and 16-byte aligned");
+SYMM_STATIC_ASSERT(sizeof(ReduceSrcEntry) == 4 && alignof(ReduceSrcEntry) == 4, "ReduceSrcEntry must be 4 bytes and 4-byte aligned");
 SYMM_STATIC_ASSERT(
     std::is_standard_layout_v<ReduceSrcEntry>&& std::is_trivially_copyable_v<ReduceSrcEntry>,
     "ReduceSrcEntry must be standard-layout and trivially copyable");
@@ -159,31 +133,17 @@ enum class MultimemSplitMode : uint32_t {
   kZeroSource = 2u,
 };
 
-// 30-bit token index span (up to 1 Gi - 1 tokens within the multimem or unicast sub-region).
-constexpr uint32_t kMaxMultimemStagingTokens = 0x3FFFFFFFu;
-
-// 16-byte owner reduction descriptor for NVSwitch multimem single-hop sum reduction.
-// staging_tok_and_mode packs 30-bit staging token offset in [0:29] and 2-bit MultimemSplitMode in [30:31]:
+// 16-byte owner reduction descriptor for NVSwitch multimem single-hop sum reduction,
+// ordered monotonically by token_off in natural output token order.
+// mode selects per-split reduction source:
 // - kMultimem   (0): 128-bit multimem.ld_reduce.global.add from mc_slot_base + mm_base_units[g] * 16 + staging_tok_off * comm_tb[g]
 // - kUnicast    (1): 128-bit ld.global.cs.v4.u32 from local_slot_base + uni_base_units[g] * 16 + staging_tok_off * comm_tb[g]
 // - kZeroSource (2): 0-source uncovered split (writes 0 when !acc_reduce, skipped when acc_reduce)
 struct alignas(16) MultimemReduceSplitDesc {
-  uint32_t sched_token_off;
-  uint32_t out_token_off;
+  uint32_t token_off;
   uint32_t num_tokens;
-  uint32_t staging_tok_and_mode;
-
-  static __host__ __device__ __forceinline__ constexpr uint32_t pack_tok_and_mode(uint32_t staging_tok_off, MultimemSplitMode mode) noexcept {
-    return (staging_tok_off & kMaxMultimemStagingTokens) | (static_cast<uint32_t>(mode) << 30);
-  }
-
-  __host__ __device__ __forceinline__ constexpr uint32_t staging_tok_off() const noexcept {
-    return staging_tok_and_mode & kMaxMultimemStagingTokens;
-  }
-
-  __host__ __device__ __forceinline__ constexpr MultimemSplitMode mode() const noexcept {
-    return static_cast<MultimemSplitMode>(staging_tok_and_mode >> 30);
-  }
+  uint32_t staging_tok_off;
+  MultimemSplitMode mode;
 };
 
 SYMM_STATIC_ASSERT(sizeof(MultimemReduceSplitDesc) == 16 && alignof(MultimemReduceSplitDesc) == 16, "MultimemReduceSplitDesc must be 16 bytes and 16-byte aligned");

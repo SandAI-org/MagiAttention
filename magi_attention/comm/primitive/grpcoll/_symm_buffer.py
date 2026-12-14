@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     import magi_attention.magi_attn_comm_symm as symm
     from magi_attention.magi_attn_ext import KernelBarrier
 
-_PlanEntry: TypeAlias = "tuple[symm.TransferPlan, symm.PreStagedDescriptors]"
+_PlanEntry: TypeAlias = "symm.PreparedPlan"
 _PlanSubCache: TypeAlias = "dict[tuple[Any, ...], _PlanEntry]"
 
 _SYMM_EXT_MODULE_NAME = "magi_attention.magi_attn_comm_symm"
@@ -52,7 +52,7 @@ class SymmCommExtension(Protocol):
     kDataUnitBytes: int
     kMaxDebugWaitTimeoutMs: int
     TransferPlan: type[symm.TransferPlan]
-    PreStagedDescriptors: type[symm.PreStagedDescriptors]
+    PreparedPlan: type[symm.PreparedPlan]
     PooledCudaEvent: type[symm.PooledCudaEvent]
     SymmContext: type[symm.SymmContext]
     SymmBuffer: type[symm.SymmBuffer]
@@ -412,15 +412,15 @@ class SymmGrpCollBuffer:
         )
         return sub_cache
 
-    def _upload_and_cache_plan(
+    def _prepare_and_cache_plan(
         self,
         sub_cache: _PlanSubCache,
         sub_key: tuple[Any, ...],
         plan: symm.TransferPlan,
     ) -> _PlanEntry:
-        entry = (plan, self._buffer.upload_plan_descriptors(plan))
-        sub_cache[sub_key] = entry
-        return entry
+        prepared = self._buffer.prepare_plan(plan)
+        sub_cache[sub_key] = prepared
+        return prepared
 
     def _get_or_compile_cast_plan(
         self,
@@ -451,7 +451,7 @@ class SymmGrpCollBuffer:
             num_heads=num_heads,
             lse_elem_bytes=lse_elem_bytes,
         )
-        return self._upload_and_cache_plan(sub_cache, sub_key, plan)
+        return self._prepare_and_cache_plan(sub_cache, sub_key, plan)
 
     def _get_or_compile_reduce_plan(
         self,
@@ -496,7 +496,7 @@ class SymmGrpCollBuffer:
             lse_elem_bytes=lse_elem_bytes,
             requires_dtype_cast=requires_dtype_cast,
         )
-        return self._upload_and_cache_plan(sub_cache, sub_key, plan)
+        return self._prepare_and_cache_plan(sub_cache, sub_key, plan)
 
     def _compute_input_tb(self, inputs: list[torch.Tensor]) -> tuple[int, ...]:
         num_inputs = len(inputs)
@@ -595,7 +595,7 @@ class SymmGrpCollBuffer:
             eff_input_lse,
             eff_output_lse,
         ) = _extract_lse_plan_meta(cast_lse, input_lse, output_lse, "cast_lse=True")
-        plan, pre_staged_descs = self._get_or_compile_cast_plan(
+        prepared_plan = self._get_or_compile_cast_plan(
             handle=handle,
             input_tb=input_tb,
             num_heads=num_heads,
@@ -604,7 +604,7 @@ class SymmGrpCollBuffer:
 
         recv_outputs, recv_lse, slot_idx, epoch_val, done_ev = self._buffer.group_cast(
             inputs=inputs,
-            plan=plan,
+            plan=prepared_plan,
             outputs=outputs,
             input_lse=eff_input_lse,
             output_lse=eff_output_lse,
@@ -613,7 +613,6 @@ class SymmGrpCollBuffer:
             force_sm_send=force_sm_send,
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=env.comm.grpcoll_symm_debug_wait_timeout_ms(),
-            pre_staged_descriptors=pre_staged_descs,
             input_ready_event=input_ready_event_ptr,
         )
         work_obj, post_fn = _wrap_symm_completion(
@@ -690,7 +689,7 @@ class SymmGrpCollBuffer:
             eff_input_lse,
             eff_output_lse,
         ) = _extract_lse_plan_meta(is_lse, input_lse, output_lse, "reduce_op='lse'")
-        plan, pre_staged_descs = self._get_or_compile_reduce_plan(
+        prepared_plan = self._get_or_compile_reduce_plan(
             handle=handle,
             input_tb=input_tb,
             comm_tb=comm_tb,
@@ -707,7 +706,7 @@ class SymmGrpCollBuffer:
 
         reduced_outputs, reduced_lse, done_ev = self._buffer.group_reduce(
             inputs=inputs,
-            plan=plan,
+            plan=prepared_plan,
             outputs=outputs,
             reduce_op=reduce_op,
             acc_reduce=acc_reduce,
@@ -718,7 +717,6 @@ class SymmGrpCollBuffer:
             force_sm_send=force_sm_send,
             kernel_barrier=kernel_barrier,
             debug_wait_timeout_ms=env.comm.grpcoll_symm_debug_wait_timeout_ms(),
-            pre_staged_descriptors=pre_staged_descs,
             deterministic=eff_deterministic,
         )
         work_obj, post_fn = _wrap_symm_completion(

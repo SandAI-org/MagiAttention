@@ -125,8 +125,6 @@ constexpr int kDefaultReduceOwnerMaxCtas = 24;
 constexpr int kDefaultReduceMultimemMaxCtas = 8;
 constexpr int kSyncMultimemStageMaxCtas = 32;
 constexpr int kDefaultDirectReduceSendMaxCtas = 8;
-constexpr int kDefaultDirectCastReduceSendMaxCtas = 16;
-constexpr int kSyncDirectReduceSendMaxCtas = 32;
 
 void launch_publish_release(cudaStream_t stream, const LsaPeerAddrs& peer_ws_addrs, int buf_idx, int slot_idx, int self_rank, int world_size, uint64_t epoch_val);
 
@@ -159,8 +157,7 @@ void launch_direct_reduce_send(
     const ChunkTask* d_tasks,
     size_t num_tasks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
-    SymmDType input_dtype,
-    SymmDType output_dtype,
+    SymmDType dtype,
     const DirectOutputPeerAddrs& out_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
