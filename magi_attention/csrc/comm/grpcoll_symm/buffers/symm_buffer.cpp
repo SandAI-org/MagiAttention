@@ -493,7 +493,17 @@ void SymmBuffer::emit_reduce_data_ready_wait(cudaStream_t s, int slot_idx, const
   const size_t wait_count =
       collect_peer_signals(plan.peers.wait_mask, wait_addrs, wait_peers, [&](int peer) { return local_ws->data_ready_epoch_ptr(buf_idx_, slot_idx, peer); });
   launch_signal_wait_gate(
-      s, wait_addrs, wait_peers, static_cast<int>(wait_count), plan.rank, buf_idx_, slot_idx, phase_name, st.epoch, static_cast<uint64_t>(st.debug_wait_timeout_ms));
+      s,
+      wait_addrs,
+      wait_peers,
+      static_cast<int>(wait_count),
+      plan.rank,
+      buf_idx_,
+      slot_idx,
+      phase_name,
+      st.epoch,
+      static_cast<uint64_t>(st.debug_wait_timeout_ms),
+      st.wait_kernel);
 }
 
 void SymmBuffer::run_reduce_epilogue(cudaStream_t s, int slot_idx, const DeferredReduceState& st, int ctas) {
@@ -539,7 +549,8 @@ void SymmBuffer::run_reduce_epilogue(cudaStream_t s, int slot_idx, const Deferre
       plan.rank,
       ws,
       st.epoch,
-      ctas);
+      ctas,
+      st.reduce_kernel);
   last_reduce_epilogue_event_.record(s);
   if (ws > 1) {
     slot.ev_release.record(s);
@@ -745,7 +756,18 @@ void SymmBuffer::emit_wait_epoch(cudaStream_t s, PeerMask mask, const SlotStepCt
     for (size_t i = 0; i < count; ++i) {
       addrs_const[i] = addrs[i];
     }
-    launch_debug_wait(s, addrs_const, peers, static_cast<int>(count), step.plan.rank, buf_idx_, step.slot_idx, phase, target, static_cast<uint64_t>(step.timeout_ms));
+    launch_debug_wait(
+        s,
+        addrs_const,
+        peers,
+        static_cast<int>(count),
+        step.plan.rank,
+        buf_idx_,
+        step.slot_idx,
+        phase,
+        target,
+        static_cast<uint64_t>(step.timeout_ms),
+        step.debug_wait_kernel);
   }
   stream_wait_value64_batch(reinterpret_cast<CUstream>(s), addrs, count, target);
 }
@@ -858,9 +880,9 @@ void SymmBuffer::emit_send(
   const ChunkTask* d_tasks = prepared->chunk_tasks();
   const size_t n_tasks = plan.chunk_tasks.size();
   if (send_backend == SendBackend::kTma) {
-    launch_cast_tma_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, slot_addrs, peer_ws_addrs_, ctrl);
+    launch_cast_tma_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, slot_addrs, peer_ws_addrs_, ctrl, step.send_kernel);
   } else {
-    launch_reduce_cast_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, in_dt, comm_dt, slot_addrs, peer_ws_addrs_, ctrl);
+    launch_reduce_cast_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, in_dt, comm_dt, slot_addrs, peer_ws_addrs_, ctrl, step.send_kernel);
   }
 }
 
@@ -959,7 +981,15 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   validate_kernel_barrier(kernel_barrier, dev_id);
 
-  // Phase B: Slot selection, pre-commit stream/event reservation, epoch commit.
+  // Phase B: Pre-resolve JIT kernels before touching epoch_, slots, or stream state so
+  // compilation failures never advance epoch_ or leave peers waiting on missing signals.
+  const SendBackend send_backend = plan.can_use_ce ? SendBackend::kCopyEngine : SendBackend::kTma;
+  const uint64_t next_epoch = epoch_ + 1;
+  const bool ce_needs_debug_wait = (send_backend == SendBackend::kCopyEngine) && (debug_wait_timeout_ms > 0) &&
+      (((next_epoch > static_cast<uint64_t>(num_slots_)) && (plan.peers.notify_mask != 0u)) || (plan.peers.wait_mask != 0u));
+  SharedKernel send_kernel = (send_backend == SendBackend::kTma) ? resolve_cast_tma_send_kernel() : nullptr;
+  SharedKernel debug_wait_kernel = ce_needs_debug_wait ? resolve_debug_wait_kernel() : nullptr;
+
   const int s = prepare_next_slot();
   const size_t s_idx = static_cast<size_t>(s);
   ensure_capacity(plan.max_slot_bytes);
@@ -968,7 +998,6 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   at::cuda::CUDAStream exec_cuda_stream = ctx_->comm_stream(buf_idx_);
   cudaStream_t raw_exec_stream = exec_cuda_stream.stream();
-  const SendBackend send_backend = plan.can_use_ce ? SendBackend::kCopyEngine : SendBackend::kTma;
 
   if (send_backend != SendBackend::kCopyEngine) {
     prepared_plan->ensure_ready_on_stream(exec_cuda_stream);
@@ -994,7 +1023,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
   const uint64_t e = ++epoch_;
-  const SlotStepCtx step{s, e, plan, debug_wait_timeout_ms, kernel_barrier};
+  const SlotStepCtx step{s, e, plan, debug_wait_timeout_ms, kernel_barrier, std::move(send_kernel), std::move(debug_wait_kernel)};
   SlotState& slot = slots_[s_idx];
 
   // Phase C: Input stream fence & CUDACachingAllocator record_stream lifetimes.
@@ -1132,12 +1161,32 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
 
   validate_kernel_barrier(kernel_barrier, dev_id);
 
-  // Phase B: Slot check, protocol selection, pre-commit stream/output/event reservation, epoch commit.
+  // Phase B: Pre-resolve both send and deferred-epilogue JIT kernels before touching
+  // epoch_, slots, or stream state so compilation failures never advance epoch_ or
+  // strand peers waiting on unpublished released_from signals.
+  SYMM_HOST_ASSERT(!plan.reduce_splits.empty() || (plan.peers.wait_mask == 0u && !plan.has_self_source), "Empty reduce_splits cannot have active incoming sources");
+  const SendBackend send_backend = select_reduce_send_backend(plan, in_sc == eff_comm_sc);
+  const SymmDType in_dt = to_symm_dtype(in_sc), comm_dt = to_symm_dtype(eff_comm_sc), out_dt = to_symm_dtype(eff_out_sc);
+  const uint64_t next_epoch = epoch_ + 1;
+  const bool ce_needs_phase_d_debug =
+      (send_backend == SendBackend::kCopyEngine) && (debug_wait_timeout_ms > 0) && (next_epoch > static_cast<uint64_t>(num_slots_)) && (plan.peers.notify_mask != 0u);
+  const bool epilogue_needs_wait = (plan.peers.wait_mask != 0u);
+  const bool epilogue_needs_reduce = (plan.out_num_tokens > 0 && !plan.reduce_splits.empty());
+
+  SharedKernel send_kernel;
+  if (send_backend == SendBackend::kTma) {
+    send_kernel = resolve_cast_tma_send_kernel();
+  } else if (send_backend == SendBackend::kTmaCast) {
+    send_kernel = resolve_reduce_cast_send_kernel(in_dt, comm_dt);
+  }
+  SharedKernel debug_wait_kernel = (ce_needs_phase_d_debug || (epilogue_needs_wait && debug_wait_timeout_ms > 0)) ? resolve_debug_wait_kernel() : nullptr;
+  SharedKernel epilogue_wait_kernel = epilogue_needs_wait ? (debug_wait_timeout_ms > 0 ? debug_wait_kernel : resolve_signal_wait_gate_kernel()) : nullptr;
+  SharedKernel epilogue_reduce_kernel =
+      epilogue_needs_reduce ? resolve_reduce_owner_kernel(out_dt, comm_dt, lse_symm_dtype, symm_op, num_groups, acc_reduce, deterministic) : nullptr;
+
   const int s = prepare_next_slot();
   const size_t s_idx = static_cast<size_t>(s);
-  SYMM_HOST_ASSERT(!plan.reduce_splits.empty() || (plan.peers.wait_mask == 0u && !plan.has_self_source), "Empty reduce_splits cannot have active incoming sources");
 
-  const SendBackend send_backend = select_reduce_send_backend(plan, in_sc == eff_comm_sc);
   ensure_capacity(plan.max_slot_bytes);
   const size_t slot_byte_base = s_idx * slot_stride_bytes_;
   uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
@@ -1154,7 +1203,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
 
   auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
   const uint64_t e = ++epoch_;
-  const SlotStepCtx step{s, e, plan, debug_wait_timeout_ms, kernel_barrier};
+  const SlotStepCtx step{s, e, plan, debug_wait_timeout_ms, kernel_barrier, std::move(send_kernel), std::move(debug_wait_kernel)};
   SlotState& slot = slots_[s_idx];
 
   // Phase C: Input/output stream fences and allocator lifetime registrations.
@@ -1166,7 +1215,6 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   }
 
   // Phase D & E: Slot credit wait, first-hop send dispatch, and deferred epilogue state setup.
-  const SymmDType in_dt = to_symm_dtype(in_sc), comm_dt = to_symm_dtype(eff_comm_sc), out_dt = to_symm_dtype(eff_out_sc);
   const DataConstPtrs in_ptrs = extract_const_data_ptrs(inputs);
   const void* in_lse_ptr = is_lse ? input_lse->data_ptr() : nullptr;
   emit_send(send_cuda_stream, step, send_backend, prepared_plan, slot_byte_base, in_ptrs, in_lse_ptr, in_dt, comm_dt);
@@ -1188,7 +1236,9 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
       {},
       std::move(result_outputs),
       std::move(result_output_lse),
-      prepared_plan};
+      prepared_plan,
+      std::move(epilogue_wait_kernel),
+      std::move(epilogue_reduce_kernel)};
 
   // Phase F-I: Defer full-SM epilogue to wait() on the consumer stream.
   return commit_deferred(s, std::move(deferred), std::move(done_ev));

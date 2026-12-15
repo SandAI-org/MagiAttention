@@ -27,14 +27,14 @@ namespace magi_attn_comm::grpcoll_symm {
 namespace {
 
 template <typename FnT>
-FnT resolve_driver_entry_point(const char* base_symbol) {
+FnT resolve_driver_entry_point(const char* base_symbol, unsigned int cuda_version = 12000) {
   void* fn_ptr = nullptr;
   cudaDriverEntryPointQueryResult query_status = cudaDriverEntryPointSymbolNotFound;
-  CUDA_RUNTIME_CHECK(cudaGetDriverEntryPointByVersion(base_symbol, &fn_ptr, 12000, cudaEnableDefault, &query_status));
+  CUDA_RUNTIME_CHECK(cudaGetDriverEntryPointByVersion(base_symbol, &fn_ptr, cuda_version, cudaEnableDefault, &query_status));
   SYMM_HOST_ASSERT(
       query_status == cudaDriverEntryPointSuccess && fn_ptr != nullptr,
-      std::string("Failed to resolve CUDA driver entry point '") + base_symbol + "' at version 12000 (query_status=" + std::to_string(static_cast<int>(query_status)) +
-          ")");
+      std::string("Failed to resolve CUDA driver entry point '") + base_symbol + "' at version " + std::to_string(cuda_version) +
+          " (query_status=" + std::to_string(static_cast<int>(query_status)) + ")");
   return reinterpret_cast<FnT>(fn_ptr);
 }
 
@@ -45,9 +45,16 @@ CudaDriverApi::CudaDriverApi() {
   CUDA_RUNTIME_CHECK(cudaGetDeviceCount(&device_count));
   SYMM_HOST_ASSERT(device_count > 0, "grpcoll_symm requires at least one visible CUDA device");
 
-  cu_stream_batch_mem_op = resolve_driver_entry_point<CuStreamBatchMemOpFn>("cuStreamBatchMemOp");
-  cu_device_get = resolve_driver_entry_point<CuDeviceGetFn>("cuDeviceGet");
-  cu_device_get_attribute = resolve_driver_entry_point<CuDeviceGetAttributeFn>("cuDeviceGetAttribute");
+  cu_stream_batch_mem_op = resolve_driver_entry_point<CuStreamBatchMemOpFn>("cuStreamBatchMemOp", 12000);
+  cu_device_get = resolve_driver_entry_point<CuDeviceGetFn>("cuDeviceGet", 12000);
+  cu_device_get_attribute = resolve_driver_entry_point<CuDeviceGetAttributeFn>("cuDeviceGetAttribute", 12000);
+  cu_library_load_from_file = resolve_driver_entry_point<CuLibraryLoadFromFileFn>("cuLibraryLoadFromFile", 12000);
+  cu_library_unload = resolve_driver_entry_point<CuLibraryUnloadFn>("cuLibraryUnload", 12000);
+  cu_library_get_kernel_count = resolve_driver_entry_point<CuLibraryGetKernelCountFn>("cuLibraryGetKernelCount", 12040);
+  cu_library_enumerate_kernels = resolve_driver_entry_point<CuLibraryEnumerateKernelsFn>("cuLibraryEnumerateKernels", 12040);
+  cu_kernel_get_function = resolve_driver_entry_point<CuKernelGetFunctionFn>("cuKernelGetFunction", 12000);
+  cu_func_set_attribute = resolve_driver_entry_point<CuFuncSetAttributeFn>("cuFuncSetAttribute", 12000);
+  cu_launch_kernel_ex = resolve_driver_entry_point<CuLaunchKernelExFn>("cuLaunchKernelEx", 12000);
 }
 
 const CudaDriverApi& CudaDriverApi::instance() {
@@ -62,6 +69,12 @@ int get_cuda_device_attribute(int device_ordinal, CUdevice_attribute attrib) {
   int value = 0;
   CUDA_DRIVER_CHECK(api.cu_device_get_attribute(&value, attrib, dev));
   return value;
+}
+
+std::pair<int, int> get_cuda_compute_capability(int device_ordinal) {
+  const int major = get_cuda_device_attribute(device_ordinal, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+  const int minor = get_cuda_device_attribute(device_ordinal, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+  return {major, minor};
 }
 
 bool can_use_64_bit_stream_mem_ops(int device_ordinal) {

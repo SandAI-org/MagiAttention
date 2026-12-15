@@ -746,7 +746,7 @@ def build_magi_attn_comm_symm_module(
     common_dir: Path,
     extensions_dir: Path,
 ) -> Extension | None:
-    """Construct the non-RDC AOT CUDA extension for ``magi_attn_comm_symm``."""
+    """Construct the pure-C++ host extension for ``magi_attn_comm_symm`` (kernels are cubin-JIT compiled at runtime)."""
     raw_torch_nccl_ver, torch_nccl_version_code = get_torch_nccl_version()
     if torch_nccl_version_code < MAGI_ATTN_COMM_SYMM_MIN_NCCL_VERSION_CODE:
         print(
@@ -758,7 +758,6 @@ def build_magi_attn_comm_symm_module(
         )
         return None
 
-    capabilities = resolve_build_capabilities()
     (
         extra_nccl_include_dir,
         extra_nccl_lib_dir,
@@ -767,20 +766,16 @@ def build_magi_attn_comm_symm_module(
 
     if is_in_info_stage() or is_in_wheel_stage():
         print(
-            f"Building magi_attn_comm_symm for compute capabilities: {capabilities}, "
+            f"Building magi_attn_comm_symm (runtime cubin JIT), "
             f"NCCL version code: {torch_nccl_version_code}"
         )
 
     grpcoll_symm_dir_abs = csrc_dir / "comm" / "grpcoll_symm"
     sources = sorted(
-        str(path.relative_to(repo_dir))
-        for pattern in ("*.cpp", "*.cu")
-        for path in grpcoll_symm_dir_abs.rglob(pattern)
+        str(path.relative_to(repo_dir)) for path in grpcoll_symm_dir_abs.rglob("*.cpp")
     )
     if not sources:
-        raise RuntimeError(
-            f"No C++/CUDA source files found under {grpcoll_symm_dir_abs}."
-        )
+        raise RuntimeError(f"No C++ source files found under {grpcoll_symm_dir_abs}.")
 
     include_dirs: list[str | Path] = []
     if extra_nccl_include_dir is not None:
@@ -795,11 +790,6 @@ def build_magi_attn_comm_symm_module(
         ]
     )
 
-    common_defines = [
-        f"-DMAGI_SYMM_TORCH_NCCL_VERSION_CODE={torch_nccl_version_code}",
-        "-DDISABLE_NVSHMEM",
-    ]
-
     cxx_flags = [
         "-O3",
         "-std=c++20",
@@ -808,18 +798,8 @@ def build_magi_attn_comm_symm_module(
         "-Wno-sign-compare",
         "-Wno-reorder",
         "-Wno-attributes",
-        *common_defines,
-    ]
-
-    # Non-RDC and IEEE-754 compliant (no -rdc=true and no -use_fast_math).
-    nvcc_flags = [
-        "-O3",
-        "-Xptxas",
-        "-v",
-        "-std=c++20",
-        "-lineinfo",
-        *common_defines,
-        *get_gencode_flags(capabilities),
+        f"-DMAGI_SYMM_TORCH_NCCL_VERSION_CODE={torch_nccl_version_code}",
+        "-DDISABLE_NVSHMEM",
     ]
 
     library_dirs: list[str] = []
@@ -853,7 +833,6 @@ def build_magi_attn_comm_symm_module(
         sources=sources,
         extra_compile_args={
             "cxx": cxx_flags,
-            "nvcc": nvcc_flags,
         },
         extra_link_args=extra_link_args,
     )

@@ -60,24 +60,42 @@ struct alignas(128) ReduceOwnerLseSmem {
   alignas(128) OutT stage_buf[kWarpsPerBlock][2][kColsPerPass];
 };
 
+constexpr size_t kReduceOwnerLseColsPerPass = static_cast<size_t>(kWarpSize * 4);
+
+__host__ __device__ __forceinline__ constexpr size_t reduce_owner_lse_smem_bytes(size_t out_elem_bytes) noexcept {
+  return static_cast<size_t>(kReduceOwnerWarpsPerBlock) * 2 * kReduceOwnerLseColsPerPass * out_elem_bytes;
+}
+
+__host__ __device__ __forceinline__ constexpr int reduce_owner_vec_elems_for_bytes(size_t out_elem_bytes, size_t comm_elem_bytes) noexcept {
+  const size_t min_elem_bytes = out_elem_bytes < comm_elem_bytes ? out_elem_bytes : comm_elem_bytes;
+  return static_cast<int>(kDataUnitBytes / min_elem_bytes);
+}
+
+__host__ __device__ __forceinline__ constexpr int reduce_owner_unroll_for_bytes(size_t out_elem_bytes, size_t comm_elem_bytes) noexcept {
+  const int vec = reduce_owner_vec_elems_for_bytes(out_elem_bytes, comm_elem_bytes);
+  const size_t out_vec_bytes = out_elem_bytes * static_cast<size_t>(vec);
+  const size_t comm_vec_bytes = comm_elem_bytes * static_cast<size_t>(vec);
+  const size_t max_vec_bytes = out_vec_bytes > comm_vec_bytes ? out_vec_bytes : comm_vec_bytes;
+  return static_cast<int>(kReduceOwnerMaxLaneVecBytes / max_vec_bytes);
+}
+
+__host__ __device__ __forceinline__ constexpr size_t reduce_owner_warp_tile_vecs_for_bytes(size_t out_elem_bytes, size_t comm_elem_bytes) noexcept {
+  return static_cast<size_t>(kWarpSize * reduce_owner_unroll_for_bytes(out_elem_bytes, comm_elem_bytes));
+}
+
 template <typename OutT, typename CommT>
 __host__ __device__ __forceinline__ constexpr int reduce_owner_vec_elems() noexcept {
-  constexpr size_t kMinElemBytes = sizeof(OutT) < sizeof(CommT) ? sizeof(OutT) : sizeof(CommT);
-  return static_cast<int>(kDataUnitBytes / kMinElemBytes);
+  return reduce_owner_vec_elems_for_bytes(sizeof(OutT), sizeof(CommT));
 }
 
 template <typename OutT, typename CommT>
 __host__ __device__ __forceinline__ constexpr int reduce_owner_unroll() noexcept {
-  constexpr int kVec = reduce_owner_vec_elems<OutT, CommT>();
-  constexpr size_t kOutVecBytes = sizeof(OutT) * static_cast<size_t>(kVec);
-  constexpr size_t kCommVecBytes = sizeof(CommT) * static_cast<size_t>(kVec);
-  constexpr size_t kMaxVecBytes = kOutVecBytes > kCommVecBytes ? kOutVecBytes : kCommVecBytes;
-  return static_cast<int>(kReduceOwnerMaxLaneVecBytes / kMaxVecBytes);
+  return reduce_owner_unroll_for_bytes(sizeof(OutT), sizeof(CommT));
 }
 
 template <typename OutT, typename CommT>
 __host__ __device__ __forceinline__ constexpr size_t reduce_owner_warp_tile_vecs() noexcept {
-  return static_cast<size_t>(kWarpSize * reduce_owner_unroll<OutT, CommT>());
+  return reduce_owner_warp_tile_vecs_for_bytes(sizeof(OutT), sizeof(CommT));
 }
 
 struct alignas(8) ReduceOutputPtrs {
@@ -167,7 +185,7 @@ __device__ __forceinline__ size_t find_reduce_split_idx(const ReduceSplitDesc* _
   return lo;
 }
 
-template <typename OutT, typename CommT, bool kUseBulkAtomicAdd, int kBlockThreads = kReduceOwnerThreads>
+template <typename OutT, typename CommT, bool kUseBulkAtomicAdd, int kNumGroups, bool kIsAvg, bool kAccReduce, int kBlockThreads = kReduceOwnerThreads>
 __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
@@ -177,15 +195,14 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     uint32_t* __restrict__ reduce_cta_done_counter,
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
     const __grid_constant__ ReduceOwnerGroupHints hints,
-    int num_groups,
     size_t out_num_tokens,
-    bool is_avg,
-    bool acc_reduce,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
     uint64_t epoch) {
+  SYMM_STATIC_ASSERT(kNumGroups >= 1 && kNumGroups <= kMaxDataGroups, "kNumGroups must be in [1, kMaxDataGroups]");
+  SYMM_STATIC_ASSERT(!kUseBulkAtomicAdd || (kAccReduce && !kIsAvg), "kUseBulkAtomicAdd requires kAccReduce && !kIsAvg");
   SYMM_STATIC_ASSERT(
       !kUseBulkAtomicAdd || std::is_same_v<OutT, float> || std::is_same_v<OutT, __nv_bfloat16> || std::is_same_v<OutT, __half>,
       "kUseBulkAtomicAdd requires OutT in {float, __nv_bfloat16, __half}");
@@ -219,7 +236,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     __syncwarp();
   }
 
-  const size_t group_tiles_per_token = hints.tile_prefix[num_groups];
+  const size_t group_tiles_per_token = hints.tile_prefix[kNumGroups];
   const size_t total_tiles = out_num_tokens * group_tiles_per_token;
   const size_t num_cta_tiles = ceil_div(total_tiles, static_cast<size_t>(kWarpsPerBlock));
   const bool use_u32_div = (total_tiles <= static_cast<size_t>(std::numeric_limits<uint32_t>::max()));
@@ -250,10 +267,14 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
       rem = tile_idx - out_tok_sz * group_tiles_per_token;
     }
     int g = 0;
-    if (num_groups > 1 && rem >= hints.tile_prefix[1]) {
-      g = (num_groups > 2 && rem >= hints.tile_prefix[2]) ? 2 : 1;
+    if constexpr (kNumGroups == 2) {
+      g = (rem >= hints.tile_prefix[1]) ? 1 : 0;
+    } else if constexpr (kNumGroups == 3) {
+      if (rem >= hints.tile_prefix[1]) {
+        g = (rem >= hints.tile_prefix[2]) ? 2 : 1;
+      }
     }
-    const size_t tile_in_tok = rem - hints.tile_prefix[g];
+    const size_t tile_in_tok = (kNumGroups == 1) ? rem : (rem - hints.tile_prefix[g]);
     const size_t elems_per_token = hints.elems_per_token[g];
     const size_t vecs_per_token = hints.vecs_per_token[g];
 
@@ -272,8 +293,10 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         sp.token_off + sp.num_tokens);
 
     const uint32_t num_srcs = sp.num_srcs;
-    if (acc_reduce && num_srcs == 0) {
-      continue;
+    if constexpr (kAccReduce) {
+      if (num_srcs == 0) {
+        continue;
+      }
     }
 
     const size_t tok_in_split = static_cast<size_t>(out_tok - sp.token_off);
@@ -323,12 +346,10 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
     AccT acc[kUnroll][kVec];
     if (full_tile) {
       AlignedVec<OutT, kVec> old_vec[kUnroll];
-      if constexpr (!kUseBulkAtomicAdd) {
-        if (acc_reduce) {
+      if constexpr (!kUseBulkAtomicAdd && kAccReduce) {
 #pragma unroll
-          for (int u = 0; u < kUnroll; ++u) {
-            old_vec[u].load(out_tile_ptr + static_cast<size_t>(u * kWarpSize + lane_id) * static_cast<size_t>(kVec));
-          }
+        for (int u = 0; u < kUnroll; ++u) {
+          old_vec[u].load(out_tile_ptr + static_cast<size_t>(u * kWarpSize + lane_id) * static_cast<size_t>(kVec));
         }
       }
 
@@ -343,22 +364,12 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         }
       }
 
-      if constexpr (!kUseBulkAtomicAdd) {
-        if (acc_reduce) {
+      if constexpr (!kUseBulkAtomicAdd && kAccReduce) {
 #pragma unroll
-          for (int u = 0; u < kUnroll; ++u) {
+        for (int u = 0; u < kUnroll; ++u) {
 #pragma unroll
-            for (int v = 0; v < kVec; ++v) {
-              acc[u][v] = symm_cast_scalar<AccT>(old_vec[u].data.elems[v]);
-            }
-          }
-        } else {
-#pragma unroll
-          for (int u = 0; u < kUnroll; ++u) {
-#pragma unroll
-            for (int v = 0; v < kVec; ++v) {
-              acc[u][v] = AccT(0);
-            }
+          for (int v = 0; v < kVec; ++v) {
+            acc[u][v] = symm_cast_scalar<AccT>(old_vec[u].data.elems[v]);
           }
         }
       } else {
@@ -399,17 +410,15 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         }
       }
 
-      if constexpr (!kUseBulkAtomicAdd) {
-        if (is_avg) {
-          const uint32_t cnt = (acc_reduce ? 1u : 0u) + num_srcs;
-          if (cnt > 1u) {
-            const AccT denom = static_cast<AccT>(cnt);
+      if constexpr (!kUseBulkAtomicAdd && kIsAvg) {
+        const uint32_t cnt = (kAccReduce ? 1u : 0u) + num_srcs;
+        if (cnt > 1u) {
+          const AccT denom = static_cast<AccT>(cnt);
 #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
+          for (int u = 0; u < kUnroll; ++u) {
 #pragma unroll
-              for (int v = 0; v < kVec; ++v) {
-                acc[u][v] /= denom;
-              }
+            for (int v = 0; v < kVec; ++v) {
+              acc[u][v] /= denom;
             }
           }
         }
@@ -448,26 +457,16 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         ++s2g_in_flight;
       }
     } else {
-      if constexpr (!kUseBulkAtomicAdd) {
-        if (acc_reduce) {
+      if constexpr (!kUseBulkAtomicAdd && kAccReduce) {
 #pragma unroll
-          for (int u = 0; u < kUnroll; ++u) {
-            const size_t vec_in_tile = static_cast<size_t>(u * kWarpSize + lane_id);
-            if (vec_in_tile < valid_vecs) {
-              AlignedVec<OutT, kVec> old_vec;
-              old_vec.load(out_tile_ptr + vec_in_tile * static_cast<size_t>(kVec));
-#pragma unroll
-              for (int v = 0; v < kVec; ++v) {
-                acc[u][v] = symm_cast_scalar<AccT>(old_vec.data.elems[v]);
-              }
-            }
-          }
-        } else {
-#pragma unroll
-          for (int u = 0; u < kUnroll; ++u) {
+        for (int u = 0; u < kUnroll; ++u) {
+          const size_t vec_in_tile = static_cast<size_t>(u * kWarpSize + lane_id);
+          if (vec_in_tile < valid_vecs) {
+            AlignedVec<OutT, kVec> old_vec;
+            old_vec.load(out_tile_ptr + vec_in_tile * static_cast<size_t>(kVec));
 #pragma unroll
             for (int v = 0; v < kVec; ++v) {
-              acc[u][v] = AccT(0);
+              acc[u][v] = symm_cast_scalar<AccT>(old_vec.data.elems[v]);
             }
           }
         }
@@ -499,17 +498,15 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
         }
       }
 
-      if constexpr (!kUseBulkAtomicAdd) {
-        if (is_avg) {
-          const uint32_t cnt = (acc_reduce ? 1u : 0u) + num_srcs;
-          if (cnt > 1u) {
-            const AccT denom = static_cast<AccT>(cnt);
+      if constexpr (!kUseBulkAtomicAdd && kIsAvg) {
+        const uint32_t cnt = (kAccReduce ? 1u : 0u) + num_srcs;
+        if (cnt > 1u) {
+          const AccT denom = static_cast<AccT>(cnt);
 #pragma unroll
-            for (int u = 0; u < kUnroll; ++u) {
+          for (int u = 0; u < kUnroll; ++u) {
 #pragma unroll
-              for (int v = 0; v < kVec; ++v) {
-                acc[u][v] /= denom;
-              }
+            for (int v = 0; v < kVec; ++v) {
+              acc[u][v] /= denom;
             }
           }
         }
@@ -571,7 +568,7 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_sum_avg_kernel(
   reduce_epilogue_publish_release(peer_ws_addrs, reduce_cta_done_counter, buf_idx, slot_idx, self_rank, world_size, epoch);
 }
 
-template <typename OutT, typename CommT, typename LseT, int kBlockThreads = kReduceOwnerThreads>
+template <typename OutT, typename CommT, typename LseT, int kNumGroups, bool kAccReduce, int kBlockThreads = kReduceOwnerThreads>
 __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     const ReduceSplitDesc* __restrict__ d_splits,
     size_t num_splits,
@@ -582,16 +579,15 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
     const __grid_constant__ ReduceOutputPtrs output_ptrs,
     const __grid_constant__ ReduceOwnerGroupHints hints,
     LseT* __restrict__ output_lse_ptr,
-    int num_groups,
     size_t out_num_tokens,
     size_t num_heads,
     size_t head_dim,
-    bool acc_reduce,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
     uint64_t epoch) {
+  SYMM_STATIC_ASSERT(kNumGroups >= 1 && kNumGroups <= kMaxDataGroups, "kNumGroups must be in [1, kMaxDataGroups]");
   if (num_splits == 0 || out_num_tokens == 0) {
     return;
   }
@@ -600,8 +596,9 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
   using LseMathT = ReduceLseMathType<AccT, LseT>;
   constexpr int kWarpsPerBlock = kBlockThreads / kWarpSize;
   constexpr int kItemsPerLane = 4;
-  constexpr size_t kColsPerPass = static_cast<size_t>(kWarpSize * kItemsPerLane);
+  constexpr size_t kColsPerPass = kReduceOwnerLseColsPerPass;
   using SmemT = ReduceOwnerLseSmem<OutT, kWarpsPerBlock, kColsPerPass>;
+  SYMM_STATIC_ASSERT(sizeof(SmemT) == reduce_owner_lse_smem_bytes(sizeof(OutT)), "ReduceOwnerLseSmem size mismatch");
 
   extern __shared__ __align__(128) uint8_t smem_raw[];
   auto* smem = reinterpret_cast<SmemT*>(smem_raw);
@@ -643,16 +640,20 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
         sp.token_off + sp.num_tokens);
 
     const uint32_t num_srcs = sp.num_srcs;
-    if (acc_reduce && num_srcs == 0) {
-      continue;
+    if constexpr (kAccReduce) {
+      if (num_srcs == 0) {
+        continue;
+      }
     }
 
     const size_t tok_in_split = static_cast<size_t>(out_tok - sp.token_off);
 
     const size_t out_lse_idx = out_tok_sz * num_heads + h;
     LseMathT init_out_lse = -std::numeric_limits<LseMathT>::infinity();
-    if (acc_reduce && lane_id == 0) {
-      init_out_lse = static_cast<LseMathT>(output_lse_ptr[out_lse_idx]);
+    if constexpr (kAccReduce) {
+      if (lane_id == 0) {
+        init_out_lse = static_cast<LseMathT>(output_lse_ptr[out_lse_idx]);
+      }
     }
 
     const size_t out_head_elem_base = out_tok_sz * elems_per_token + h * head_dim;
@@ -662,18 +663,19 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
 
     for (size_t d_base = 0; d_base < head_dim; d_base += kColsPerPass) {
       LseMathT out_lse = init_out_lse;
-      AccT out_reg[kMaxDataGroups][kItemsPerLane];
+      AccT out_reg[kNumGroups][kItemsPerLane];
 
 #pragma unroll
-      for (int g = 0; g < kMaxDataGroups; ++g) {
+      for (int g = 0; g < kNumGroups; ++g) {
 #pragma unroll
         for (int i = 0; i < kItemsPerLane; ++i) {
           out_reg[g][i] = AccT(0);
         }
       }
 
-      if (acc_reduce) {
-        for (int g = 0; g < num_groups; ++g) {
+      if constexpr (kAccReduce) {
+#pragma unroll
+        for (int g = 0; g < kNumGroups; ++g) {
           const auto* out_g_ptr = static_cast<const OutT*>(output_ptrs.ptr[g]) + out_head_elem_base;
 #pragma unroll
           for (int i = 0; i < kItemsPerLane; ++i) {
@@ -707,7 +709,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
         const bool zero_out_w = (out_w_acc == AccT(0));
         const bool zero_inp_w = (inp_w_acc == AccT(0));
 
-        for (int g = 0; g < num_groups; ++g) {
+#pragma unroll
+        for (int g = 0; g < kNumGroups; ++g) {
           const auto* staged_g_ptr = reinterpret_cast<const CommT*>(local_slot_base + static_cast<size_t>(hints.group_base_units[g]) * kDataUnitBytes) +
               static_cast<size_t>(entry.staging_tok_off) * elems_per_token + staged_head_elem_base;
 #pragma unroll
@@ -726,7 +729,8 @@ __global__ __launch_bounds__(kBlockThreads, 1) void reduce_owner_lse_kernel(
       const size_t pass_elems = rem_cols < kColsPerPass ? rem_cols : kColsPerPass;
       const size_t pass_bytes = pass_elems * sizeof(OutT);
 
-      for (int g = 0; g < num_groups; ++g) {
+#pragma unroll
+      for (int g = 0; g < kNumGroups; ++g) {
         auto* out_pass_ptr = static_cast<OutT*>(output_ptrs.ptr[g]) + out_head_elem_base + d_base;
         const bool can_tma_s2g = (((reinterpret_cast<uintptr_t>(out_pass_ptr) | pass_bytes) & 0xFu) == 0u);
         if (can_tma_s2g) {

@@ -57,6 +57,19 @@ class SymmCommExtension(Protocol):
     SymmContext: type[symm.SymmContext]
     SymmBuffer: type[symm.SymmBuffer]
 
+    def configure_jit(
+        self,
+        include_dir: str | None = None,
+        cache_dir: str | None = None,
+    ) -> None:
+        ...
+
+    def clear_jit_cache(self) -> None:
+        ...
+
+    def get_jit_cache_dir(self) -> str:
+        ...
+
     def compile_group_cast_plan(
         self,
         rank: int,

@@ -15,7 +15,10 @@
 import gc
 import importlib
 import importlib.util
+import shutil
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -635,11 +638,370 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             finally:
                 grpcoll_buffer_mgr.release_group(self.process_group)
 
+        if ws == 1:
+            self._verify_jit_runtime_behaviors(comm_ptr, dev, cast_plan, reduce_plan)
+        elif ws == 2:
+            self._verify_jit_compile_failure_multi_rank_recovery(
+                comm_ptr, rank, ws, group_ranks, dev, cast_plan, reduce_plan
+            )
+
         if rank == 0:
             print(
                 f"[PASSED] test_grpcoll_symm_context lifecycle_and_growth ws={ws}",
                 flush=True,
             )
+
+    def _verify_jit_compile_failure_multi_rank_recovery(
+        self,
+        comm_ptr: int,
+        rank: int,
+        ws: int,
+        group_ranks: list[int],
+        dev: int,
+        cast_plan: Any,
+        reduce_plan: Any,
+    ) -> None:
+        """Verify JIT compile failures leave epoch_ untouched and allow multi-rank ring wraparound reuse."""
+        ctx = symm.SymmContext(comm_ptr, rank, ws, group_ranks, dev)
+        try:
+            cast_buf = symm.SymmBuffer(ctx, 0, 2)
+            reduce_buf = symm.SymmBuffer(ctx, 1, 2)
+            try:
+                cast_prepared = cast_buf.prepare_plan(cast_plan)
+                reduce_prepared = reduce_buf.prepare_plan(reduce_plan)
+                stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+                prev_rank = (rank - 1) % ws
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir)
+                    empty_cache = root / f"empty_r{rank}"
+                    partial_cache = root / f"partial_r{rank}"
+
+                    # 1) Cold compile failure on both group_cast (TMA send) and group_reduce (TMA send + epilogue)
+                    # must leave epoch_ unchanged on every rank.
+                    symm.configure_jit(None, str(empty_cache))
+                    with switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "1"):
+                        src = torch.full(
+                            (4, 32), float(rank + 1), dtype=torch.float32, device=dev
+                        )
+                        out = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                        with self.assertRaisesRegex(
+                            RuntimeError, "MAGI_ATTENTION_JIT_COMPILE_DISABLED"
+                        ):
+                            cast_buf.group_cast(
+                                inputs=[src], plan=cast_prepared, zero_copy=False
+                            )
+                        self.assertEqual(cast_buf.epoch, 0)
+
+                        with self.assertRaisesRegex(
+                            RuntimeError, "MAGI_ATTENTION_JIT_COMPILE_DISABLED"
+                        ):
+                            reduce_buf.group_reduce(
+                                inputs=[src],
+                                plan=reduce_prepared,
+                                outputs=[out],
+                                reduce_op="sum",
+                                acc_reduce=True,
+                            )
+                        self.assertEqual(reduce_buf.epoch, 0)
+
+                    # 2) Pre-warm cast_tma_send only into partial_cache, then disable compilation:
+                    # group_reduce must still fail BEFORE ++epoch_ when its deferred epilogue kernel is uncached.
+                    symm.configure_jit(None, str(partial_cache))
+                    with switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "0"):
+                        warm_src = torch.full(
+                            (4, 32), float(rank + 10), dtype=torch.float32, device=dev
+                        )
+                        warm_outs, _, _, _, warm_done = cast_buf.group_cast(
+                            inputs=[warm_src],
+                            plan=cast_prepared,
+                            zero_copy=False,
+                            debug_wait_timeout_ms=5000,
+                        )
+                        warm_done.wait(stream_ptr)
+                        warm_done.release()
+                        torch.cuda.synchronize(dev)
+                        self.assertTrue(
+                            torch.equal(
+                                warm_outs[0],
+                                torch.full(
+                                    (4, 32),
+                                    float(prev_rank + 10),
+                                    dtype=torch.float32,
+                                    device=dev,
+                                ),
+                            )
+                        )
+                        self.assertEqual(cast_buf.epoch, 1)
+
+                    symm.clear_jit_cache()
+                    with switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "1"):
+                        out = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                        with self.assertRaisesRegex(
+                            RuntimeError, "MAGI_ATTENTION_JIT_COMPILE_DISABLED"
+                        ):
+                            reduce_buf.group_reduce(
+                                inputs=[warm_src],
+                                plan=reduce_prepared,
+                                outputs=[out],
+                                reduce_op="sum",
+                                acc_reduce=True,
+                            )
+                        self.assertEqual(reduce_buf.epoch, 0)
+
+                    # 3) Restore JIT and run 6 consecutive multi-rank rounds (> num_slots=2) on BOTH buffers
+                    # with watchdog timeout enabled so any missing released_from signal would trap immediately.
+                    symm.configure_jit(None, None)
+                    for step in range(6):
+                        val = float((step + 1) * 10 + rank + 1)
+                        expected_peer = float((step + 1) * 10 + prev_rank + 1)
+                        src = torch.full((4, 32), val, dtype=torch.float32, device=dev)
+
+                        c_outs, _, _, _, c_done = cast_buf.group_cast(
+                            inputs=[src],
+                            plan=cast_prepared,
+                            zero_copy=False,
+                            debug_wait_timeout_ms=5000,
+                        )
+                        c_done.wait(stream_ptr)
+                        c_done.release()
+
+                        r_out = torch.full(
+                            (4, 32), 2.0, dtype=torch.float32, device=dev
+                        )
+                        _, _, r_done = reduce_buf.group_reduce(
+                            inputs=[src],
+                            plan=reduce_prepared,
+                            outputs=[r_out],
+                            reduce_op="sum",
+                            acc_reduce=True,
+                            debug_wait_timeout_ms=5000,
+                        )
+                        r_done.wait(stream_ptr)
+                        r_done.release()
+                        torch.cuda.synchronize(dev)
+
+                        self.assertTrue(
+                            torch.equal(
+                                c_outs[0],
+                                torch.full(
+                                    (4, 32),
+                                    expected_peer,
+                                    dtype=torch.float32,
+                                    device=dev,
+                                ),
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                r_out,
+                                torch.full(
+                                    (4, 32),
+                                    2.0 + expected_peer,
+                                    dtype=torch.float32,
+                                    device=dev,
+                                ),
+                            )
+                        )
+                    self.assertEqual(cast_buf.epoch, 7)
+                    self.assertEqual(reduce_buf.epoch, 6)
+                    dist.barrier(self.process_group, device_ids=[dev])
+            finally:
+                symm.configure_jit(None, None)
+                reduce_buf.destroy()
+                cast_buf.destroy()
+        finally:
+            ctx.close()
+
+    def _verify_jit_runtime_behaviors(
+        self,
+        comm_ptr: int,
+        dev: int,
+        cast_plan: Any,
+        reduce_plan: Any,
+    ) -> None:
+        """Verify cubin JIT cold compile, ASM dump, spill check, disk cache hit, fallback cache, and header invalidation."""
+        ctx = symm.SymmContext(comm_ptr, 0, 1, [0], dev)
+        try:
+            buf = symm.SymmBuffer(ctx, 0, 4)
+            try:
+                cast_prepared = buf.prepare_plan(cast_plan)
+                reduce_prepared = buf.prepare_plan(reduce_plan)
+                src = torch.full((4, 32), 3.5, dtype=torch.float32, device=dev)
+                lse_in = torch.full((4, 2), 1.25, dtype=torch.float32, device=dev)
+                lse_plan = symm.compile_group_reduce_plan(
+                    rank=0,
+                    world_size=1,
+                    input_split_sizes_per_rank=[[4]],
+                    output_split_sizes_per_rank=[[4]],
+                    dst_index_per_rank=[[0]],
+                    src_indices_per_rank=[[[0]]],
+                    input_tb=[128],
+                    num_heads=2,
+                    lse_elem_bytes=4,
+                )
+                lse_prepared = buf.prepare_plan(lse_plan)
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    root = Path(tmpdir)
+                    cache_a = root / "cache_a"
+                    cache_b = root / "cache_b"
+                    cache_hdr = root / "cache_hdr"
+                    stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+
+                    def _run_cast() -> torch.Tensor:
+                        outs, _, _, _, done = buf.group_cast(
+                            inputs=[src], plan=cast_prepared, zero_copy=False
+                        )
+                        done.wait(stream_ptr)
+                        done.release()
+                        torch.cuda.synchronize(dev)
+                        return outs[0]
+
+                    def _run_reduce() -> torch.Tensor:
+                        out = torch.full((4, 32), 1.5, dtype=torch.float32, device=dev)
+                        _, _, done = buf.group_reduce(
+                            inputs=[src],
+                            plan=reduce_prepared,
+                            outputs=[out],
+                            reduce_op="sum",
+                            acc_reduce=True,
+                        )
+                        done.wait(stream_ptr)
+                        done.release()
+                        torch.cuda.synchronize(dev)
+                        return out
+
+                    def _run_lse_reduce() -> tuple[torch.Tensor, torch.Tensor]:
+                        src_3d = src.view(4, 2, 16)
+                        out = torch.zeros((4, 2, 16), dtype=torch.float32, device=dev)
+                        out_lse = torch.full(
+                            (4, 2), float("-inf"), dtype=torch.float32, device=dev
+                        )
+                        _, _, done = buf.group_reduce(
+                            inputs=[src_3d],
+                            plan=lse_prepared,
+                            outputs=[out],
+                            reduce_op="lse",
+                            acc_reduce=False,
+                            input_lse=lse_in,
+                            output_lse=out_lse,
+                        )
+                        done.wait(stream_ptr)
+                        done.release()
+                        torch.cuda.synchronize(dev)
+                        return out, out_lse
+
+                    # 1) Cold miss under MAGI_ATTENTION_JIT_COMPILE_DISABLED=1 must fail fast.
+                    symm.configure_jit(None, str(cache_a))
+                    with (
+                        switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "1"),
+                        self.assertRaisesRegex(
+                            RuntimeError, "MAGI_ATTENTION_JIT_COMPILE_DISABLED"
+                        ),
+                    ):
+                        _run_cast()
+
+                    # 2) Cold compile with PTX/SASS dump + register spill check.
+                    with switch_env(
+                        {
+                            "MAGI_ATTENTION_JIT_COMPILE_DISABLED": "0",
+                            "MAGI_ATTENTION_GRPCOLL_SYMM_JIT_DUMP_ASM": "1",
+                            "MAGI_ATTENTION_GRPCOLL_SYMM_JIT_CHECK_NO_SPILLS": "1",
+                        }
+                    ):
+                        self.assertTrue(torch.equal(_run_cast(), src))
+                        self.assertTrue(
+                            torch.equal(
+                                _run_reduce(),
+                                torch.full(
+                                    (4, 32), 5.0, dtype=torch.float32, device=dev
+                                ),
+                            )
+                        )
+                        lse_out, lse_out_lse = _run_lse_reduce()
+                        self.assertTrue(torch.allclose(lse_out, src.view(4, 2, 16)))
+                        self.assertTrue(torch.allclose(lse_out_lse, lse_in))
+
+                        entries = sorted((cache_a / "cache").iterdir())
+                        self.assertGreaterEqual(len(entries), 3)
+                        for entry in entries:
+                            self.assertTrue((entry / ".committed").is_file())
+                            self.assertGreater(
+                                (entry / "kernel.cubin").stat().st_size, 0
+                            )
+                            self.assertGreater((entry / "kernel.ptx").stat().st_size, 0)
+                            self.assertGreater(
+                                (entry / "kernel.sass").stat().st_size, 0
+                            )
+                            self.assertTrue((entry / "meta.txt").is_file())
+
+                        # 3) Warm disk reload must work with compilation disabled.
+                        symm.clear_jit_cache()
+                        with switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "1"):
+                            self.assertTrue(torch.equal(_run_cast(), src))
+                            self.assertTrue(
+                                torch.equal(
+                                    _run_reduce(),
+                                    torch.full(
+                                        (4, 32), 5.0, dtype=torch.float32, device=dev
+                                    ),
+                                )
+                            )
+
+                        # 4) Colon-separated read-only fallback cache hits cache_a without writing cache_b.
+                        symm.configure_jit(None, f"{cache_b}:{cache_a}")
+                        with switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "1"):
+                            self.assertTrue(torch.equal(_run_cast(), src))
+                        self.assertFalse((cache_b / "cache").exists())
+
+                    # 5) Editing a transitive header invalidates the content digest.
+                    src_include = (
+                        Path(symm.__file__).resolve().parent
+                        / "csrc"
+                        / "comm"
+                        / "grpcoll_symm"
+                        / "include"
+                    )
+                    tmp_include = root / "include"
+                    shutil.copytree(src_include, tmp_include)
+                    symm.configure_jit(str(tmp_include), str(cache_hdr))
+                    with switch_env(
+                        {
+                            "MAGI_ATTENTION_JIT_COMPILE_DISABLED": "0",
+                            "MAGI_ATTENTION_GRPCOLL_SYMM_JIT_DUMP_ASM": "0",
+                        }
+                    ):
+                        self.assertTrue(torch.equal(_run_cast(), src))
+                        first_entries = {
+                            p.name for p in (cache_hdr / "cache").iterdir()
+                        }
+                        self.assertEqual(len(first_entries), 1)
+
+                        cfg_cuh = tmp_include / "grpcoll_symm" / "common" / "config.cuh"
+                        cfg_cuh.write_text(
+                            cfg_cuh.read_text() + "\n// jit_invalidation_probe\n"
+                        )
+                        symm.clear_jit_cache()
+                        with (
+                            switch_env("MAGI_ATTENTION_JIT_COMPILE_DISABLED", "1"),
+                            self.assertRaisesRegex(
+                                RuntimeError, "MAGI_ATTENTION_JIT_COMPILE_DISABLED"
+                            ),
+                        ):
+                            _run_cast()
+
+                        self.assertTrue(torch.equal(_run_cast(), src))
+                        second_entries = {
+                            p.name for p in (cache_hdr / "cache").iterdir()
+                        }
+                        self.assertEqual(len(second_entries), 2)
+                        self.assertGreater(len(second_entries - first_entries), 0)
+            finally:
+                symm.configure_jit(None, None)
+                buf.destroy()
+        finally:
+            ctx.close()
 
     @with_comms
     def test_symm_context_and_windows(self) -> None:

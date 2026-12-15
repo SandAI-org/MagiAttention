@@ -42,6 +42,19 @@ enum class SymmDType : uint8_t {
   kFloat64 = 3,
 };
 
+__host__ __device__ __forceinline__ constexpr size_t symm_dtype_bytes(SymmDType dt) noexcept {
+  switch (dt) {
+    case SymmDType::kBFloat16:
+    case SymmDType::kFloat16:
+      return 2;
+    case SymmDType::kFloat32:
+      return 4;
+    case SymmDType::kFloat64:
+      return 8;
+  }
+  return 0;
+}
+
 constexpr int kReduceCastSendThreads = 256;
 constexpr int kReduceCastStages = 2;
 constexpr size_t kReduceCastStageBytes = kMaxTmaChunkBytes;

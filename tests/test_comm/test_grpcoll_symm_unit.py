@@ -17,9 +17,11 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import inspect
+import tempfile
 import unittest
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from unittest import TestCase, mock
 
@@ -1629,6 +1631,50 @@ class TestGrpCollSymmPipelineCreditAndDagSim(TestCase):
         ):
             with self.assertRaises(TypeError):
                 cls()
+
+    def test_jit_configuration_and_cache_dir_resolution(self) -> None:
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                base = Path(tmpdir)
+                dir_a = base / "cache_a"
+                dir_b = base / "cache_b"
+                ws_base = base / "ws_base"
+
+                with switch_env(
+                    {
+                        "MAGI_ATTENTION_GRPCOLL_SYMM_JIT_CACHE_DIR": f"{dir_a}:{dir_b}",
+                        "MAGI_ATTENTION_WORKSPACE_BASE": str(ws_base),
+                    }
+                ):
+                    magi_attn_comm_symm.configure_jit(None, None)
+                    self.assertEqual(
+                        Path(magi_attn_comm_symm.get_jit_cache_dir()),
+                        dir_a.resolve(),
+                    )
+
+                with switch_env(
+                    {
+                        "MAGI_ATTENTION_GRPCOLL_SYMM_JIT_CACHE_DIR": "",
+                        "MAGI_ATTENTION_WORKSPACE_BASE": str(ws_base),
+                    }
+                ):
+                    magi_attn_comm_symm.configure_jit(None, None)
+                    self.assertEqual(
+                        Path(magi_attn_comm_symm.get_jit_cache_dir()),
+                        (ws_base / ".cache" / "magi_attention" / "symm_jit").resolve(),
+                    )
+
+                magi_attn_comm_symm.configure_jit(None, f"{dir_b}:{dir_a}")
+                self.assertEqual(
+                    Path(magi_attn_comm_symm.get_jit_cache_dir()),
+                    dir_b.resolve(),
+                )
+                magi_attn_comm_symm.clear_jit_cache()
+
+                with self.assertRaisesRegex(RuntimeError, "empty entry"):
+                    magi_attn_comm_symm.configure_jit(None, f"{dir_a}::{dir_b}")
+        finally:
+            magi_attn_comm_symm.configure_jit(None, None)
 
     def test_hierarchical_comm_check_flag_comb_and_contracts(self) -> None:
         base_flags = {

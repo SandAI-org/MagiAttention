@@ -27,8 +27,11 @@ __all__: list[str] = [
     "SymmBuffer",
     "SymmContext",
     "TransferPlan",
+    "clear_jit_cache",
     "compile_group_cast_plan",
     "compile_group_reduce_plan",
+    "configure_jit",
+    "get_jit_cache_dir",
     "kDataUnitBytes",
     "kMaxDebugWaitTimeoutMs",
     "kMaxSlots",
@@ -128,6 +131,12 @@ class SymmBuffer:
         release_stream: int = 0,
     ) -> None: ...
 
+def configure_jit(
+    include_dir: str | None = None,
+    cache_dir: str | None = None,
+) -> None: ...
+def clear_jit_cache() -> None: ...
+def get_jit_cache_dir() -> str: ...
 def compile_group_cast_plan(
     rank: int,
     world_size: int,

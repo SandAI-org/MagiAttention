@@ -62,7 +62,9 @@ SYMM_STATIC_ASSERT(
 
 #ifdef __CUDACC__
 
-__global__ __launch_bounds__(kDebugWaitThreads) void signal_wait_gate_kernel(const __grid_constant__ SignalWaitGateArgs args) {
+template <int kBlockThreads = kDebugWaitThreads>
+__global__ __launch_bounds__(kBlockThreads) void signal_wait_gate_kernel(const __grid_constant__ SignalWaitGateArgs args) {
+  SYMM_STATIC_ASSERT(kBlockThreads == kDebugWaitThreads, "signal_wait_gate_kernel requires 1 warp");
   if (args.count <= 0) {
     return;
   }
@@ -87,7 +89,9 @@ __global__ __launch_bounds__(kDebugWaitThreads) void signal_wait_gate_kernel(con
   fence_acq_rel_sys();
 }
 
-__global__ __launch_bounds__(kDebugWaitThreads) void debug_wait_kernel(DebugWaitArgs args) {
+template <int kBlockThreads = kDebugWaitThreads>
+__global__ __launch_bounds__(kBlockThreads) void debug_wait_kernel(DebugWaitArgs args) {
+  SYMM_STATIC_ASSERT(kBlockThreads == kDebugWaitThreads, "debug_wait_kernel requires 1 warp");
   SYMM_DEVICE_ASSERT(args.count >= 0 && args.count <= kMaxLsaRanks, "Invalid wait gate count=%d", args.count);
   if (args.count == 0) {
     return;

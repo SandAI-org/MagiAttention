@@ -29,6 +29,7 @@
 
 #include "buffers/symm_buffer.hpp"
 #include "comm/context.hpp"
+#include "jit/cuda_jit.hpp"
 #include "plan/plan.hpp"
 
 #ifndef TORCH_EXTENSION_NAME
@@ -46,6 +47,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("kMaxSlots") = kMaxSlots;
   m.attr("kDataUnitBytes") = kDataUnitBytes;
   m.attr("kMaxDebugWaitTimeoutMs") = kMaxDebugWaitTimeoutMs;
+
+  m.def(
+      "configure_jit",
+      [](std::optional<std::string> include_dir, std::optional<std::string> cache_dir) {
+        JitRuntime::instance().configure(std::move(include_dir), std::move(cache_dir));
+      },
+      py::arg("include_dir") = py::none(),
+      py::arg("cache_dir") = py::none());
+  m.def("clear_jit_cache", []() { JitRuntime::instance().clear_cache(); });
+  m.def("get_jit_cache_dir", []() { return JitRuntime::instance().primary_cache_dir(); });
 
   py::class_<TransferPlan>(m, "TransferPlan")
       .def_readonly("max_slot_bytes", &TransferPlan::max_slot_bytes)

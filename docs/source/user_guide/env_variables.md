@@ -554,7 +554,7 @@ Set this env variable to specify the cache directory for pre-compiled `FFA_FA4` 
 - **Defaults to:** unset (auto-detect the current GPU device)
 - **Used by:** `setup.py`
 
-Set this env variable to specify the compute capability used to build MagiAttention extension modules (affects `magi_attn_comm`, `magi_attn_comm_symm`, and `create_block_mask`). Supports comma-separated values for multi-arch builds, e.g. `MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`. If not set, we will try to detect the compute capability of the current GPU device, and raise an error if detection fails.
+Set this env variable to specify the compute capability used to build MagiAttention extension modules (affects `magi_attn_comm` and `create_block_mask`; `magi_attn_comm_symm` JIT-compiles cubins for the active GPU at runtime). Supports comma-separated values for multi-arch builds, e.g. `MAGI_ATTENTION_BUILD_COMPUTE_CAPABILITY=90,100`. If not set, we will try to detect the compute capability of the current GPU device, and raise an error if detection fails.
 
 **MAGI_ATTENTION_ALLOW_BUILD_WITH_CUDA12**
 

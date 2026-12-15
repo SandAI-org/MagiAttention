@@ -16,18 +16,14 @@
 
 #pragma once
 
-// Host-callable non-RDC kernel launch interfaces for grpcoll_symm.
+// Host-callable JIT kernel launch interfaces for grpcoll_symm.
 
 #include <cuda_runtime_api.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#ifdef __CUDACC__
-#include <mutex>
-#include <string>
-#include <type_traits>
-#endif
+#include <memory>
 
 #include <grpcoll_symm/common/config.cuh>
 #include <grpcoll_symm/common/exception.cuh>
@@ -35,87 +31,25 @@
 #include <grpcoll_symm/impls/reduce_owner.cuh>
 #include <grpcoll_symm/layout/descriptors.cuh>
 
-#ifndef CUDA_KERNEL_LAUNCH_CHECK
-#define CUDA_KERNEL_LAUNCH_CHECK() CUDA_RUNTIME_CHECK(cudaGetLastError())
-#endif
-
 namespace magi_attn_comm::grpcoll_symm {
 
-#ifdef __CUDACC__
-namespace kernel_launch_detail {
-
-constexpr size_t kMaxTrackedCudaDevices = 64;
-
-template <auto KernelPtr, size_t kSmemBytes>
-inline void ensure_kernel_max_dynamic_smem(const char* caller) {
-  if constexpr (kSmemBytes > 48 * 1024) {
-    int dev = -1;
-    CUDA_RUNTIME_CHECK(cudaGetDevice(&dev));
-    SYMM_HOST_ASSERT(dev >= 0 && static_cast<size_t>(dev) < kMaxTrackedCudaDevices, std::string("Invalid CUDA device ordinal in ") + caller);
-
-    static std::array<std::once_flag, kMaxTrackedCudaDevices> once_flags{};
-    std::call_once(once_flags[static_cast<size_t>(dev)], []() {
-      CUDA_RUNTIME_CHECK(cudaFuncSetAttribute(KernelPtr, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmemBytes)));
-    });
-  }
-}
-
-template <typename Fn>
-inline void dispatch_symm_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
-  if (dtype == SymmDType::kBFloat16) {
-    fn(std::type_identity<__nv_bfloat16>{});
-    return;
-  }
-  if (dtype == SymmDType::kFloat16) {
-    fn(std::type_identity<__half>{});
-    return;
-  }
-  if (dtype == SymmDType::kFloat32) {
-    fn(std::type_identity<float>{});
-    return;
-  }
-  if (dtype == SymmDType::kFloat64) {
-    fn(std::type_identity<double>{});
-    return;
-  }
-  SYMM_HOST_ASSERT(false, err_msg);
-}
-
-template <typename Fn>
-inline void dispatch_symm_lse_dtype(SymmDType dtype, const char* err_msg, Fn&& fn) {
-  if (dtype == SymmDType::kFloat32) {
-    fn(std::type_identity<float>{});
-    return;
-  }
-  if (dtype == SymmDType::kFloat64) {
-    fn(std::type_identity<double>{});
-    return;
-  }
-  SYMM_HOST_ASSERT(false, err_msg);
-}
-
-inline ReduceSendInputPtrs make_reduce_send_input_ptrs(const std::array<const void*, kMaxDataGroups>& input_ptrs) noexcept {
-  ReduceSendInputPtrs dev_input_ptrs{};
-  for (int g = 0; g < kMaxDataGroups; ++g) {
-    dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
-  }
-  return dev_input_ptrs;
-}
-
-inline ReduceOutputPtrs make_reduce_output_ptrs(const std::array<void*, kMaxDataGroups>& output_ptrs, int num_groups, const char* null_err_msg) {
-  ReduceOutputPtrs dev_output_ptrs{};
-  for (int g = 0; g < num_groups; ++g) {
-    SYMM_HOST_ASSERT(output_ptrs[static_cast<size_t>(g)] != nullptr, null_err_msg);
-    dev_output_ptrs.ptr[g] = output_ptrs[static_cast<size_t>(g)];
-  }
-  return dev_output_ptrs;
-}
-
-} // namespace kernel_launch_detail
-#endif
+class JitKernel;
 
 constexpr int kSendMaxCtas = 8;
 constexpr int kDefaultReduceOwnerMaxCtas = 24;
+
+std::shared_ptr<JitKernel> resolve_cast_tma_send_kernel();
+std::shared_ptr<JitKernel> resolve_reduce_cast_send_kernel(SymmDType input_dtype, SymmDType comm_dtype);
+std::shared_ptr<JitKernel> resolve_reduce_owner_kernel(
+    SymmDType output_dtype,
+    SymmDType comm_dtype,
+    SymmDType lse_dtype,
+    SymmReduceOp reduce_op,
+    int num_groups,
+    bool acc_reduce,
+    bool deterministic);
+std::shared_ptr<JitKernel> resolve_signal_wait_gate_kernel();
+std::shared_ptr<JitKernel> resolve_debug_wait_kernel();
 
 void launch_cast_tma_send(
     cudaStream_t stream,
@@ -125,7 +59,8 @@ void launch_cast_tma_send(
     const void* input_lse_ptr,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl);
+    const SendControlArgs& ctrl,
+    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
 
 void launch_reduce_cast_send(
     cudaStream_t stream,
@@ -137,7 +72,8 @@ void launch_reduce_cast_send(
     SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
-    const SendControlArgs& ctrl);
+    const SendControlArgs& ctrl,
+    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
 
 void launch_reduce_owner(
     cudaStream_t stream,
@@ -167,7 +103,8 @@ void launch_reduce_owner(
     int self_rank,
     int world_size,
     uint64_t epoch,
-    int max_ctas = kDefaultReduceOwnerMaxCtas);
+    int max_ctas = kDefaultReduceOwnerMaxCtas,
+    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
 
 void launch_signal_wait_gate(
     cudaStream_t stream,
@@ -179,7 +116,8 @@ void launch_signal_wait_gate(
     int slot_idx,
     const char* phase_name,
     uint64_t target_epoch,
-    uint64_t timeout_ms = 0);
+    uint64_t timeout_ms = 0,
+    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
 
 void launch_debug_wait(
     cudaStream_t stream,
@@ -191,6 +129,7 @@ void launch_debug_wait(
     int slot_idx,
     const char* phase_name,
     uint64_t target_epoch,
-    uint64_t timeout_ms);
+    uint64_t timeout_ms,
+    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
 
 } // namespace magi_attn_comm::grpcoll_symm

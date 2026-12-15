@@ -180,6 +180,7 @@ class SymmBuffer {
   using CeSegList = std::vector<CeSegment>;
   using DataConstPtrs = std::array<const void*, kMaxDataGroups>;
   using SharedEvent = std::shared_ptr<PooledCudaEvent>;
+  using SharedKernel = std::shared_ptr<JitKernel>;
 
   struct SlotStepCtx {
     int slot_idx = 0;
@@ -187,6 +188,8 @@ class SymmBuffer {
     const TransferPlan& plan;
     int64_t timeout_ms = 0;
     OptKernelBarrier& kb;
+    SharedKernel send_kernel;
+    SharedKernel debug_wait_kernel;
   };
 
   struct DeferredReduceState {
@@ -207,6 +210,8 @@ class SymmBuffer {
     TensorVec result_outputs;
     OptTensor result_output_lse;
     SharedPreparedPlan plan;
+    SharedKernel wait_kernel;
+    SharedKernel reduce_kernel;
   };
 
   struct SlotState {
