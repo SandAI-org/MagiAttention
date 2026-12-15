@@ -67,8 +67,7 @@ struct TransferPlan {
   size_t out_num_tokens = 0;
 
   // Local slot layout and group-wide window slot sizing.
-  CastSlotLayout local_cast_layout;
-  ReduceSlotLayout local_reduce_layout;
+  SlotLayout local_slot_layout;
   size_t max_slot_bytes = 0;
 
   // True iff the plan qualifies for 0-SM Copy Engine bulk transfers (bounded segment count

@@ -31,19 +31,9 @@ __host__ __device__ __forceinline__ constexpr auto ceil_div(T a, U b) {
 }
 
 template <typename T, typename U = T>
-__host__ __device__ __forceinline__ constexpr auto constexpr_ceil_div(T a, U b) {
-  return ceil_div<T, U>(a, b);
-}
-
-template <typename T, typename U = T>
 __host__ __device__ __forceinline__ constexpr auto align_up(T a, U b) {
   using R = std::common_type_t<T, U>;
   return ceil_div<R, R>(static_cast<R>(a), static_cast<R>(b)) * static_cast<R>(b);
-}
-
-template <typename T, typename U = T>
-__host__ __device__ __forceinline__ constexpr auto constexpr_align_up(T a, U b) {
-  return align_up<T, U>(a, b);
 }
 
 template <typename T = void>
@@ -54,10 +44,6 @@ __host__ __device__ __forceinline__ T* advance_ptr(void* ptr, ptrdiff_t num_byte
 template <typename T = const void>
 __host__ __device__ __forceinline__ const std::remove_const_t<T>* advance_ptr(const void* ptr, ptrdiff_t num_bytes) {
   return reinterpret_cast<const std::remove_const_t<T>*>(static_cast<const uint8_t*>(ptr) + num_bytes);
-}
-
-__host__ __device__ __forceinline__ ptrdiff_t ptr_diff(const void* ptr, const void* base) {
-  return static_cast<const uint8_t*>(ptr) - static_cast<const uint8_t*>(base);
 }
 
 // Returns size_t (64-bit) so multiplying a uint32_t unit offset by unit_bytes()

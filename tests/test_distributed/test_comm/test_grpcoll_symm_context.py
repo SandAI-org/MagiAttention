@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import importlib
 import importlib.util
 import unittest
@@ -295,6 +296,52 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                         _full_cell(float((((rank - 1) % ws) + 1) * 77)),
                     )
                 )
+
+                # Regression check: releasing or GC-dropping a later deferred reduce B before
+                # waiting on an earlier deferred reduce A must still record A's completion event
+                # on reduce_stream so another non-blocking stream waiting on A observes A's write.
+                reduce_1g_prepared = bufs[3].prepare_plan(reduce_plan)
+                s_caller = torch.cuda.Stream(device=dev)
+                s_consumer = torch.cuda.Stream(device=dev)
+                for release_mode in ("explicit_release", "gc_destructor"):
+                    in_a = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                    in_b = _full_cell(float((rank + 1) * 5))
+                    out_a = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                    out_b = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                    exp_a = _full_cell(float((((rank - 1) % ws) + 1) * 9))
+                    torch.cuda.synchronize(dev)
+                    with torch.cuda.stream(s_caller):
+                        torch.cuda._sleep(80_000_000)
+                        in_a.fill_(float((rank + 1) * 9))
+                        _, _, done_a = bufs[3].group_reduce(
+                            inputs=[in_a],
+                            plan=reduce_1g_prepared,
+                            outputs=[out_a],
+                            reduce_op="sum",
+                            acc_reduce=True,
+                        )
+                        _, _, done_b = bufs[3].group_reduce(
+                            inputs=[in_b],
+                            plan=reduce_1g_prepared,
+                            outputs=[out_b],
+                            reduce_op="sum",
+                            acc_reduce=True,
+                        )
+                    if release_mode == "explicit_release":
+                        done_b.release()
+                    else:
+                        del done_b
+                        gc.collect()
+                    with torch.cuda.stream(s_consumer):
+                        done_a.wait(int(s_consumer.cuda_stream))
+                        snap_a = out_a.clone()
+                    s_consumer.synchronize()
+                    done_a.release()
+                    self.assertTrue(
+                        torch.equal(snap_a, exp_a),
+                        msg=f"Out-of-order {release_mode} dropped cross-stream sync for earlier reduce A",
+                    )
+                    torch.cuda.synchronize(dev)
 
                 torch.cuda.synchronize(dev)
                 dist.barrier(self.process_group, device_ids=[dev])

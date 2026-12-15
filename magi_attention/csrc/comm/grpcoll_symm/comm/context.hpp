@@ -36,7 +36,7 @@ namespace magi_attn_comm::grpcoll_symm {
 // per-device DeviceStreamPool and EventPool.
 class SymmContext {
  public:
-  SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std::vector<int> group_ranks, int device_id = -1);
+  SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, const std::vector<int>& group_ranks, int device_id = -1);
 
   SymmContext(const SymmContext&) = delete;
   SymmContext& operator=(const SymmContext&) = delete;
@@ -65,20 +65,7 @@ class SymmContext {
     return group_size_;
   }
 
-  const std::vector<int>& group_ranks() const noexcept {
-    return group_ranks_;
-  }
-
-  uintptr_t comm_ptr() const noexcept {
-    return reinterpret_cast<uintptr_t>(comm_);
-  }
-
   // Control SymmWorkspace accessors.
-  const SymmWindow& workspace_window() const {
-    check_open();
-    return workspace_window_;
-  }
-
   SymmWorkspace* local_workspace() const {
     check_open();
     return static_cast<SymmWorkspace*>(workspace_window_.local_ptr());
@@ -93,33 +80,17 @@ class SymmContext {
   // Monotonic capacity policy: when the registered window already has size() >= min_bytes,
   // ensure_data_window keeps the existing window untouched without host/collective overhead.
   size_t ensure_data_window(int buf_idx, size_t min_bytes);
-  bool has_data_window(int buf_idx) const;
   size_t data_window_size(int buf_idx) const;
-  const SymmWindow& data_window(int buf_idx) const;
   void* local_data_ptr(int buf_idx) const;
   void* peer_data_ptr(int buf_idx, int lsa_rank) const;
-  void deregister_data_window(int buf_idx);
 
   // Per-buffer epoch continuity and active zero-copy slot lease tracking across SymmBuffer lifetimes.
   uint64_t attach_buffer(int buf_idx, int num_slots);
   void detach_buffer(int buf_idx, int num_slots, uint64_t last_epoch) noexcept;
   void acquire_slot_lease(int buf_idx);
   void release_slot_lease(int buf_idx) noexcept;
-  uint64_t retired_epoch(int buf_idx) const;
-  int retired_num_slots(int buf_idx) const;
-  bool is_buffer_attached(int buf_idx) const;
-  int active_slot_leases(int buf_idx) const;
 
   // Per-device stream and event pool helpers.
-  DeviceStreamPool& stream_pool() const {
-    check_open();
-    return DeviceStreamPool::instance(device_id_);
-  }
-
-  EventPool& event_pool() const {
-    return stream_pool().event_pool();
-  }
-
   at::cuda::CUDAStream comm_stream(int buf_idx) const {
     return stream_pool().comm_stream(buf_idx);
   }
@@ -129,11 +100,17 @@ class SymmContext {
   }
 
   PooledCudaEvent acquire_event() const {
-    return event_pool().acquire();
+    return stream_pool().event_pool().acquire();
   }
 
  private:
   void close_impl(bool from_dtor);
+  const SymmWindow& checked_data_window(int buf_idx) const;
+
+  DeviceStreamPool& stream_pool() const {
+    check_open();
+    return DeviceStreamPool::instance(device_id_);
+  }
 
   void check_open() const {
     SYMM_HOST_ASSERT(!closed_, "SymmContext has already been closed");
@@ -147,7 +124,6 @@ class SymmContext {
   int device_id_ = -1;
   int group_rank_ = -1;
   int group_size_ = 0;
-  std::vector<int> group_ranks_;
   SymmWindow workspace_window_;
   std::array<SymmWindow, kNumBuffers> data_windows_{};
   std::array<uint64_t, kNumBuffers> retired_epoch_{};

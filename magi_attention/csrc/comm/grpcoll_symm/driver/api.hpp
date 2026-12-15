@@ -21,7 +21,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 
 namespace magi_attn_comm::grpcoll_symm {
 
@@ -30,20 +29,17 @@ namespace magi_attn_comm::grpcoll_symm {
 // Rejects the legacy NULL stream (nullptr / cudaStreamLegacy) unconditionally.
 void copy_engine_push(cudaStream_t stream, void* const* dsts, const void* const* srcs, const size_t* sizes, size_t count);
 
-void copy_engine_push(cudaStream_t stream, const std::vector<void*>& dsts, const std::vector<const void*>& srcs, const std::vector<size_t>& sizes);
-
-// Enqueues local CU_STREAM_MEM_OP_WAIT_VALUE_64 (CU_STREAM_WAIT_VALUE_GEQ) operations
-// chunked into at most kMaxWaitOpsPerBatch (254) waits per batch and appends
-// CU_STREAM_MEM_OP_BARRIER (CU_STREAM_MEMORY_BARRIER_TYPE_SYS) to the final batch
-// (<= 255 ops per cuStreamBatchMemOp call). No-op when count == 0.
+// Enqueues up to kMaxLsaRanks local CU_STREAM_MEM_OP_WAIT_VALUE_64 (CU_STREAM_WAIT_VALUE_GEQ)
+// operations followed by a trailing CU_STREAM_MEM_OP_BARRIER (CU_STREAM_MEMORY_BARRIER_TYPE_SYS)
+// in a single cuStreamBatchMemOp call. No-op when count == 0.
 void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, size_t count, uint64_t target);
 
 // Enqueues a single CU_STREAM_MEM_OP_WRITE_VALUE_64 (CU_STREAM_WRITE_VALUE_DEFAULT) on stream.
 void stream_write_value64(CUstream stream, uint64_t* local_addr, uint64_t value);
 
 // Enqueues a leading CU_STREAM_MEM_OP_BARRIER (CU_STREAM_MEMORY_BARRIER_TYPE_SYS) followed by
-// batched CU_STREAM_MEM_OP_WRITE_VALUE_64 (CU_STREAM_WRITE_VALUE_DEFAULT) operations to 8B-aligned
-// local or LSA-mapped peer addresses without consuming SM slots. No-op when count == 0.
+// up to kMaxLsaRanks batched CU_STREAM_MEM_OP_WRITE_VALUE_64 operations to 8B-aligned local or
+// LSA-mapped peer addresses in a single cuStreamBatchMemOp call. No-op when count == 0.
 void stream_write_value64_batch(CUstream stream, uint64_t* const* addrs, size_t count, uint64_t value);
 
 // Returns the cached hardware SM count (CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) for device_ordinal.

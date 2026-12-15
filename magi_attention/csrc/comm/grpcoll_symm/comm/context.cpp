@@ -187,18 +187,6 @@ void PooledCudaEvent::wait_if_different_stream(cudaStream_t stream) const {
   CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream, event_, 0));
 }
 
-void PooledCudaEvent::synchronize() const {
-  SYMM_HOST_ASSERT(event_ != nullptr, "Cannot synchronize an empty PooledCudaEvent");
-  if (deferred_wait_hook_) {
-    DeferredWaitHook hook = std::exchange(deferred_wait_hook_, nullptr);
-    (void)hook(nullptr, /*from_release=*/false);
-  }
-  if (!recorded_) {
-    return;
-  }
-  CUDA_RUNTIME_CHECK(cudaEventSynchronize(event_));
-}
-
 bool PooledCudaEvent::query() const {
   SYMM_HOST_ASSERT(event_ != nullptr, "Cannot query an empty PooledCudaEvent");
   if (deferred_wait_hook_) {
@@ -283,11 +271,6 @@ void EventPool::recycle(cudaEvent_t event) noexcept {
   free_events_.push_back(event);
 }
 
-size_t EventPool::free_count() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return free_events_.size();
-}
-
 DeviceStreamPool::DeviceStreamPool(int device_id) : device_id_(device_id), event_pool_(std::make_shared<EventPool>(device_id)) {}
 
 DeviceStreamPool& DeviceStreamPool::instance(int device_id) {
@@ -302,24 +285,9 @@ DeviceStreamPool& DeviceStreamPool::instance(int device_id) {
   return *it->second;
 }
 
-void DeviceStreamPool::validate_group(const std::vector<int>& group_ranks) const {
+void DeviceStreamPool::validate_connection_headroom() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  SYMM_HOST_ASSERT(!group_ranks.empty() && group_ranks.size() <= static_cast<size_t>(kMaxLsaRanks), "group_ranks size must be within [1, kMaxLsaRanks]");
-
   check_connection_headroom(std::max(active_streams_, 1));
-}
-
-void DeviceStreamPool::bind_group(const std::vector<int>& group_ranks) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  SYMM_HOST_ASSERT(!group_ranks.empty() && group_ranks.size() <= static_cast<size_t>(kMaxLsaRanks), "group_ranks size must be within [1, kMaxLsaRanks]");
-  ++bound_contexts_;
-}
-
-void DeviceStreamPool::unbind_group() noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (bound_contexts_ > 0) {
-    --bound_contexts_;
-  }
 }
 
 bool DeviceStreamPool::is_stream_held_locked(cudaStream_t raw_stream) const noexcept {
@@ -357,16 +325,6 @@ at::cuda::CUDAStream DeviceStreamPool::comm_stream(int buf_idx) {
 at::cuda::CUDAStream DeviceStreamPool::reduce_stream() {
   std::lock_guard<std::mutex> lock(mutex_);
   return ensure_pool_stream_slot(reduce_stream_, active_streams_, [this]() { return acquire_unique_pool_stream_locked(); });
-}
-
-int DeviceStreamPool::active_symm_streams() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return active_streams_;
-}
-
-bool DeviceStreamPool::has_bound_group() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return bound_contexts_ > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -507,7 +465,6 @@ SymmWindow::SymmWindow(ncclComm* comm, size_t size, int n_ranks, int device_id, 
           peer_ptr != nullptr && reinterpret_cast<uintptr_t>(peer_ptr) % kSlotAlignBytes == 0,
           "ncclGetLsaDevicePointer returned a null or misaligned pointer for rank " + std::to_string(r));
       lsa_peer_ptrs_[static_cast<size_t>(r)] = peer_ptr;
-      lsa_peer_addrs_[static_cast<size_t>(r)] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(peer_ptr));
     }
   } catch (...) {
     if (win_ != nullptr) {
@@ -525,8 +482,7 @@ SymmWindow::SymmWindow(SymmWindow&& other) noexcept
       win_(std::exchange(other.win_, nullptr)),
       n_ranks_(std::exchange(other.n_ranks_, 0)),
       device_id_(std::exchange(other.device_id_, -1)),
-      lsa_peer_ptrs_(std::exchange(other.lsa_peer_ptrs_, std::array<void*, kMaxLsaRanks>{})),
-      lsa_peer_addrs_(std::exchange(other.lsa_peer_addrs_, std::array<uint64_t, kMaxLsaRanks>{})) {}
+      lsa_peer_ptrs_(std::exchange(other.lsa_peer_ptrs_, std::array<void*, kMaxLsaRanks>{})) {}
 
 SymmWindow& SymmWindow::operator=(SymmWindow&& other) noexcept {
   if (this != &other) {
@@ -543,7 +499,6 @@ SymmWindow& SymmWindow::operator=(SymmWindow&& other) noexcept {
     n_ranks_ = std::exchange(other.n_ranks_, 0);
     device_id_ = std::exchange(other.device_id_, -1);
     lsa_peer_ptrs_ = std::exchange(other.lsa_peer_ptrs_, std::array<void*, kMaxLsaRanks>{});
-    lsa_peer_addrs_ = std::exchange(other.lsa_peer_addrs_, std::array<uint64_t, kMaxLsaRanks>{});
   }
   return *this;
 }
@@ -558,7 +513,6 @@ SymmWindow::~SymmWindow() noexcept {
     comm_ = nullptr;
     n_ranks_ = 0;
     lsa_peer_ptrs_.fill(nullptr);
-    lsa_peer_addrs_.fill(0);
   }
 }
 
@@ -572,7 +526,6 @@ void SymmWindow::deregister() {
   ncclComm_t old_comm = std::exchange(comm_, nullptr);
   n_ranks_ = 0;
   lsa_peer_ptrs_.fill(nullptr);
-  lsa_peer_addrs_.fill(0);
 
   // Deregister window handle and drain any async communicator worker prior to releasing physical memory.
   const ncclResult_t dereg_res = ncclCommWindowDeregister(old_comm, old_win);
@@ -584,8 +537,8 @@ void SymmWindow::deregister() {
 // SymmContext implementation
 // ---------------------------------------------------------------------------
 
-SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std::vector<int> group_ranks, int device_id)
-    : comm_(reinterpret_cast<ncclComm*>(comm_ptr)), group_rank_(group_rank), group_size_(group_size), group_ranks_(std::move(group_ranks)) {
+SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, const std::vector<int>& group_ranks, int device_id)
+    : comm_(reinterpret_cast<ncclComm*>(comm_ptr)), group_rank_(group_rank), group_size_(group_size) {
   SYMM_HOST_ASSERT(
       comm_ != nullptr,
       "SymmContext requires a non-null NCCL communicator pointer; run "
@@ -596,11 +549,11 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
   SYMM_HOST_ASSERT(
       group_rank_ >= 0 && group_rank_ < group_size_,
       "SymmContext group_rank (" + std::to_string(group_rank_) + ") out of bounds for group_size " + std::to_string(group_size_));
-  SYMM_HOST_ASSERT(static_cast<int>(group_ranks_.size()) == group_size_, "SymmContext group_ranks length must equal group_size");
+  SYMM_HOST_ASSERT(static_cast<int>(group_ranks.size()) == group_size_, "SymmContext group_ranks length must equal group_size");
 
   std::unordered_set<int> seen_ranks;
-  seen_ranks.reserve(group_ranks_.size());
-  for (int global_r : group_ranks_) {
+  seen_ranks.reserve(group_ranks.size());
+  for (int global_r : group_ranks) {
     SYMM_HOST_ASSERT(global_r >= 0, "SymmContext group_ranks entries must be non-negative");
     SYMM_HOST_ASSERT(seen_ranks.insert(global_r).second, "SymmContext group_ranks must not contain duplicates");
   }
@@ -638,11 +591,9 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
       "NCCL communicator (rank=" + std::to_string(props.rank) + ", nRanks=" + std::to_string(props.nRanks) +
           ") does not match ProcessGroup (rank=" + std::to_string(group_rank_) + ", size=" + std::to_string(group_size_) + ")");
 
-  // Validate hardware stream-connection headroom and group bounds before checking LSA team
-  // rank order or issuing collective NCCL window registration, and register context lifetime
-  // on DeviceStreamPool only after workspace_window_ registration succeeds.
-  auto& stream_pool = DeviceStreamPool::instance(device_id_);
-  stream_pool.validate_group(group_ranks_);
+  // Validate hardware stream-connection headroom before checking LSA team rank order or
+  // issuing collective NCCL window registration.
+  DeviceStreamPool::instance(device_id_).validate_connection_headroom();
 
   const ncclTeam_t lsa_team = ncclTeamLsa(comm_);
   SYMM_HOST_ASSERT(
@@ -651,12 +602,6 @@ SymmContext::SymmContext(uintptr_t comm_ptr, int group_rank, int group_size, std
           ", lsa.rank=" + std::to_string(lsa_team.rank) + ", group_size=" + std::to_string(group_size_) + ", group_rank=" + std::to_string(group_rank_) + ")");
 
   workspace_window_ = SymmWindow(comm_, sizeof(SymmWorkspace), group_size_, device_id_);
-  try {
-    stream_pool.bind_group(group_ranks_);
-  } catch (...) {
-    workspace_window_.deregister();
-    throw;
-  }
   closed_ = false;
 }
 
@@ -697,7 +642,6 @@ void SymmContext::close_impl(bool from_dtor) {
   if (workspace_window_.is_registered()) {
     workspace_window_.deregister();
   }
-  DeviceStreamPool::instance(device_id_).unbind_group();
   retired_epoch_.fill(0);
   retired_num_slots_.fill(0);
   buffer_attached_.fill(false);
@@ -713,19 +657,13 @@ size_t SymmContext::ensure_data_window(int buf_idx, size_t min_bytes) {
   return grow_or_register_data_window(data_windows_[idx], comm_, min_bytes, group_size_, device_id_, buf_idx, active_slot_leases_[idx]);
 }
 
-bool SymmContext::has_data_window(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return data_windows_[static_cast<size_t>(buf_idx)].is_registered();
-}
-
 size_t SymmContext::data_window_size(int buf_idx) const {
   check_open();
   check_buf_idx(buf_idx);
   return data_windows_[static_cast<size_t>(buf_idx)].size();
 }
 
-const SymmWindow& SymmContext::data_window(int buf_idx) const {
+const SymmWindow& SymmContext::checked_data_window(int buf_idx) const {
   check_open();
   check_buf_idx(buf_idx);
   const SymmWindow& win = data_windows_[static_cast<size_t>(buf_idx)];
@@ -734,27 +672,11 @@ const SymmWindow& SymmContext::data_window(int buf_idx) const {
 }
 
 void* SymmContext::local_data_ptr(int buf_idx) const {
-  return data_window(buf_idx).local_ptr();
+  return checked_data_window(buf_idx).local_ptr();
 }
 
 void* SymmContext::peer_data_ptr(int buf_idx, int lsa_rank) const {
-  return data_window(buf_idx).lsa_peer_ptr(lsa_rank);
-}
-
-void SymmContext::deregister_data_window(int buf_idx) {
-  check_open();
-  check_buf_idx(buf_idx);
-  const size_t idx = static_cast<size_t>(buf_idx);
-  SYMM_HOST_ASSERT(
-      active_slot_leases_[idx] == 0,
-      "Cannot deregister symmetric data window for buf_idx=" + std::to_string(buf_idx) + " while " + std::to_string(active_slot_leases_[idx]) +
-          " zero-copy slot lease(s) are active");
-  if (!data_windows_[idx].is_registered()) {
-    return;
-  }
-  c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(device_id_));
-  CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-  data_windows_[idx].deregister();
+  return checked_data_window(buf_idx).lsa_peer_ptr(lsa_rank);
 }
 
 uint64_t SymmContext::attach_buffer(int buf_idx, int num_slots) {
@@ -799,30 +721,6 @@ void SymmContext::release_slot_lease(int buf_idx) noexcept {
   if (active_slot_leases_[idx] > 0) {
     --active_slot_leases_[idx];
   }
-}
-
-uint64_t SymmContext::retired_epoch(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return retired_epoch_[static_cast<size_t>(buf_idx)];
-}
-
-int SymmContext::retired_num_slots(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return retired_num_slots_[static_cast<size_t>(buf_idx)];
-}
-
-bool SymmContext::is_buffer_attached(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return buffer_attached_[static_cast<size_t>(buf_idx)];
-}
-
-int SymmContext::active_slot_leases(int buf_idx) const {
-  check_open();
-  check_buf_idx(buf_idx);
-  return active_slot_leases_[static_cast<size_t>(buf_idx)];
 }
 
 } // namespace magi_attn_comm::grpcoll_symm

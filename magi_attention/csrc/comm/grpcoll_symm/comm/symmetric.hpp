@@ -58,14 +58,6 @@ class SymmAllocation {
     return size_;
   }
 
-  int device_id() const noexcept {
-    return device_id_;
-  }
-
-  bool empty() const noexcept {
-    return ptr_ == nullptr;
-  }
-
  private:
   void* ptr_ = nullptr;
   size_t size_ = 0;
@@ -99,14 +91,6 @@ class SymmWindow {
     return allocation_.size();
   }
 
-  int n_ranks() const noexcept {
-    return n_ranks_;
-  }
-
-  int device_id() const noexcept {
-    return device_id_;
-  }
-
   // Raw local pointer returned by ncclMemAlloc (used by local reads, zero-copy views, and stream memops).
   void* local_ptr() const noexcept {
     return allocation_.ptr();
@@ -119,18 +103,6 @@ class SymmWindow {
     return lsa_peer_ptrs_[static_cast<size_t>(lsa_rank)];
   }
 
-  const std::array<void*, kMaxLsaRanks>& lsa_peer_ptrs() const noexcept {
-    return lsa_peer_ptrs_;
-  }
-
-  const std::array<uint64_t, kMaxLsaRanks>& lsa_peer_addrs() const noexcept {
-    return lsa_peer_addrs_;
-  }
-
-  ncclWindow_vidmem* raw_window() const noexcept {
-    return win_;
-  }
-
  private:
   SymmAllocation allocation_;
   ncclComm* comm_ = nullptr;
@@ -138,7 +110,6 @@ class SymmWindow {
   int n_ranks_ = 0;
   int device_id_ = -1;
   std::array<void*, kMaxLsaRanks> lsa_peer_ptrs_{};
-  std::array<uint64_t, kMaxLsaRanks> lsa_peer_addrs_{};
 };
 
 } // namespace magi_attn_comm::grpcoll_symm

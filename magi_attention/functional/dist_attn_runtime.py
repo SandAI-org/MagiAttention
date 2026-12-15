@@ -14,6 +14,7 @@
 
 # mypy: disable-error-code="union-attr,list-item"
 import warnings
+from collections.abc import Iterable
 from functools import cached_property
 from logging import getLogger
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -31,7 +32,10 @@ from magi_attention.comm.primitive.grpcoll._group_collective_hier import (
 )
 from magi_attention.comm.primitive.grpcoll._handle import GrpCollSymmHandle
 from magi_attention.comm.primitive.grpcoll._mgr import grpcoll_buffer_mgr
-from magi_attention.comm.primitive.grpcoll._symm_buffer import GrpCollSymmCastResult
+from magi_attention.comm.primitive.grpcoll._symm_buffer import (
+    GrpCollSymmCastResult,
+    SymmGrpCollBuffer,
+)
 from magi_attention.comm.work import GeneralWork, WorkWithPostProcessFn
 from magi_attention.common import AttnForwardMeta
 from magi_attention.common.enum import (
@@ -1128,41 +1132,34 @@ class DistAttnRuntime:
         )
 
     @staticmethod
-    def _record_symm_req_bytes(
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+    def _record_symm_cast_plans(
+        req_bytes: dict[SymmGrpCollBuffer, int],
         grp: dist.ProcessGroup,
         buf_name: GrpCollBufferName,
-        slot_bytes: int,
-    ) -> None:
-        key = (grp, buf_name)
-        prev = req_bytes.get(key)
-        if prev is None or slot_bytes > prev:
-            req_bytes[key] = slot_bytes
-
-    def _compile_cast_and_record(
-        self,
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
-        grp: dist.ProcessGroup,
-        buf_name: GrpCollBufferName,
-        handle: GrpCollSymmHandle,
+        handles: Iterable[GrpCollSymmHandle],
         input_tb: tuple[int, ...],
         num_heads: int = 0,
         lse_elem_bytes: int = 0,
     ) -> None:
         buf = grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name)
-        prepared = buf._get_or_compile_cast_plan(
-            handle, input_tb, num_heads, lse_elem_bytes
-        )
-        self._record_symm_req_bytes(
-            req_bytes, grp, buf_name, int(prepared.plan.max_slot_bytes)
-        )
+        max_bytes = req_bytes.get(buf, -1)
+        for handle in handles:
+            slot_bytes = int(
+                buf._get_or_compile_cast_plan(
+                    handle, input_tb, num_heads, lse_elem_bytes
+                ).plan.max_slot_bytes
+            )
+            if slot_bytes > max_bytes:
+                max_bytes = slot_bytes
+        if max_bytes >= 0:
+            req_bytes[buf] = max_bytes
 
-    def _compile_reduce_and_record(
-        self,
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+    @staticmethod
+    def _record_symm_reduce_plans(
+        req_bytes: dict[SymmGrpCollBuffer, int],
         grp: dist.ProcessGroup,
         buf_name: GrpCollBufferName,
-        handle: GrpCollSymmHandle,
+        handles: Iterable[GrpCollSymmHandle],
         input_tb: tuple[int, ...],
         comm_tb: tuple[int, ...],
         output_tb: tuple[int, ...],
@@ -1171,62 +1168,25 @@ class DistAttnRuntime:
         lse_elem_bytes: int = 0,
     ) -> None:
         buf = grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name)
-        prepared = buf._get_or_compile_reduce_plan(
-            handle,
-            input_tb,
-            comm_tb,
-            output_tb,
-            num_heads,
-            lse_elem_bytes,
-            requires_dtype_cast,
-        )
-        self._record_symm_req_bytes(
-            req_bytes, grp, buf_name, int(prepared.plan.max_slot_bytes)
-        )
-
-    def _precompile_stage_cast_plans(
-        self,
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
-        buf_name: GrpCollBufferName,
-        args_list: list[GroupCollectiveArg],
-        input_tb: tuple[int, ...],
-        num_heads: int = 0,
-        lse_elem_bytes: int = 0,
-    ) -> None:
-        for stage in range(self.overlap_degree):
-            self._compile_cast_and_record(
-                req_bytes,
-                self.cp_group_gc,
-                buf_name,
-                self._get_symm_handle(args_list[stage]),
-                input_tb,
-                num_heads,
-                lse_elem_bytes,
+        max_bytes = req_bytes.get(buf, -1)
+        for handle in handles:
+            slot_bytes = int(
+                buf._get_or_compile_reduce_plan(
+                    handle,
+                    input_tb,
+                    comm_tb,
+                    output_tb,
+                    num_heads,
+                    lse_elem_bytes,
+                    requires_dtype_cast,
+                ).plan.max_slot_bytes
             )
+            if slot_bytes > max_bytes:
+                max_bytes = slot_bytes
+        if max_bytes >= 0:
+            req_bytes[buf] = max_bytes
 
-    def _precompile_stage_reduce_plans(
-        self,
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
-        buf_name: GrpCollBufferName,
-        args_list: list[GroupCollectiveArg],
-        input_tb: tuple[int, ...],
-        comm_tb: tuple[int, ...],
-        output_tb: tuple[int, ...],
-        requires_dtype_cast: bool,
-    ) -> None:
-        for stage in range(self.overlap_degree):
-            self._compile_reduce_and_record(
-                req_bytes,
-                self.cp_group_gr,
-                buf_name,
-                self._get_symm_handle(args_list[stage]),
-                input_tb,
-                comm_tb,
-                output_tb,
-                requires_dtype_cast,
-            )
-
-    def _ensure_hier_symm_window_capacity(
+    def _collect_hier_symm_req_bytes(
         self,
         *,
         kv_dtype: torch.dtype,
@@ -1235,7 +1195,7 @@ class DistAttnRuntime:
         eff_nhk: int,
         backend_emits_hp: bool,
         need_bwd: bool,
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int],
+        req_bytes: dict[SymmGrpCollBuffer, int],
     ) -> None:
         d_kv = (d_qk + d_v) if self.is_asymmetric_kv else d_qk
         kv_cast_tb = (eff_nhk * d_kv * kv_dtype.itemsize,)
@@ -1250,8 +1210,8 @@ class DistAttnRuntime:
                 (GrpCollBufferName.GroupCastDefault, cast_solver.symm_handle_pre_intra),
                 (GrpCollBufferName.GroupCastQO, cast_solver.symm_handle_post_intra),
             ):
-                self._compile_cast_and_record(
-                    req_bytes, kv_arg.intra_group, buf_name, handle, kv_cast_tb
+                self._record_symm_cast_plans(
+                    req_bytes, kv_arg.intra_group, buf_name, (handle,), kv_cast_tb
                 )
 
         if need_bwd:
@@ -1282,21 +1242,16 @@ class DistAttnRuntime:
                         reduce_solver.symm_handle_post_intra,
                     ),
                 ):
-                    self._compile_reduce_and_record(
+                    self._record_symm_reduce_plans(
                         req_bytes,
                         kv_arg.intra_group,
                         buf_name,
-                        handle,
+                        (handle,),
                         dkv_in_tb,
                         dkv_comm_tb,
                         dkv_comm_tb,
                         requires_cast,
                     )
-
-        for (grp, buf_name), min_slot_bytes in req_bytes.items():
-            grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name).ensure_window_capacity(
-                min_slot_bytes
-            )
 
     def ensure_symm_window_capacity(
         self,
@@ -1324,10 +1279,10 @@ class DistAttnRuntime:
         eff_nhk = 1 if self.flatten_head_groups else int(local_k.size(1))
         backend_emits_hp = self._backend_emits_hp()
         skipped_bwd_hp = self.kernel_backend != MagiAttentionKernelBackend.FA4
-        req_bytes: dict[tuple[dist.ProcessGroup, GrpCollBufferName], int] = {}
+        req_bytes: dict[SymmGrpCollBuffer, int] = {}
 
         if self.use_hier_symm_grpcoll:
-            self._ensure_hier_symm_window_capacity(
+            self._collect_hier_symm_req_bytes(
                 kv_dtype=kv_dtype,
                 d_qk=d_qk,
                 d_v=d_v,
@@ -1336,124 +1291,139 @@ class DistAttnRuntime:
                 need_bwd=need_bwd,
                 req_bytes=req_bytes,
             )
-            return
+        else:
+            fuse_asym_kv = self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
 
-        fuse_asym_kv = self._should_fuse_asymmetric_kv_on_head_dim(kv_dtype)
-
-        def _kv_tb(dtype: torch.dtype) -> tuple[int, ...]:
-            eb = dtype.itemsize
-            return (
-                (eff_nhk * (d_qk + d_v) * eb,)
-                if fuse_asym_kv
-                else (eff_nhk * d_qk * eb, eff_nhk * d_v * eb)
-            )
-
-        kv_args = self.comm_meta.kv_group_collective_args_list
-        self._precompile_stage_cast_plans(
-            req_bytes, GrpCollBufferName.GroupCastDefault, kv_args, _kv_tb(kv_dtype)
-        )
-
-        if need_bwd:
-            if self.no_overlap:
-                merged_arg = self.calc_meta.merged_attn_arg
-                host_bwd_skipped = merged_arg is not None and merged_arg.can_skip(
-                    is_bwd=True
+            def _kv_tb(dtype: torch.dtype) -> tuple[int, ...]:
+                eb = dtype.itemsize
+                return (
+                    (eff_nhk * (d_qk + d_v) * eb,)
+                    if fuse_asym_kv
+                    else (eff_nhk * d_qk * eb, eff_nhk * d_v * eb)
                 )
-            elif self.save_tail_stage:
-                host_bwd_skipped = True
-            else:
-                host_bwd_skipped = self.calc_meta.local_attn_arg.can_skip(is_bwd=True)
 
-            dkv_comm_dtype = self._maybe_hp_dtype(kv_dtype, self.bwd_hp_reduce)
-            local_dkv_dtype = self._maybe_hp_dtype(
-                kv_dtype, skipped_bwd_hp if host_bwd_skipped else backend_emits_hp
-            )
-            remote_dkv_dtype = self._maybe_hp_dtype(kv_dtype, backend_emits_hp)
-            self._precompile_stage_reduce_plans(
+            kv_handles = [
+                self._get_symm_handle(self.comm_meta.kv_group_collective_args_list[s])
+                for s in range(self.overlap_degree)
+            ]
+            self._record_symm_cast_plans(
                 req_bytes,
-                GrpCollBufferName.GroupReduceDefault,
-                kv_args,
-                _kv_tb(remote_dkv_dtype),
-                _kv_tb(dkv_comm_dtype),
-                _kv_tb(local_dkv_dtype),
-                dkv_comm_dtype != remote_dkv_dtype,
+                self.cp_group_gc,
+                GrpCollBufferName.GroupCastDefault,
+                kv_handles,
+                _kv_tb(kv_dtype),
             )
-
-        if self.enable_qo_comm and not self.no_overlap:
-            qo_args = self.comm_meta.qo_group_collective_args_list
-            lse_elem_bytes = self._maybe_hp_dtype(q_dtype, True).itemsize
-            self._precompile_stage_cast_plans(
-                req_bytes,
-                GrpCollBufferName.GroupCastQO,
-                qo_args,
-                (eff_nhq * d_qk * q_dtype.itemsize,),
-            )
-
-            host_fwd_skipped = self.calc_meta.local_attn_arg.can_skip(is_bwd=False)
-            local_out_dtype = self._maybe_hp_dtype(
-                q_dtype, True if host_fwd_skipped else backend_emits_hp
-            )
-            out_comm_dtype = self._maybe_hp_dtype(q_dtype, self.fwd_hp_reduce)
-            out_elems = eff_nhq * d_v
-            for stage in range(self.overlap_degree):
-                stage_fwd_skipped = self.calc_meta.remote_attn_args_list[
-                    stage
-                ].can_skip(is_bwd=False)
-                remote_out_dtype = self._maybe_hp_dtype(
-                    q_dtype, True if stage_fwd_skipped else backend_emits_hp
-                )
-                self._compile_reduce_and_record(
-                    req_bytes,
-                    self.cp_group_gr,
-                    GrpCollBufferName.GroupReduceQO,
-                    self._get_symm_handle(qo_args[stage]),
-                    (out_elems * remote_out_dtype.itemsize,),
-                    (out_elems * out_comm_dtype.itemsize,),
-                    (out_elems * local_out_dtype.itemsize,),
-                    out_comm_dtype != remote_out_dtype,
-                    eff_nhq,
-                    lse_elem_bytes,
-                )
 
             if need_bwd:
-                qo_do_cast_tb = (
-                    eff_nhq * d_qk * q_dtype.itemsize,
-                    eff_nhq * d_v * q_dtype.itemsize,
-                    eff_nhq * d_v * q_dtype.itemsize,
+                if self.no_overlap:
+                    merged_arg = self.calc_meta.merged_attn_arg
+                    host_bwd_skipped = merged_arg is not None and merged_arg.can_skip(
+                        is_bwd=True
+                    )
+                elif self.save_tail_stage:
+                    host_bwd_skipped = True
+                else:
+                    host_bwd_skipped = self.calc_meta.local_attn_arg.can_skip(
+                        is_bwd=True
+                    )
+
+                dkv_comm_dtype = self._maybe_hp_dtype(kv_dtype, self.bwd_hp_reduce)
+                local_dkv_dtype = self._maybe_hp_dtype(
+                    kv_dtype, skipped_bwd_hp if host_bwd_skipped else backend_emits_hp
                 )
-                self._precompile_stage_cast_plans(
+                remote_dkv_dtype = self._maybe_hp_dtype(kv_dtype, backend_emits_hp)
+                self._record_symm_reduce_plans(
                     req_bytes,
+                    self.cp_group_gr,
+                    GrpCollBufferName.GroupReduceDefault,
+                    kv_handles,
+                    _kv_tb(remote_dkv_dtype),
+                    _kv_tb(dkv_comm_dtype),
+                    _kv_tb(local_dkv_dtype),
+                    dkv_comm_dtype != remote_dkv_dtype,
+                )
+
+            if self.enable_qo_comm and not self.no_overlap:
+                qo_handles = [
+                    self._get_symm_handle(
+                        self.comm_meta.qo_group_collective_args_list[s]
+                    )
+                    for s in range(self.overlap_degree)
+                ]
+                lse_elem_bytes = self._maybe_hp_dtype(q_dtype, True).itemsize
+                self._record_symm_cast_plans(
+                    req_bytes,
+                    self.cp_group_gc,
                     GrpCollBufferName.GroupCastQO,
-                    qo_args,
-                    qo_do_cast_tb,
-                    eff_nhq,
-                    lse_elem_bytes,
+                    qo_handles,
+                    (eff_nhq * d_qk * q_dtype.itemsize,),
                 )
 
-                host_qo_bwd_skipped = self.calc_meta.local_attn_arg.can_skip(
-                    is_bwd=True
+                host_fwd_skipped = self.calc_meta.local_attn_arg.can_skip(is_bwd=False)
+                local_out_dtype = self._maybe_hp_dtype(
+                    q_dtype, True if host_fwd_skipped else backend_emits_hp
                 )
-                local_dq_dtype = self._maybe_hp_dtype(
-                    q_dtype,
-                    skipped_bwd_hp if host_qo_bwd_skipped else backend_emits_hp,
-                )
-                dq_comm_dtype = self._maybe_hp_dtype(q_dtype, self.bwd_hp_reduce)
-                remote_dq_dtype = self._maybe_hp_dtype(q_dtype, backend_emits_hp)
-                dq_elems = eff_nhq * d_qk
-                self._precompile_stage_reduce_plans(
-                    req_bytes,
-                    GrpCollBufferName.GroupReduceQO,
-                    qo_args,
-                    (dq_elems * remote_dq_dtype.itemsize,),
-                    (dq_elems * dq_comm_dtype.itemsize,),
-                    (dq_elems * local_dq_dtype.itemsize,),
-                    dq_comm_dtype != remote_dq_dtype,
-                )
+                out_comm_dtype = self._maybe_hp_dtype(q_dtype, self.fwd_hp_reduce)
+                out_elems = eff_nhq * d_v
+                for stage, qo_handle in enumerate(qo_handles):
+                    stage_fwd_skipped = self.calc_meta.remote_attn_args_list[
+                        stage
+                    ].can_skip(is_bwd=False)
+                    remote_out_dtype = self._maybe_hp_dtype(
+                        q_dtype, True if stage_fwd_skipped else backend_emits_hp
+                    )
+                    self._record_symm_reduce_plans(
+                        req_bytes,
+                        self.cp_group_gr,
+                        GrpCollBufferName.GroupReduceQO,
+                        (qo_handle,),
+                        (out_elems * remote_out_dtype.itemsize,),
+                        (out_elems * out_comm_dtype.itemsize,),
+                        (out_elems * local_out_dtype.itemsize,),
+                        out_comm_dtype != remote_out_dtype,
+                        eff_nhq,
+                        lse_elem_bytes,
+                    )
 
-        for (grp, buf_name), min_slot_bytes in req_bytes.items():
-            grpcoll_buffer_mgr.get_symm_buffer(grp, buf_name).ensure_window_capacity(
-                min_slot_bytes
-            )
+                if need_bwd:
+                    qo_do_cast_tb = (
+                        eff_nhq * d_qk * q_dtype.itemsize,
+                        eff_nhq * d_v * q_dtype.itemsize,
+                        eff_nhq * d_v * q_dtype.itemsize,
+                    )
+                    self._record_symm_cast_plans(
+                        req_bytes,
+                        self.cp_group_gc,
+                        GrpCollBufferName.GroupCastQO,
+                        qo_handles,
+                        qo_do_cast_tb,
+                        eff_nhq,
+                        lse_elem_bytes,
+                    )
+
+                    host_qo_bwd_skipped = self.calc_meta.local_attn_arg.can_skip(
+                        is_bwd=True
+                    )
+                    local_dq_dtype = self._maybe_hp_dtype(
+                        q_dtype,
+                        skipped_bwd_hp if host_qo_bwd_skipped else backend_emits_hp,
+                    )
+                    dq_comm_dtype = self._maybe_hp_dtype(q_dtype, self.bwd_hp_reduce)
+                    remote_dq_dtype = self._maybe_hp_dtype(q_dtype, backend_emits_hp)
+                    dq_elems = eff_nhq * d_qk
+                    self._record_symm_reduce_plans(
+                        req_bytes,
+                        self.cp_group_gr,
+                        GrpCollBufferName.GroupReduceQO,
+                        qo_handles,
+                        (dq_elems * remote_dq_dtype.itemsize,),
+                        (dq_elems * dq_comm_dtype.itemsize,),
+                        (dq_elems * local_dq_dtype.itemsize,),
+                        dq_comm_dtype != remote_dq_dtype,
+                    )
+
+        for buf, min_slot_bytes in req_bytes.items():
+            buf.ensure_window_capacity(min_slot_bytes)
 
     @property
     def enable_qo_comm(self) -> bool:

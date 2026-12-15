@@ -14,7 +14,6 @@
  * limitations under the License.
  *********************************************************************************/
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -107,16 +106,13 @@ void copy_engine_push(cudaStream_t stream, void* const* dsts, const void* const*
   CUDA_RUNTIME_CHECK(cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attrs, &attr_idx, 1, stream));
 }
 
-void copy_engine_push(cudaStream_t stream, const std::vector<void*>& dsts, const std::vector<const void*>& srcs, const std::vector<size_t>& sizes) {
-  SYMM_HOST_ASSERT(dsts.size() == srcs.size() && srcs.size() == sizes.size(), "copy_engine_push requires dsts, srcs, and sizes vectors to have identical lengths");
-  copy_engine_push(stream, dsts.data(), srcs.data(), sizes.data(), dsts.size());
-}
-
 void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, size_t count, uint64_t target) {
   if (count == 0) {
     return;
   }
 
+  static_assert(kMaxLsaRanks + 1 < 256, "cuStreamBatchMemOp requires fewer than 256 operations per batch");
+  SYMM_HOST_ASSERT(count <= static_cast<size_t>(kMaxLsaRanks), "stream_wait_value64_batch supports at most kMaxLsaRanks (" + std::to_string(kMaxLsaRanks) + ") waits");
   SYMM_HOST_ASSERT(local_addrs != nullptr, "stream_wait_value64_batch requires non-null local_addrs when count > 0");
   for (size_t i = 0; i < count; ++i) {
     SYMM_HOST_ASSERT(
@@ -124,28 +120,18 @@ void stream_wait_value64_batch(CUstream stream, uint64_t* const* local_addrs, si
         "stream_wait_value64_batch requires every wait address to be non-null and 8-byte aligned");
   }
 
-  const auto batch_fn = CudaDriverApi::instance().cu_stream_batch_mem_op;
-  CUstreamBatchMemOpParams params[kMaxWaitOpsPerBatch + 1];
-
-  for (size_t offset = 0; offset < count; offset += static_cast<size_t>(kMaxWaitOpsPerBatch)) {
-    const size_t chunk_len = std::min(static_cast<size_t>(kMaxWaitOpsPerBatch), count - offset);
-    const bool is_final_chunk = (offset + chunk_len == count);
-    const size_t total_ops = is_final_chunk ? (chunk_len + 1) : chunk_len;
-
-    std::memset(params, 0, sizeof(CUstreamBatchMemOpParams) * total_ops);
-    for (size_t i = 0; i < chunk_len; ++i) {
-      params[i].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
-      params[i].waitValue.address = reinterpret_cast<CUdeviceptr>(local_addrs[offset + i]);
-      params[i].waitValue.value64 = static_cast<cuuint64_t>(target);
-      params[i].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
-    }
-    if (is_final_chunk) {
-      params[chunk_len].memoryBarrier.operation = CU_STREAM_MEM_OP_BARRIER;
-      params[chunk_len].memoryBarrier.flags = CU_STREAM_MEMORY_BARRIER_TYPE_SYS;
-    }
-
-    CUDA_DRIVER_CHECK(batch_fn(stream, static_cast<unsigned int>(total_ops), params, 0));
+  const size_t total_ops = count + 1;
+  CUstreamBatchMemOpParams params[kMaxLsaRanks + 1];
+  std::memset(params, 0, sizeof(CUstreamBatchMemOpParams) * total_ops);
+  for (size_t i = 0; i < count; ++i) {
+    params[i].waitValue.operation = CU_STREAM_MEM_OP_WAIT_VALUE_64;
+    params[i].waitValue.address = reinterpret_cast<CUdeviceptr>(local_addrs[i]);
+    params[i].waitValue.value64 = static_cast<cuuint64_t>(target);
+    params[i].waitValue.flags = CU_STREAM_WAIT_VALUE_GEQ;
   }
+  params[count].memoryBarrier.operation = CU_STREAM_MEM_OP_BARRIER;
+  params[count].memoryBarrier.flags = CU_STREAM_MEMORY_BARRIER_TYPE_SYS;
+  CUDA_DRIVER_CHECK(CudaDriverApi::instance().cu_stream_batch_mem_op(stream, static_cast<unsigned int>(total_ops), params, 0));
 }
 
 void stream_write_value64(CUstream stream, uint64_t* local_addr, uint64_t value) {
@@ -165,6 +151,9 @@ void stream_write_value64_batch(CUstream stream, uint64_t* const* addrs, size_t 
     return;
   }
 
+  static_assert(kMaxLsaRanks + 1 < 256, "cuStreamBatchMemOp requires fewer than 256 operations per batch");
+  SYMM_HOST_ASSERT(
+      count <= static_cast<size_t>(kMaxLsaRanks), "stream_write_value64_batch supports at most kMaxLsaRanks (" + std::to_string(kMaxLsaRanks) + ") writes");
   SYMM_HOST_ASSERT(addrs != nullptr, "stream_write_value64_batch requires non-null addrs when count > 0");
   for (size_t i = 0; i < count; ++i) {
     SYMM_HOST_ASSERT(
@@ -172,30 +161,19 @@ void stream_write_value64_batch(CUstream stream, uint64_t* const* addrs, size_t 
         "stream_write_value64_batch requires every target address to be non-null and 8-byte aligned");
   }
 
-  const auto batch_fn = CudaDriverApi::instance().cu_stream_batch_mem_op;
-  CUstreamBatchMemOpParams params[kMaxWaitOpsPerBatch + 1];
-
-  for (size_t offset = 0; offset < count; offset += static_cast<size_t>(kMaxWaitOpsPerBatch)) {
-    const size_t chunk_len = std::min(static_cast<size_t>(kMaxWaitOpsPerBatch), count - offset);
-    const bool is_first_chunk = (offset == 0);
-    const size_t barrier_prefix = is_first_chunk ? 1 : 0;
-    const size_t total_ops = barrier_prefix + chunk_len;
-
-    std::memset(params, 0, sizeof(CUstreamBatchMemOpParams) * total_ops);
-    if (is_first_chunk) {
-      params[0].memoryBarrier.operation = CU_STREAM_MEM_OP_BARRIER;
-      params[0].memoryBarrier.flags = CU_STREAM_MEMORY_BARRIER_TYPE_SYS;
-    }
-    for (size_t i = 0; i < chunk_len; ++i) {
-      auto& wr = params[barrier_prefix + i].writeValue;
-      wr.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
-      wr.address = reinterpret_cast<CUdeviceptr>(addrs[offset + i]);
-      wr.value64 = static_cast<cuuint64_t>(value);
-      wr.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
-    }
-
-    CUDA_DRIVER_CHECK(batch_fn(stream, static_cast<unsigned int>(total_ops), params, 0));
+  const size_t total_ops = count + 1;
+  CUstreamBatchMemOpParams params[kMaxLsaRanks + 1];
+  std::memset(params, 0, sizeof(CUstreamBatchMemOpParams) * total_ops);
+  params[0].memoryBarrier.operation = CU_STREAM_MEM_OP_BARRIER;
+  params[0].memoryBarrier.flags = CU_STREAM_MEMORY_BARRIER_TYPE_SYS;
+  for (size_t i = 0; i < count; ++i) {
+    auto& wr = params[i + 1].writeValue;
+    wr.operation = CU_STREAM_MEM_OP_WRITE_VALUE_64;
+    wr.address = reinterpret_cast<CUdeviceptr>(addrs[i]);
+    wr.value64 = static_cast<cuuint64_t>(value);
+    wr.flags = CU_STREAM_WRITE_VALUE_DEFAULT;
   }
+  CUDA_DRIVER_CHECK(CudaDriverApi::instance().cu_stream_batch_mem_op(stream, static_cast<unsigned int>(total_ops), params, 0));
 }
 
 } // namespace magi_attn_comm::grpcoll_symm

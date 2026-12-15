@@ -92,7 +92,7 @@ def _scale_splits(
 
 
 def _gather_symm_handle(
-    group: dist.ProcessGroup,
+    group: dist.ProcessGroup | None,
     ws: int,
     num_tokens: int,
     num_recv_tokens: int,
@@ -101,6 +101,7 @@ def _gather_symm_handle(
     if ws == 1:
         gathered: list[Any] = [local_meta]
     else:
+        assert group is not None
         gathered = [None] * ws
         dist.all_gather_object(gathered, local_meta, group=group)
     return GrpCollSymmHandle(
@@ -120,6 +121,7 @@ def _resolve_padded_outputs(
     actual_out: int,
     *,
     zero_copy: bool,
+    acc_reduce: bool = False,
     use_lse: bool,
     in_lse: torch.Tensor | None,
     out_lse: torch.Tensor | None,
@@ -141,7 +143,7 @@ def _resolve_padded_outputs(
             raise RuntimeError(
                 "zero_copy=True requires output_seqlen == sum(output_split_sizes)"
             )
-        if not zero_copy and out_tokens > actual_out:
+        if not zero_copy and not acc_reduce and out_tokens > actual_out:
             outs = [
                 torch.empty((out_tokens, *x.shape[1:]), dtype=x.dtype, device=x.device)
                 for x in xs
@@ -149,12 +151,15 @@ def _resolve_padded_outputs(
     else:
         out_tokens = actual_out
 
-    if not zero_copy and use_lse and eff_out_lse is None and out_tokens > actual_out:
-        assert in_lse is not None
-        if in_lse.ndim != 2:
-            raise RuntimeError(
-                f"input_lse must be 2D [tokens, num_heads], got shape {tuple(in_lse.shape)}"
-            )
+    if (
+        not zero_copy
+        and not acc_reduce
+        and use_lse
+        and eff_out_lse is None
+        and out_tokens > actual_out
+        and in_lse is not None
+        and in_lse.ndim == 2
+    ):
         eff_out_lse = torch.empty(
             (out_tokens, int(in_lse.size(1))), dtype=in_lse.dtype, device=in_lse.device
         )
@@ -261,8 +266,6 @@ def symm_group_cast_impl(
 
     if zero_copy and (outs is not None or output_lse is not None):
         raise RuntimeError("zero_copy=True requires output=None and output_lse=None")
-    if cast_lse and input_lse is None:
-        raise RuntimeError("cast_lse=True requires non-None input_lse")
     if len(input_split_sizes) != len(dst_indices):
         raise RuntimeError(
             f"len(input_split_sizes) ({len(input_split_sizes)}) != len(dst_indices) ({len(dst_indices)})"
@@ -435,25 +438,6 @@ def symm_group_reduce_impl(
     xs = _wrap_inputs("symm_group_reduce_impl", input)
     outs = wrap_to_list(output) if output is not None else None
     is_lse = reduce_op == "lse"
-    for g in xs[1:]:
-        if g.size(0) != xs[0].size(0) or g.dtype != xs[0].dtype:
-            raise RuntimeError(
-                "symm_group_reduce_impl requires identical token dimension size(0) and dtype across all input groups"
-            )
-        if is_lse and g.shape[1:] != xs[0].shape[1:]:
-            raise RuntimeError(
-                "symm_group_reduce_impl with reduce_op='lse' requires identical shape across all input groups"
-            )
-
-    if acc_reduce and outs is None:
-        raise RuntimeError("acc_reduce=True requires non-None output")
-    if is_lse:
-        if input_lse is None:
-            raise RuntimeError("reduce_op='lse' requires non-None input_lse")
-        if acc_reduce and output_lse is None:
-            raise RuntimeError(
-                "acc_reduce=True with reduce_op='lse' requires non-None output_lse"
-            )
     if len(input_split_sizes) != len(dst_index):
         raise RuntimeError(
             f"len(input_split_sizes) ({len(input_split_sizes)}) != len(dst_index) ({len(dst_index)})"
@@ -509,6 +493,7 @@ def symm_group_reduce_impl(
         out_seqlen,
         actual_out,
         zero_copy=False,
+        acc_reduce=acc_reduce,
         use_lse=is_lse,
         in_lse=input_lse,
         out_lse=output_lse,

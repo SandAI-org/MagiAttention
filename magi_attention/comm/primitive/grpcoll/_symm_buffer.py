@@ -395,12 +395,7 @@ class SymmGrpCollBuffer:
         if (cached_entry := sub_cache.get(sub_key)) is not None:
             return cached_entry
 
-        (
-            in_splits,
-            out_splits,
-            dst_indices,
-            src_index,
-        ) = handle.snapshot_cast_routing_tables()
+        in_splits, out_splits, dst_indices, src_index = handle._route_snapshot
         plan = self._symm.compile_group_cast_plan(
             self._rank,
             self._world_size,
@@ -408,7 +403,7 @@ class SymmGrpCollBuffer:
             out_splits,
             dst_indices,
             src_index,
-            list(input_tb),
+            input_tb,
             num_heads=num_heads,
             lse_elem_bytes=lse_elem_bytes,
         )
@@ -437,12 +432,7 @@ class SymmGrpCollBuffer:
         if (cached_entry := sub_cache.get(sub_key)) is not None:
             return cached_entry
 
-        (
-            in_splits,
-            out_splits,
-            dst_index,
-            src_indices,
-        ) = handle.snapshot_reduce_routing_tables()
+        out_splits, in_splits, src_indices, dst_index = handle._route_snapshot
         plan = self._symm.compile_group_reduce_plan(
             self._rank,
             self._world_size,
@@ -450,9 +440,9 @@ class SymmGrpCollBuffer:
             out_splits,
             dst_index,
             src_indices,
-            list(input_tb),
-            list(comm_tb),
-            list(output_tb),
+            input_tb,
+            comm_tb,
+            output_tb,
             num_heads=num_heads,
             lse_elem_bytes=lse_elem_bytes,
             requires_dtype_cast=requires_dtype_cast,

@@ -77,12 +77,6 @@ constexpr int kMaxLsaRanks = 8;
 using PeerMask = uint8_t;
 static_assert(sizeof(PeerMask) * 8 >= kMaxLsaRanks, "PeerMask must cover all kMaxLsaRanks peers");
 
-// cuStreamBatchMemOp enforces count < 256 per call; 254 WAIT_VALUE_64 ops
-// plus 1 trailing CU_STREAM_MEM_OP_BARRIER(SYS) keeps the batch size <= 255.
-constexpr int kMaxWaitOpsPerBatch = 254;
-static_assert(kMaxWaitOpsPerBatch + 1 < 256, "cuStreamBatchMemOp requires fewer than 256 operations per batch");
-static_assert(kMaxLsaRanks - 1 <= kMaxWaitOpsPerBatch, "single-node LSA peer waits must fit in one cuStreamBatchMemOp batch");
-
 // Groups 0..2 carry tensor payload addressed in 16-byte units (up to 64 GiB via uint32_t);
 // group 3 carries LSE addressed in 4-byte units (up to 16 GiB via uint32_t).
 constexpr int kMaxDataGroups = 3;

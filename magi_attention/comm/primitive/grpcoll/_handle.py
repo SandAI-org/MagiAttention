@@ -333,11 +333,6 @@ class GrpCollSymmHandle(GrpCollHandle):
     def world_size(self) -> int:
         return len(self._route_snapshot[0])
 
-    @property
-    def max_cast_in_tokens(self) -> int:
-        """Maximum local input token count across all ranks in the handle."""
-        return max(self._cast_in_tokens_per_rank)
-
     def _has_valid_table_lengths(self, rank: int, world_size: int) -> bool:
         return (
             0 <= rank < world_size

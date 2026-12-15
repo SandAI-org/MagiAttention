@@ -26,8 +26,8 @@ from magi_attention.comm.primitive.grpcoll._group_collective_hier import (
 )
 from magi_attention.comm.primitive.grpcoll._handle import (
     GrpCollHandle,
-    GrpCollSymmHandle,
 )
+from magi_attention.comm.primitive.grpcoll._symm_grpcoll_impl import _gather_symm_handle
 from magi_attention.comm.primitive.grpcoll.utils import (
     _calc_group_cast_a2a_input_meta_args,
     _calc_group_cast_a2a_output_meta_args,
@@ -606,15 +606,7 @@ class SymmGroupCollectiveArg(GroupCollectiveArg):
         src_idx_tok = [int(r) for r in self.src_index_list]
         local_meta = (in_splits_tok, out_splits_tok, dst_idx_tok, src_idx_tok)
 
-        if self.world_size == 1:
-            if self.group is not None and dist.is_initialized():
-                ws = dist.get_world_size(self.group)
-                assert ws == 1, f"group world_size ({ws}) != 1"
-                assert (
-                    dist.get_rank(self.group) == self.rank == 0
-                ), f"group rank ({dist.get_rank(self.group)}) != self.rank ({self.rank})"
-            gathered: list[Any] = [local_meta]
-        else:
+        if self.group is not None and dist.is_initialized():
             ws = dist.get_world_size(self.group)
             assert (
                 ws == self.world_size
@@ -622,16 +614,17 @@ class SymmGroupCollectiveArg(GroupCollectiveArg):
             assert (
                 dist.get_rank(self.group) == self.rank
             ), f"group rank ({dist.get_rank(self.group)}) != self.rank ({self.rank})"
-            gathered = [None] * ws
-            dist.all_gather_object(gathered, local_meta, group=self.group)
+        elif self.world_size > 1:
+            raise AssertionError(
+                f"SymmGroupCollectiveArg requires an initialized ProcessGroup when world_size={self.world_size}"
+            )
 
-        self.symm_handle = GrpCollSymmHandle(
-            num_tokens=sum(in_splits_tok),
-            num_recv_tokens=sum(out_splits_tok),
-            input_split_sizes_per_rank=[item[0] for item in gathered],
-            output_split_sizes_per_rank=[item[1] for item in gathered],
-            dst_indices_per_rank=[item[2] for item in gathered],
-            src_index_per_rank=[item[3] for item in gathered],
+        self.symm_handle = _gather_symm_handle(
+            self.group,
+            self.world_size,
+            sum(in_splits_tok),
+            sum(out_splits_tok),
+            local_meta,
         )
 
         self._preprocess_args_for_split_alignment()
