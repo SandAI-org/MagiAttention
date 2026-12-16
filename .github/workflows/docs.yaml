@@ -23,13 +23,15 @@ jobs:
         run: bash docs/install_deps.sh
       - name: Build documentation
         run: bash docs/build.sh
+      - name: Archive documentation
+        run: tar -czf public-html.tar.gz -C docs/build/html .
       - uses: actions/upload-artifact@v4
         if: >-
           github.event_name == 'push' && github.ref == 'refs/heads/main' &&
           github.repository == 'SandAI-org/MagiAttention' && toJSON(github.event.repository.private) == 'false'
         with:
           name: public-html
-          path: docs/build/html
+          path: public-html.tar.gz
           if-no-files-found: error
   deploy:
     needs: build
@@ -47,7 +49,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: public-html
-          path: html
+      - name: Extract documentation
+        run: mkdir -p html && tar -xzf public-html.tar.gz -C html
       - uses: JamesIves/github-pages-deploy-action@v4
         with:
           branch: gh-pages
