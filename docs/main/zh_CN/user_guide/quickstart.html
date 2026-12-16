@@ -29,7 +29,7 @@
   <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 <link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
-    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=3ee1c6c6" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
@@ -680,8 +680,8 @@
 <p class="admonition-title">备注</p>
 <p>以下代码片段展示了如何在非分布式（即单 GPU）场景中调用 <code class="docutils literal notranslate"><span class="pre">flex_flash_attn_func</span></code>，包含最小工作流程：配置、张量初始化，以及前向和反向传播的注意力计算。</p>
 </div>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span> <span class="nn">torch</span>
-<span class="kn">from</span> <span class="nn">magi_attention.api</span> <span class="kn">import</span> <span class="n">flex_flash_attn_func</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.api</span><span class="w"> </span><span class="kn">import</span> <span class="n">flex_flash_attn_func</span>
 
 <span class="c1"># --- Define attention config --- #</span>
 
@@ -691,7 +691,7 @@
 <span class="n">num_heads_kv</span> <span class="o">=</span> <span class="mi">2</span>       <span class="c1"># number of key/value heads (GQA)</span>
 <span class="n">head_dim</span> <span class="o">=</span> <span class="mi">128</span>         <span class="c1"># dimension of each attention head</span>
 <span class="n">dtype</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span> <span class="c1"># attention activation / computation dtype (while the reduction dtype is always fp32 for ffa right now)</span>
-<span class="n">device</span> <span class="o">=</span> <span class="s2">&quot;cuda&quot;</span>
+<span class="n">device</span> <span class="o">=</span> <span class="s2">"cuda"</span>
 <span class="n">has_sink</span> <span class="o">=</span> <span class="kc">True</span>        <span class="c1"># whether to apply attention sink</span>
 
 <span class="c1"># --- Initialize q,k,v,do tensors --- #</span>
@@ -752,19 +752,19 @@
 <p>以下代码片段展示了完整的分布式工作流程：环境设置（<em>通过 torchrun</em>）、dist-attn 运行时密钥创建、dispatch/undispatch、前向和反向传播的分布式注意力计算，以及处理 attention sink 梯度归约的示例。</p>
 </div>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># run this python script with the command like:</span>
-<span class="c1"># torchrun --standalone --nproc_per_node=8 --nnodes=1 --node_rank=0 --master_addr=&quot;127.0.0.1&quot; --master_port=1234 ${SCRIPT_PATH}</span>
-<span class="kn">import</span> <span class="nn">torch</span>
-<span class="kn">import</span> <span class="nn">torch.nn</span> <span class="k">as</span> <span class="nn">nn</span>
-<span class="kn">import</span> <span class="nn">torch.distributed</span> <span class="k">as</span> <span class="nn">dist</span>
+<span class="c1"># torchrun --standalone --nproc_per_node=8 --nnodes=1 --node_rank=0 --master_addr="127.0.0.1" --master_port=1234 ${SCRIPT_PATH}</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">nn</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch.distributed</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">dist</span>
 
-<span class="kn">import</span> <span class="nn">magi_attention</span>
-<span class="kn">from</span> <span class="nn">magi_attention.api</span> <span class="kn">import</span> <span class="p">(</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">magi_attention</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.api</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">magi_attn_flex_key</span><span class="p">,</span> <span class="n">dispatch</span><span class="p">,</span> <span class="n">calc_attn</span><span class="p">,</span> <span class="n">undispatch</span><span class="p">,</span> <span class="n">roll</span><span class="p">,</span> <span class="c1"># interface functions</span>
     <span class="n">compute_pad_size</span><span class="p">,</span> <span class="c1"># helper functions</span>
 <span class="p">)</span>
-<span class="kn">from</span> <span class="nn">magi_attention.common</span> <span class="kn">import</span> <span class="n">AttnRanges</span>
-<span class="kn">from</span> <span class="nn">magi_attention.common.enum</span> <span class="kn">import</span> <span class="n">AttnMaskType</span>
-<span class="kn">from</span> <span class="nn">magi_attention.utils</span> <span class="kn">import</span> <span class="n">setup_dist_env</span><span class="p">,</span> <span class="n">clearup_dist_env</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.common</span><span class="w"> </span><span class="kn">import</span> <span class="n">AttnRanges</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.common.enum</span><span class="w"> </span><span class="kn">import</span> <span class="n">AttnMaskType</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">setup_dist_env</span><span class="p">,</span> <span class="n">clearup_dist_env</span>
 
 <span class="c1"># --- Set up distributed environment --- #</span>
 
@@ -837,11 +837,11 @@
 
 <span class="c1"># NOTE:</span>
 <span class="c1"># 1. the dispatched local token embedding may be shuffled along seqlen dim,</span>
-<span class="c1">#    so it&#39;s safe for token-wise operations such as matmul, layer-norm, etc</span>
+<span class="c1">#    so it's safe for token-wise operations such as matmul, layer-norm, etc</span>
 <span class="c1">#    while for sample-wise operations like RoPE, you might need to be more careful</span>
 <span class="c1"># 2. the `magi_attn_runtime_key` holds some inner meta data,</span>
 <span class="c1">#    as a required argument for many APIs of ``magi_attention``,</span>
-<span class="c1">#    which users don&#39;t have to bother with</span>
+<span class="c1">#    which users don't have to bother with</span>
 <span class="n">magi_attn_runtime_key</span> <span class="o">=</span> <span class="n">magi_attn_flex_key</span><span class="p">(</span>
     <span class="n">q_ranges</span><span class="o">=</span><span class="n">q_ranges</span><span class="p">,</span>
     <span class="n">k_ranges</span><span class="o">=</span><span class="n">k_ranges</span><span class="p">,</span>
@@ -912,17 +912,17 @@
 <span class="k">if</span> <span class="n">has_sink</span><span class="p">:</span>
     <span class="n">dsink</span> <span class="o">=</span> <span class="n">global_sink</span><span class="o">.</span><span class="n">grad</span>
     <span class="c1"># NOTE: since usually the training framework such as Megatron-LM, FSDP</span>
-    <span class="c1"># will handle the reduction of parameters&#39; gradients across the whole dp x cp group</span>
-    <span class="c1"># so by default, MagiAttention will skip the reduction of sink&#39;s gradients</span>
+    <span class="c1"># will handle the reduction of parameters' gradients across the whole dp x cp group</span>
+    <span class="c1"># so by default, MagiAttention will skip the reduction of sink's gradients</span>
     <span class="c1"># unless the users specify the environment variable `MAGI_ATTENTION_DSINK_ALL_REDUCE_OP` (see our docs for more details)</span>
-    <span class="k">if</span> <span class="p">(</span><span class="n">op</span><span class="o">:=</span><span class="n">magi_attention</span><span class="o">.</span><span class="n">comm</span><span class="o">.</span><span class="n">dsink_all_reduce_op</span><span class="p">())</span> <span class="o">!=</span> <span class="s2">&quot;none&quot;</span><span class="p">:</span>
+    <span class="k">if</span> <span class="p">(</span><span class="n">op</span><span class="o">:=</span><span class="n">magi_attention</span><span class="o">.</span><span class="n">comm</span><span class="o">.</span><span class="n">dsink_all_reduce_op</span><span class="p">())</span> <span class="o">!=</span> <span class="s2">"none"</span><span class="p">:</span>
         <span class="k">match</span> <span class="n">op</span><span class="p">:</span>
-            <span class="k">case</span> <span class="s2">&quot;sum&quot;</span><span class="p">:</span>
+            <span class="k">case</span> <span class="s2">"sum"</span><span class="p">:</span>
                 <span class="n">dist</span><span class="o">.</span><span class="n">all_reduce</span><span class="p">(</span><span class="n">dsink</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="n">dist</span><span class="o">.</span><span class="n">ReduceOp</span><span class="o">.</span><span class="n">SUM</span><span class="p">,</span> <span class="n">group</span><span class="o">=</span><span class="n">world_group</span><span class="p">)</span>
-            <span class="k">case</span> <span class="s2">&quot;avg&quot;</span><span class="p">:</span>
+            <span class="k">case</span> <span class="s2">"avg"</span><span class="p">:</span>
                 <span class="n">dist</span><span class="o">.</span><span class="n">all_reduce</span><span class="p">(</span><span class="n">dsink</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="n">dist</span><span class="o">.</span><span class="n">ReduceOp</span><span class="o">.</span><span class="n">AVG</span><span class="p">,</span> <span class="n">group</span><span class="o">=</span><span class="n">world_group</span><span class="p">)</span>
             <span class="k">case</span><span class="w"> </span><span class="k">_</span><span class="p">:</span>
-                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Unknown all_reduce_op: </span><span class="si">{</span><span class="n">op</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+                <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Unknown all_reduce_op: </span><span class="si">{</span><span class="n">op</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
 <span class="c1"># --- Clear up distributed environment --- #</span>
 

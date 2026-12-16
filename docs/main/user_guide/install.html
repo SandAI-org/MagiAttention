@@ -29,7 +29,7 @@
   <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 <link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
-    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=3ee1c6c6" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
@@ -786,7 +786,7 @@ git<span class="w"> </span>submodule<span class="w"> </span>update<span class="w
 </table>
 </div>
 <p>The runtime check is stricter than pip. pip accepts any combination inside the two <code class="docutils literal notranslate"><span class="pre">requirements.txt</span></code> ranges, but <code class="docutils literal notranslate"><span class="pre">import</span> <span class="pre">magi_attention</span></code> checks the installed pair against this table when it loads the CuTeDSL kernels. If the pair is not in the table, or one of the two packages is not installed, the import raises <code class="docutils literal notranslate"><span class="pre">CuteDslRequirementError</span></code> for every kernel backend. This command installs the newest supported pair:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>--upgrade<span class="w"> </span><span class="s2">&quot;nvidia-cutlass-dsl[cu13]&lt;=4.8.1&quot;</span><span class="w"> </span><span class="s2">&quot;quack-kernels&lt;=0.6.5&quot;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>--upgrade<span class="w"> </span><span class="s2">"nvidia-cutlass-dsl[cu13]&lt;=4.8.1"</span><span class="w"> </span><span class="s2">"quack-kernels&lt;=0.6.5"</span>
 </pre></div>
 </div>
 <p>A fresh <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">-r</span> <span class="pre">requirements.txt</span></code> resolves to the newest pair, 4.8.1 and 0.6.5. In an existing environment, upgrade both packages together with the command above. Do not use <code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">--upgrade</span> <span class="pre">-r</span> <span class="pre">requirements.txt</span></code> for this, because it also upgrades unrelated packages such as <code class="docutils literal notranslate"><span class="pre">setuptools</span></code> and <code class="docutils literal notranslate"><span class="pre">packaging</span></code>.</p>
@@ -807,14 +807,14 @@ git<span class="w"> </span>submodule<span class="w"> </span>update<span class="w
 <p class="admonition-title">Warning</p>
 <p>The <code class="docutils literal notranslate"><span class="pre">FFA_FA4</span></code> backend (<code class="docutils literal notranslate"><span class="pre">flash_attn_cute</span></code>, built from the FlashAttention submodule) requires <code class="docutils literal notranslate"><span class="pre">nvidia-cutlass-dsl&gt;=4.4.2,&lt;4.6.0</span></code>. It uses <code class="docutils literal notranslate"><span class="pre">cute.core.ThrMma</span></code> and <code class="docutils literal notranslate"><span class="pre">cute.make_fragment</span></code>, which 4.6.0 removed. The upper bound can be lifted when the FlashAttention submodule moves to a <code class="docutils literal notranslate"><span class="pre">flash_attn_cute</span></code> release that uses neither API. The package metadata of <code class="docutils literal notranslate"><span class="pre">flash_attn_cute</span></code> declares only the lower bound, so pip does not enforce the upper bound. On 4.6.0 and newer, <code class="docutils literal notranslate"><span class="pre">flash_attn_cute</span></code> fails to import and MagiAttention treats the <code class="docutils literal notranslate"><span class="pre">fa4</span></code> backend as not installed. The other backends keep working if the installed <code class="docutils literal notranslate"><span class="pre">nvidia-cutlass-dsl</span></code> / <code class="docutils literal notranslate"><span class="pre">quack-kernels</span></code> pair is in the table of supported pairs above. If you select the <code class="docutils literal notranslate"><span class="pre">fa4</span></code> backend, MagiAttention raises a <code class="docutils literal notranslate"><span class="pre">RuntimeError</span></code> that names the installed <code class="docutils literal notranslate"><span class="pre">nvidia-cutlass-dsl</span></code> version, the required range, the original import error, and the commands below.</p>
 <p><code class="docutils literal notranslate"><span class="pre">FFA_FA4</span></code> was tested with <code class="docutils literal notranslate"><span class="pre">nvidia-cutlass-dsl</span></code> 4.4.2 only. To use it, install the pair 4.4.2 and 0.4.1, which is also a supported pair for the other backends:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">&quot;nvidia-cutlass-dsl[cu13]==4.4.2&quot;</span><span class="w"> </span><span class="s2">&quot;quack-kernels==0.4.1&quot;</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">"nvidia-cutlass-dsl[cu13]==4.4.2"</span><span class="w"> </span><span class="s2">"quack-kernels==0.4.1"</span>
 </pre></div>
 </div>
 <p>Then install or reinstall <code class="docutils literal notranslate"><span class="pre">flash_attn_cute</span></code> from the MagiAttention source root with the bash script below.</p>
 </div>
 <ul>
 <li><p>bash script:</p>
-<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">ARCHS</span><span class="o">=</span><span class="s2">&quot;sm80,sm100&quot;</span><span class="w"> </span><span class="c1"># if you only want to use in Blackwell, you can set it to &quot;sm100&quot; to speed up the installation; and if you only want to use in Ampere, you can set it to &quot;sm80&quot; accordingly</span>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nv">ARCHS</span><span class="o">=</span><span class="s2">"sm80,sm100"</span><span class="w"> </span><span class="c1"># if you only want to use in Blackwell, you can set it to "sm100" to speed up the installation; and if you only want to use in Ampere, you can set it to "sm80" accordingly</span>
 
 bash<span class="w"> </span>scripts/install_flash_attn_cute.sh<span class="w"> </span><span class="nv">$ARCHS</span>
 </pre></div>
@@ -845,7 +845,7 @@ bash<span class="w"> </span>scripts/install_flash_attn_cute.sh<span class="w"> <
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">MAGI_ATTENTION_PREBUILD_FFA</span><span class="o">=</span><span class="m">0</span><span class="w"> </span><span class="c1"># for now, native ffa does not support Blackwell</span>
 pip<span class="w"> </span>install<span class="w"> </span>--no-build-isolation<span class="w"> </span>.
 
-<span class="nb">export</span><span class="w"> </span><span class="nv">MAGI_ATTENTION_KERNEL_BACKEND</span><span class="o">=</span>fa4<span class="w"> </span><span class="c1"># requires flash_attn_cute, see &quot;Install flash_attn_cute&quot; above</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MAGI_ATTENTION_KERNEL_BACKEND</span><span class="o">=</span>fa4<span class="w"> </span><span class="c1"># requires flash_attn_cute, see "Install flash_attn_cute" above</span>
 </pre></div>
 </div>
 </li>
@@ -854,7 +854,7 @@ pip<span class="w"> </span>install<span class="w"> </span>--no-build-isolation<s
 <span class="nb">export</span><span class="w"> </span><span class="nv">MAGI_ATTENTION_SKIP_MAGI_ATTN_COMM_BUILD</span><span class="o">=</span><span class="m">1</span><span class="w"> </span><span class="c1"># for now, magi_attn_comm does not support Ampere</span>
 pip<span class="w"> </span>install<span class="w"> </span>--no-build-isolation<span class="w"> </span>.
 
-<span class="nb">export</span><span class="w"> </span><span class="nv">MAGI_ATTENTION_KERNEL_BACKEND</span><span class="o">=</span>fa4<span class="w"> </span><span class="c1"># requires flash_attn_cute, see &quot;Install flash_attn_cute&quot; above</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">MAGI_ATTENTION_KERNEL_BACKEND</span><span class="o">=</span>fa4<span class="w"> </span><span class="c1"># requires flash_attn_cute, see "Install flash_attn_cute" above</span>
 </pre></div>
 </div>
 </li>

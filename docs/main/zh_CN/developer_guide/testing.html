@@ -29,7 +29,7 @@
   <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 <link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
-    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=3ee1c6c6" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
@@ -804,7 +804,7 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
 <span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span>full_attn_14k<span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
 
 <span class="c1"># Wildcard matching for multiple attn_configs</span>
-<span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span><span class="s2">&quot;full_attn_*&quot;</span><span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
+<span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span><span class="s2">"full_attn_*"</span><span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
 
 <span class="c1"># Run only head_dim=128</span>
 <span class="nv">MAGI_ATTENTION_TEST_HEAD_DIM</span><span class="o">=</span><span class="m">128</span><span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
@@ -813,18 +813,18 @@ python<span class="w"> </span>-m<span class="w"> </span>pytest<span class="w"> <
 <span class="nv">MAGI_ATTENTION_TEST_NUM_HEADS</span><span class="o">=</span>8_8<span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
 
 <span class="c1"># Run only float16</span>
-<span class="nv">MAGI_ATTENTION_TEST_DTYPE</span><span class="o">=</span><span class="s2">&quot;*float16*&quot;</span><span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
+<span class="nv">MAGI_ATTENTION_TEST_DTYPE</span><span class="o">=</span><span class="s2">"*float16*"</span><span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
 
 <span class="c1"># Run only sdpa_ol backend tests</span>
 <span class="nv">MAGI_ATTENTION_TEST_BACKEND</span><span class="o">=</span>sdpa_ol<span class="w"> </span>pytest<span class="w"> </span>tests/test_pipeline.py
 
 <span class="c1"># Combined filters: full_attn configs + head_dim=64</span>
-<span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span><span class="s2">&quot;full_attn_*&quot;</span><span class="w"> </span><span class="se">\</span>
+<span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span><span class="s2">"full_attn_*"</span><span class="w"> </span><span class="se">\</span>
 <span class="nv">MAGI_ATTENTION_TEST_HEAD_DIM</span><span class="o">=</span><span class="m">64</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>pytest<span class="w"> </span>tests/test_pipeline.py
 
 <span class="c1"># Comma-separated to match multiple values</span>
-<span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span><span class="s2">&quot;full_attn_14k,uneven_full_attn_10k&quot;</span><span class="w"> </span><span class="se">\</span>
+<span class="nv">MAGI_ATTENTION_TEST_ATTN_CONFIG</span><span class="o">=</span><span class="s2">"full_attn_14k,uneven_full_attn_10k"</span><span class="w"> </span><span class="se">\</span>
 <span class="w">    </span>pytest<span class="w"> </span>tests/test_pipeline.py
 </pre></div>
 </div>

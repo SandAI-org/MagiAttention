@@ -29,7 +29,7 @@
   <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 <link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
-    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=3ee1c6c6" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
@@ -1181,8 +1181,8 @@ After initial assignment, the solver performs a bounded number of refinement pas
 <section id="direct-solver-api">
 <h3>Direct Solver API<a class="headerlink" href="#direct-solver-api" title="Link to this heading">#</a></h3>
 <p>For advanced use cases (e.g., simulation, benchmarking, or custom execution pipelines), the solver can be invoked directly:</p>
-<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span> <span class="nn">magi_attention.meta.solver.dynamic_attn_solver</span> <span class="kn">import</span> <span class="n">DynamicAttnSolver</span>
-<span class="kn">from</span> <span class="nn">magi_attention.meta.algorithms</span> <span class="kn">import</span> <span class="n">BinaryGreedyParallelDynamicAttnAlgorithm</span>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.meta.solver.dynamic_attn_solver</span><span class="w"> </span><span class="kn">import</span> <span class="n">DynamicAttnSolver</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">magi_attention.meta.algorithms</span><span class="w"> </span><span class="kn">import</span> <span class="n">BinaryGreedyParallelDynamicAttnAlgorithm</span>
 
 <span class="c1"># Create solver instance</span>
 <span class="n">solver</span> <span class="o">=</span> <span class="n">DynamicAttnSolver</span><span class="p">(</span>
@@ -1195,7 +1195,7 @@ After initial assignment, the solver performs a bounded number of refinement pas
     <span class="n">dispatch_meta_k</span><span class="o">=</span><span class="n">dispatch_meta_k</span><span class="p">,</span>
 <span class="p">)</span>
 
-<span class="c1"># Solve for current layer&#39;s mask</span>
+<span class="c1"># Solve for current layer's mask</span>
 <span class="n">solver</span><span class="o">.</span><span class="n">solve</span><span class="p">(</span><span class="n">q_ranges</span><span class="p">,</span> <span class="n">k_ranges</span><span class="p">,</span> <span class="n">attn_mask_type</span><span class="p">)</span>
 
 <span class="c1"># Extract execution metadata</span>
@@ -1203,7 +1203,7 @@ After initial assignment, the solver performs a bounded number of refinement pas
 <span class="n">comm_meta</span> <span class="o">=</span> <span class="n">solver</span><span class="o">.</span><span class="n">make_comm_meta</span><span class="p">()</span>
 
 <span class="c1"># Optionally visualize the partition result</span>
-<span class="n">solver</span><span class="o">.</span><span class="n">output_solve_result</span><span class="p">(</span><span class="n">visualize</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">save_path</span><span class="o">=</span><span class="s2">&quot;solver_output.png&quot;</span><span class="p">)</span>
+<span class="n">solver</span><span class="o">.</span><span class="n">output_solve_result</span><span class="p">(</span><span class="n">visualize</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">save_path</span><span class="o">=</span><span class="s2">"solver_output.png"</span><span class="p">)</span>
 </pre></div>
 </div>
 </section>

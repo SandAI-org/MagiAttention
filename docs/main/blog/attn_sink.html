@@ -29,7 +29,7 @@
   <link href="../_static/styles/theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 <link href="../_static/styles/pydata-sphinx-theme.css?digest=635c5482e65e7b04ff08" rel="stylesheet" />
 
-    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=82a976d7" />
+    <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=3ee1c6c6" />
     <link rel="stylesheet" type="text/css" href="../_static/copybutton.css?v=76b2166b" />
     <link rel="stylesheet" type="text/css" href="../_static/custom.css?v=53070b4a" />
   
@@ -1426,7 +1426,7 @@ return out, lse
 <span class="c1"># where o.shape = [sq, nhq, d]</span>
 <span class="c1">#       do.shape = [sq, nhq, d]</span>
 <span class="c1">#       delta.shape = [nhq, sq, 1]</span>
-<span class="n">delta</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">((</span><span class="n">o</span> <span class="o">*</span> <span class="n">do</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">lse</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="s2">&quot;sq hq d -&gt; hq sq 1&quot;</span><span class="p">,</span> <span class="s2">&quot;sum&quot;</span><span class="p">)</span>
+<span class="n">delta</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">((</span><span class="n">o</span> <span class="o">*</span> <span class="n">do</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">lse</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="s2">"sq hq d -&gt; hq sq 1"</span><span class="p">,</span> <span class="s2">"sum"</span><span class="p">)</span>
 
 <span class="c1"># calculate p_sink = exp(sink - lse)</span>
 <span class="c1"># where sink.shape = [nhq, sq, s_sink]</span>
@@ -1438,7 +1438,7 @@ return out, lse
 <span class="c1"># where p_sink.shape = [nhq, sq, s_sink]</span>
 <span class="c1">#       delta.shape = [nhq, sq, 1]</span>
 <span class="c1">#       dsink.shape = [s_sink, nhq]</span>
-<span class="n">dsink</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">(</span><span class="n">p_sink</span> <span class="o">*</span> <span class="o">-</span><span class="n">delta</span><span class="p">,</span> <span class="s2">&quot;nhq sq s_sink -&gt; s_sink nhq&quot;</span><span class="p">,</span> <span class="s2">&quot;sum&quot;</span><span class="p">)</span>
+<span class="n">dsink</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">(</span><span class="n">p_sink</span> <span class="o">*</span> <span class="o">-</span><span class="n">delta</span><span class="p">,</span> <span class="s2">"nhq sq s_sink -&gt; s_sink nhq"</span><span class="p">,</span> <span class="s2">"sum"</span><span class="p">)</span>
 
 <span class="k">return</span> <span class="n">dsink</span>
 </pre></div>
@@ -1508,7 +1508,7 @@ return out, lse
 <span class="gi">+ else:</span>
 <span class="w"> </span>   lse = torch.full(
 <span class="w"> </span>       (q.size(0), q.size(1)),
-<span class="w"> </span>       fill_value=float(&quot;-inf&quot;),
+<span class="w"> </span>       fill_value=float("-inf"),
 <span class="w"> </span>       dtype=float32,
 <span class="w"> </span>       device=q.device,
 <span class="w"> </span>   )
