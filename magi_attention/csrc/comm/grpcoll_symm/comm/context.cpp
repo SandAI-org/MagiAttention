@@ -187,27 +187,6 @@ void PooledCudaEvent::wait_if_different_stream(cudaStream_t stream) const {
   CUDA_RUNTIME_CHECK(cudaStreamWaitEvent(stream, event_, 0));
 }
 
-bool PooledCudaEvent::query() const {
-  SYMM_HOST_ASSERT(event_ != nullptr, "Cannot query an empty PooledCudaEvent");
-  if (deferred_wait_hook_) {
-    return false;
-  }
-  if (!recorded_) {
-    return true;
-  }
-  const cudaError_t status = cudaEventQuery(event_);
-  if (status == cudaSuccess) {
-    return true;
-  }
-  if (status == cudaErrorNotReady) {
-    // Clear thread-local runtime error so subsequent kernel launch checks do not observe NotReady.
-    (void)cudaGetLastError();
-    return false;
-  }
-  CUDA_RUNTIME_CHECK(status);
-  return false;
-}
-
 void PooledCudaEvent::release() noexcept {
   if (deferred_wait_hook_) {
     DeferredWaitHook hook = std::exchange(deferred_wait_hook_, nullptr);

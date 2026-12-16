@@ -381,12 +381,8 @@ void finalize_transfer_plan(
 
   plan.can_use_ce = finalize_ce_segments(ce_candidate, plan.ce_segments);
   for (int src = 0; src < world_size; ++src) {
-    if (!recv_splits[src][rank].empty()) {
-      if (src == rank) {
-        plan.has_self_source = true;
-      } else {
-        plan.peers.wait_mask |= static_cast<PeerMask>(1u << src);
-      }
+    if (src != rank && !recv_splits[src][rank].empty()) {
+      plan.peers.wait_mask |= static_cast<PeerMask>(1u << src);
     }
   }
 }
@@ -560,6 +556,8 @@ TransferPlan compile_group_reduce_plan(
 
   const bool candidate_for_ce = (!requires_dtype_cast && !plan.has_lse && plan.input_tb == plan.comm_tb);
   finalize_transfer_plan(send_splits, recv_splits, staging_tokens_per_rank, in_tokens_per_rank[rank], out_tokens_per_rank[rank], lse_row_bytes, candidate_for_ce, plan);
+  const bool has_self_source = !recv_splits[rank][rank].empty();
+  SYMM_HOST_ASSERT(!plan.reduce_splits.empty() || (plan.peers.wait_mask == 0u && !has_self_source), "Empty reduce_splits cannot have active incoming sources");
   return plan;
 }
 

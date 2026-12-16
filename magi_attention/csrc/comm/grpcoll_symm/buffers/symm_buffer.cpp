@@ -40,11 +40,7 @@ namespace {
 
 constexpr size_t kMaxSlotAlignableSize = std::numeric_limits<size_t>::max() - (kSlotAlignBytes - 1);
 
-bool is_supported_cast_data_dtype(at::ScalarType dtype) noexcept {
-  return dtype == at::kBFloat16 || dtype == at::kHalf || dtype == at::kFloat || dtype == at::kDouble;
-}
-
-SymmDType to_symm_dtype(at::ScalarType dtype) {
+std::optional<SymmDType> try_to_symm_dtype(at::ScalarType dtype) noexcept {
   switch (dtype) {
     case at::kBFloat16:
       return SymmDType::kBFloat16;
@@ -55,8 +51,18 @@ SymmDType to_symm_dtype(at::ScalarType dtype) {
     case at::kDouble:
       return SymmDType::kFloat64;
     default:
-      SYMM_HOST_ASSERT(false, "Unsupported ScalarType in grpcoll_symm");
+      return std::nullopt;
   }
+}
+
+bool is_supported_cast_data_dtype(at::ScalarType dtype) noexcept {
+  return try_to_symm_dtype(dtype).has_value();
+}
+
+SymmDType to_symm_dtype(at::ScalarType dtype) {
+  const auto symm_dt = try_to_symm_dtype(dtype);
+  SYMM_HOST_ASSERT(symm_dt.has_value(), "Unsupported ScalarType in grpcoll_symm");
+  return *symm_dt;
 }
 
 SymmReduceOp parse_symm_reduce_op(const std::string& reduce_op) {
@@ -108,11 +114,29 @@ void assert_stream_not_capturing(cudaStream_t stream, const char* op_name) {
   SYMM_HOST_ASSERT(capture_status == cudaStreamCaptureStatusNone, std::string("grpcoll_symm ") + op_name + " does not support CUDA Graph stream capture");
 }
 
-void assert_current_device_matches(int dev_id) {
-  int current_dev = -1;
-  CUDA_RUNTIME_CHECK(cudaGetDevice(&current_dev));
-  SYMM_HOST_ASSERT(
-      current_dev == dev_id, "Current CUDA device (" + std::to_string(current_dev) + ") does not match SymmContext device_id (" + std::to_string(dev_id) + ")");
+struct ScopedCudaDeviceRestore {
+  int prev_dev = -1;
+  bool switched = false;
+
+  explicit ScopedCudaDeviceRestore(int target_dev) noexcept {
+    if (target_dev >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != target_dev) {
+      (void)cudaSetDevice(target_dev);
+      switched = true;
+    }
+  }
+
+  ScopedCudaDeviceRestore(const ScopedCudaDeviceRestore&) = delete;
+  ScopedCudaDeviceRestore& operator=(const ScopedCudaDeviceRestore&) = delete;
+
+  ~ScopedCudaDeviceRestore() noexcept {
+    if (switched) {
+      (void)cudaSetDevice(prev_dev);
+    }
+  }
+};
+
+std::string indexed_label(const char* name, size_t idx) {
+  return std::string(name) + "[" + std::to_string(idx) + "]";
 }
 
 size_t compute_tensor_token_bytes(const at::Tensor& t) {
@@ -131,18 +155,18 @@ size_t compute_tensor_token_bytes(const at::Tensor& t) {
 }
 
 size_t validate_input_group_tensor(const at::Tensor& x, int g, int dev_id, size_t expected_tb, std::optional<at::ScalarType> expected_dtype = std::nullopt) {
-  const std::string prefix = "input[" + std::to_string(g) + "]";
-  SYMM_HOST_ASSERT(x.defined() && x.is_cuda() && x.get_device() == dev_id, prefix + " must be a defined CUDA tensor on SymmContext device");
-  SYMM_HOST_ASSERT(is_supported_cast_data_dtype(x.scalar_type()), prefix + " dtype must be one of bf16, fp16, fp32, fp64");
+  const size_t gu = static_cast<size_t>(g);
+  SYMM_HOST_ASSERT(x.defined() && x.is_cuda() && x.get_device() == dev_id, indexed_label("input", gu) + " must be a defined CUDA tensor on SymmContext device");
+  SYMM_HOST_ASSERT(is_supported_cast_data_dtype(x.scalar_type()), indexed_label("input", gu) + " dtype must be one of bf16, fp16, fp32, fp64");
   if (expected_dtype.has_value()) {
     SYMM_HOST_ASSERT(x.scalar_type() == *expected_dtype, "group_reduce requires identical dtype across all input groups");
   }
-  SYMM_HOST_ASSERT(x.is_contiguous(), prefix + " must be contiguous");
+  SYMM_HOST_ASSERT(x.is_contiguous(), indexed_label("input", gu) + " must be contiguous");
 
   const size_t tb = compute_tensor_token_bytes(x);
-  SYMM_HOST_ASSERT(tb > 0 && tb % kDataUnitBytes == 0, prefix + " per-token byte size (" + std::to_string(tb) + ") must be divisible by 16");
-  SYMM_HOST_ASSERT(tb == expected_tb, prefix + " per-token byte size does not match plan.input_tb");
-  SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.data_ptr()) % kDataUnitBytes == 0, prefix + " data_ptr must be 16-byte aligned");
+  SYMM_HOST_ASSERT(tb > 0 && tb % kDataUnitBytes == 0, indexed_label("input", gu) + " per-token byte size (" + std::to_string(tb) + ") must be divisible by 16");
+  SYMM_HOST_ASSERT(tb == expected_tb, indexed_label("input", gu) + " per-token byte size does not match plan.input_tb");
+  SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(x.data_ptr()) % kDataUnitBytes == 0, indexed_label("input", gu) + " data_ptr must be 16-byte aligned");
   return tb;
 }
 
@@ -155,22 +179,22 @@ at::ScalarType validate_output_groups(const std::vector<at::Tensor>& outs, const
   for (size_t g = 0; g < outs.size(); ++g) {
     const at::Tensor& out_g = outs[g];
     const at::Tensor& in_g = ins[g];
-    const std::string prefix = "output[" + std::to_string(g) + "]";
-    SYMM_HOST_ASSERT(out_g.defined() && out_g.is_cuda() && out_g.get_device() == dev_id, prefix + " must be a defined CUDA tensor on SymmContext device");
+    SYMM_HOST_ASSERT(
+        out_g.defined() && out_g.is_cuda() && out_g.get_device() == dev_id, indexed_label("output", g) + " must be a defined CUDA tensor on SymmContext device");
     if (is_reduce) {
       SYMM_HOST_ASSERT(out_g.scalar_type() == eff_out_sc, "group_reduce requires identical dtype across all output groups");
     } else {
-      SYMM_HOST_ASSERT(out_g.scalar_type() == in_g.scalar_type(), prefix + " dtype must match input dtype");
+      SYMM_HOST_ASSERT(out_g.scalar_type() == in_g.scalar_type(), indexed_label("output", g) + " dtype must match input dtype");
     }
-    SYMM_HOST_ASSERT(out_g.dim() == in_g.dim() && out_g.is_contiguous(), prefix + " must be contiguous with same rank as input");
-    SYMM_HOST_ASSERT(out_g.sizes().slice(1) == in_g.sizes().slice(1), prefix + " trailing shape must match input trailing shape");
+    SYMM_HOST_ASSERT(out_g.dim() == in_g.dim() && out_g.is_contiguous(), indexed_label("output", g) + " must be contiguous with same rank as input");
+    SYMM_HOST_ASSERT(out_g.sizes().slice(1) == in_g.sizes().slice(1), indexed_label("output", g) + " trailing shape must match input trailing shape");
     if (is_reduce) {
       SYMM_HOST_ASSERT(out_g.size(0) == outs[0].size(0), "group_reduce requires identical token count across all output groups");
     }
     SYMM_HOST_ASSERT(
         out_g.size(0) >= static_cast<int64_t>(min_out_tokens),
-        prefix + ".size(0) (" + std::to_string(out_g.size(0)) + ") must be >= plan.out_num_tokens (" + std::to_string(min_out_tokens) + ")");
-    SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(out_g.data_ptr()) % kDataUnitBytes == 0, prefix + " data_ptr must be 16-byte aligned");
+        indexed_label("output", g) + ".size(0) (" + std::to_string(out_g.size(0)) + ") must be >= plan.out_num_tokens (" + std::to_string(min_out_tokens) + ")");
+    SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(out_g.data_ptr()) % kDataUnitBytes == 0, indexed_label("output", g) + " data_ptr must be 16-byte aligned");
   }
   return eff_out_sc;
 }
@@ -179,21 +203,22 @@ void validate_lse_tensor(const at::Tensor& lse, const TransferPlan& plan, int de
   const bool is_out = match_input_dtype.has_value();
   const bool exact_tokens = !is_out && (plan.kind == TransferPlanKind::kCast);
   const size_t expected_tokens = is_out ? plan.out_num_tokens : plan.in_num_tokens;
-  const std::string label(is_out ? "output_lse" : "input_lse");
-  SYMM_HOST_ASSERT(lse.defined() && lse.is_cuda() && lse.get_device() == dev_id, label + " must be a defined CUDA tensor on SymmContext device");
+  const char* label = is_out ? "output_lse" : "input_lse";
+  SYMM_HOST_ASSERT(lse.defined() && lse.is_cuda() && lse.get_device() == dev_id, std::string(label) + " must be a defined CUDA tensor on SymmContext device");
   if (is_out) {
-    SYMM_HOST_ASSERT(lse.scalar_type() == *match_input_dtype, label + " dtype must match input_lse dtype");
+    SYMM_HOST_ASSERT(lse.scalar_type() == *match_input_dtype, std::string(label) + " dtype must match input_lse dtype");
   }
-  SYMM_HOST_ASSERT(lse.dim() == 2 && lse.is_contiguous(), label + " must be a 2D contiguous tensor");
+  SYMM_HOST_ASSERT(lse.dim() == 2 && lse.is_contiguous(), std::string(label) + " must be a 2D contiguous tensor");
   if (!is_out) {
-    SYMM_HOST_ASSERT(lse.scalar_type() == at::kFloat || lse.scalar_type() == at::kDouble, label + " dtype must be float32 or float64");
-    SYMM_HOST_ASSERT(static_cast<size_t>(lse.element_size()) == plan.lse_elem_bytes, label + " element size does not match plan.lse_elem_bytes");
+    SYMM_HOST_ASSERT(lse.scalar_type() == at::kFloat || lse.scalar_type() == at::kDouble, std::string(label) + " dtype must be float32 or float64");
+    SYMM_HOST_ASSERT(static_cast<size_t>(lse.element_size()) == plan.lse_elem_bytes, std::string(label) + " element size does not match plan.lse_elem_bytes");
   }
   const bool rows_ok = exact_tokens ? (static_cast<size_t>(lse.size(0)) == expected_tokens) : (lse.size(0) >= static_cast<int64_t>(expected_tokens));
   SYMM_HOST_ASSERT(
       rows_ok && static_cast<size_t>(lse.size(1)) == plan.num_heads,
-      label + (exact_tokens ? " shape must equal [" : " shape must satisfy [>= ") + (is_out ? "plan.out_num_tokens" : "plan.in_num_tokens") + ", plan.num_heads]");
-  SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(lse.data_ptr()) % plan.lse_elem_bytes == 0, label + " data_ptr must be aligned to sizeof(LseT)");
+      std::string(label) + (exact_tokens ? " shape must equal [" : " shape must satisfy [>= ") + (is_out ? "plan.out_num_tokens" : "plan.in_num_tokens") +
+          ", plan.num_heads]");
+  SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(lse.data_ptr()) % plan.lse_elem_bytes == 0, std::string(label) + " data_ptr must be aligned to sizeof(LseT)");
 }
 
 using GroupSizes = std::array<size_t, kMaxDataGroups>;
@@ -219,19 +244,15 @@ void validate_plan_and_timeout(const TransferPlan& plan, TransferPlanKind expect
   SYMM_HOST_ASSERT(num_groups >= 1 && num_groups <= kMaxDataGroups && num_groups == plan.num_groups, "inputs group count must be in [1, 3] and match plan.num_groups");
 }
 
-GroupSizes compute_and_validate_group_tb(const GroupSizes& elems_per_token, int num_groups, size_t elem_bytes, const GroupSizes& plan_tb, const char* field_name) {
-  std::array<size_t, kMaxDataGroups> out = {0, 0, 0};
-  const std::string label(field_name);
+void validate_group_tb(const GroupSizes& elems_per_token, int num_groups, size_t elem_bytes, const GroupSizes& plan_tb, const char* field_name) {
   for (int g = 0; g < num_groups; ++g) {
-    const size_t elems_g = elems_per_token[static_cast<size_t>(g)];
-    SYMM_HOST_ASSERT(elems_g <= std::numeric_limits<size_t>::max() / elem_bytes, label + " byte size overflow");
+    const size_t gu = static_cast<size_t>(g);
+    const size_t elems_g = elems_per_token[gu];
+    SYMM_HOST_ASSERT(elems_g <= std::numeric_limits<size_t>::max() / elem_bytes, std::string(field_name) + " byte size overflow");
     const size_t tb_g = elems_g * elem_bytes;
-    const std::string idx_label = label + "[" + std::to_string(g) + "]";
-    SYMM_HOST_ASSERT(tb_g > 0 && tb_g % kDataUnitBytes == 0, idx_label + " (" + std::to_string(tb_g) + ") must be > 0 and divisible by 16");
-    SYMM_HOST_ASSERT(tb_g == plan_tb[static_cast<size_t>(g)], idx_label + " does not match plan." + label);
-    out[static_cast<size_t>(g)] = tb_g;
+    SYMM_HOST_ASSERT(tb_g > 0 && tb_g % kDataUnitBytes == 0, indexed_label(field_name, gu) + " (" + std::to_string(tb_g) + ") must be > 0 and divisible by 16");
+    SYMM_HOST_ASSERT(tb_g == plan_tb[gu], indexed_label(field_name, gu) + " does not match plan." + field_name);
   }
-  return out;
 }
 
 template <typename T>
@@ -260,12 +281,11 @@ std::vector<int64_t> make_token_replaced_shape(const at::Tensor& proto, size_t n
   return sizes;
 }
 
-std::vector<at::Tensor> allocate_group_outputs(const std::vector<at::Tensor>& inputs, size_t out_num_tokens, std::optional<at::ScalarType> override_dt = std::nullopt) {
+std::vector<at::Tensor> allocate_group_outputs(const std::vector<at::Tensor>& inputs, size_t out_num_tokens) {
   std::vector<at::Tensor> allocated_outputs;
   allocated_outputs.reserve(inputs.size());
   for (const at::Tensor& in_g : inputs) {
-    const auto opts = override_dt.has_value() ? in_g.options().dtype(*override_dt) : in_g.options();
-    at::Tensor allocated = at::empty(make_token_replaced_shape(in_g, out_num_tokens), opts);
+    at::Tensor allocated = at::empty(make_token_replaced_shape(in_g, out_num_tokens), in_g.options());
     SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(allocated.data_ptr()) % kDataUnitBytes == 0, "Internally allocated output tensor is not 16-byte aligned");
     allocated_outputs.push_back(std::move(allocated));
   }
@@ -288,18 +308,11 @@ void record_tensors_on_stream(
   }
 }
 
-std::array<const void*, kMaxDataGroups> extract_const_data_ptrs(const std::vector<at::Tensor>& tensors) {
-  std::array<const void*, kMaxDataGroups> ptrs = {nullptr, nullptr, nullptr};
+template <typename PtrT>
+std::array<PtrT, kMaxDataGroups> extract_data_ptrs(const std::vector<at::Tensor>& tensors) {
+  std::array<PtrT, kMaxDataGroups> ptrs = {nullptr, nullptr, nullptr};
   for (size_t g = 0; g < tensors.size(); ++g) {
     ptrs[g] = tensors[g].data_ptr();
-  }
-  return ptrs;
-}
-
-std::array<void*, kMaxDataGroups> extract_mutable_data_ptrs(const std::vector<at::Tensor>& tensors, int num_groups) {
-  std::array<void*, kMaxDataGroups> ptrs = {nullptr, nullptr, nullptr};
-  for (int g = 0; g < num_groups; ++g) {
-    ptrs[static_cast<size_t>(g)] = tensors[static_cast<size_t>(g)].data_ptr();
   }
   return ptrs;
 }
@@ -337,7 +350,7 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
     peer_ws_addrs_.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_workspace(r));
   }
   if (const size_t win_bytes = ctx_->data_window_size(buf_idx_); win_bytes > 0) {
-    slot_stride_bytes_ = (win_bytes / static_cast<size_t>(num_slots_)) & ~(kSlotAlignBytes - 1);
+    refresh_data_window_cache(win_bytes);
   }
 
   try {
@@ -347,9 +360,8 @@ SymmBuffer::SymmBuffer(std::shared_ptr<SymmContext> ctx, int buf_idx, int num_sl
     for (int s = 0; s < num_slots_; ++s) {
       SlotState& slot = slots_[static_cast<size_t>(s)];
       slot.ev_in = ctx_->acquire_event();
-      slot.ev_sent = ctx_->acquire_event();
+      slot.ev_ready = ctx_->acquire_event();
       slot.ev_release = ctx_->acquire_event();
-      slot.ev_recv_ready = ctx_->acquire_event();
     }
   } catch (...) {
     release_buffer_resources();
@@ -389,16 +401,17 @@ void SymmBuffer::release_buffer_resources() {
 
   for (int s = 0; s < num_slots_; ++s) {
     SlotState& slot = slots_[static_cast<size_t>(s)];
-    slot.ev_sent.release();
     slot.ev_in.release();
+    slot.ev_ready.release();
     slot.ev_release.release();
-    slot.ev_recv_ready.release();
     slot.deferred_reduce.reset();
     slot.zero_copy_epoch = 0;
   }
   if (ctx_ != nullptr) {
     ctx_->detach_buffer(buf_idx_, num_slots_, epoch_);
   }
+  slot_stride_bytes_ = 0;
+  peer_data_addrs_ = LsaPeerAddrs{};
 }
 
 void SymmBuffer::destroy_impl(bool from_dtor) {
@@ -409,33 +422,26 @@ void SymmBuffer::destroy_impl(bool from_dtor) {
     assert_no_active_zero_copy_slots("Cannot destroy SymmBuffer", "; call work.release() before releasing buffer");
   }
 
-  const int dev_id = ctx_ != nullptr ? ctx_->device_id() : -1;
-  int prev_dev = -1;
-  const bool has_cuda_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
-  if (has_cuda_ctx && dev_id >= 0 && prev_dev != dev_id) {
-    (void)cudaSetDevice(dev_id);
-  }
-
-  if (ctx_ != nullptr && !ctx_->is_closed()) {
-    if (!from_dtor) {
-      flush_all_deferred_reduces(/*from_release=*/false);
-      CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
-    } else {
-      try {
-        flush_all_deferred_reduces(/*from_release=*/true);
-      } catch (...) {
-      }
-      const cudaError_t sync_err = cudaDeviceSynchronize();
-      if (sync_err != cudaSuccess && sync_err != cudaErrorCudartUnloading) {
-        (void)cudaGetLastError();
+  {
+    ScopedCudaDeviceRestore dev_guard(ctx_ != nullptr ? ctx_->device_id() : -1);
+    if (ctx_ != nullptr && !ctx_->is_closed()) {
+      if (!from_dtor) {
+        flush_all_deferred_reduces(/*from_release=*/false);
+        CUDA_RUNTIME_CHECK(cudaDeviceSynchronize());
+      } else {
+        try {
+          flush_all_deferred_reduces(/*from_release=*/true);
+        } catch (...) {
+        }
+        const cudaError_t sync_err = cudaDeviceSynchronize();
+        if (sync_err != cudaSuccess && sync_err != cudaErrorCudartUnloading) {
+          (void)cudaGetLastError();
+        }
       }
     }
+    release_buffer_resources();
   }
 
-  release_buffer_resources();
-  if (has_cuda_ctx && dev_id >= 0 && prev_dev != dev_id) {
-    (void)cudaSetDevice(prev_dev);
-  }
   ctx_.reset();
   destroyed_ = true;
 }
@@ -446,8 +452,20 @@ bool SymmBuffer::is_slot_in_use(int slot_idx) const {
   return slots_[static_cast<size_t>(slot_idx)].zero_copy_epoch != 0;
 }
 
+void SymmBuffer::refresh_data_window_cache(size_t registered_win) {
+  slot_stride_bytes_ = (registered_win / static_cast<size_t>(num_slots_)) & ~(kSlotAlignBytes - 1);
+  peer_data_addrs_ = LsaPeerAddrs{};
+  for (int r = 0; r < ctx_->group_size(); ++r) {
+    peer_data_addrs_.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_data_ptr(buf_idx_, r));
+  }
+}
+
 size_t SymmBuffer::ensure_capacity(size_t min_slot_bytes) {
   check_alive();
+  const size_t current_win = ctx_->data_window_size(buf_idx_);
+  if (slot_stride_bytes_ > 0 && min_slot_bytes <= slot_stride_bytes_) {
+    return current_win;
+  }
   SYMM_HOST_ASSERT(min_slot_bytes <= kMaxSlotAlignableSize, "min_slot_bytes overflows kSlotAlignBytes alignment");
 
   const size_t aligned_slot = align_up(min_slot_bytes, kSlotAlignBytes);
@@ -455,14 +473,14 @@ size_t SymmBuffer::ensure_capacity(size_t min_slot_bytes) {
   SYMM_HOST_ASSERT(aligned_slot <= kMaxSlotAlignableSize / slots_u, "num_slots * min_slot_bytes overflows size_t");
 
   const size_t target_win = align_up(std::max<size_t>(kWinAlignBytes, slots_u * aligned_slot), kSlotAlignBytes);
-  if (target_win > ctx_->data_window_size(buf_idx_)) {
+  size_t registered_win = current_win;
+  if (target_win > current_win) {
     assert_no_active_zero_copy_slots("Cannot grow symmetric data window");
     flush_all_deferred_reduces(/*from_release=*/false);
-    ctx_->ensure_data_window(buf_idx_, target_win);
+    registered_win = ctx_->ensure_data_window(buf_idx_, target_win);
   }
 
-  const size_t registered_win = ctx_->data_window_size(buf_idx_);
-  slot_stride_bytes_ = (registered_win / slots_u) & ~(kSlotAlignBytes - 1);
+  refresh_data_window_cache(registered_win);
   SYMM_HOST_ASSERT(slot_stride_bytes_ >= aligned_slot, "Computed slot_stride_bytes is smaller than aligned_slot");
   return registered_win;
 }
@@ -470,14 +488,12 @@ size_t SymmBuffer::ensure_capacity(size_t min_slot_bytes) {
 at::cuda::CUDAStream SymmBuffer::enter_collective_stream(const SharedPreparedPlan& prepared, TransferPlanKind kind, const char* op, int64_t timeout_ms, size_t n_in)
     const {
   const int dev_id = ctx_->device_id();
-  assert_current_device_matches(dev_id);
   at::cuda::CUDAStream caller_stream = at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_id));
   assert_stream_not_capturing(caller_stream.stream(), op);
   SYMM_HOST_ASSERT(prepared != nullptr, std::string("SymmBuffer::") + op + " requires a non-null PreparedPlan");
   SYMM_HOST_ASSERT(
       prepared->buffer_instance_id() == buffer_instance_id_,
       "PreparedPlan belongs to SymmBuffer instance " + std::to_string(prepared->buffer_instance_id()) + ", expected " + std::to_string(buffer_instance_id_));
-  SYMM_HOST_ASSERT(prepared->device_id() == dev_id, std::string("PreparedPlan device_id does not match SymmBuffer::") + op);
   validate_plan_and_timeout(prepared->plan(), kind, op, *ctx_, timeout_ms, n_in);
   return caller_stream;
 }
@@ -509,17 +525,14 @@ void SymmBuffer::emit_reduce_data_ready_wait(cudaStream_t s, int slot_idx, const
 void SymmBuffer::run_reduce_epilogue(cudaStream_t s, int slot_idx, const DeferredReduceState& st, int ctas) {
   const TransferPlan& plan = st.plan->plan();
   if (plan.out_num_tokens == 0 || plan.reduce_splits.empty()) {
-    release_slot_on_stream(slot_idx, st.epoch, s);
-    last_reduce_epilogue_event_.record(s);
+    publish_release_to_peers(slot_idx, st.epoch, s);
     return;
   }
 
   const int ws = ctx_->group_size();
   SymmWorkspace* local_ws = ctx_->local_workspace();
   uint32_t* cta_done = ws > 1 ? local_ws->reduce_cta_done_counter_ptr(buf_idx_, slot_idx) : nullptr;
-  const auto out_ptrs = extract_mutable_data_ptrs(st.result_outputs, plan.num_groups);
-  SlotState& slot = slots_[static_cast<size_t>(slot_idx)];
-  slot.ev_release.wait_if_different_stream(s);
+  const auto out_ptrs = extract_data_ptrs<void*>(st.result_outputs);
 
   launch_reduce_owner(
       s,
@@ -540,10 +553,7 @@ void SymmBuffer::run_reduce_epilogue(cudaStream_t s, int slot_idx, const Deferre
       st.plan->reduce_group_base_units(),
       st.out_symm_dtype,
       st.comm_symm_dtype,
-      st.lse_symm_dtype,
       st.symm_op,
-      st.acc_reduce,
-      st.deterministic,
       buf_idx_,
       slot_idx,
       plan.rank,
@@ -551,10 +561,6 @@ void SymmBuffer::run_reduce_epilogue(cudaStream_t s, int slot_idx, const Deferre
       st.epoch,
       ctas,
       st.reduce_kernel);
-  last_reduce_epilogue_event_.record(s);
-  if (ws > 1) {
-    slot.ev_release.record(s);
-  }
 }
 
 SymmBuffer::ReduceReturnTuple SymmBuffer::commit_deferred(int slot_idx, DeferredReduceState st, SharedEvent ev) {
@@ -593,10 +599,7 @@ bool SymmBuffer::flush_deferred_reduce_slot(int slot_idx, cudaStream_t wait_stre
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(dev_id));
   cudaStream_t exec_stream = use_wait_stream ? wait_stream : ctx_->reduce_stream().stream();
 
-  if (exec_stream != caller_raw) {
-    slot.ev_in.wait(exec_stream);
-  }
-  slot.ev_sent.wait_if_different_stream(exec_stream);
+  slot.ev_ready.wait_if_different_stream(exec_stream);
   last_reduce_epilogue_event_.wait_if_different_stream(exec_stream);
   emit_reduce_data_ready_wait(exec_stream, slot_idx, st, "reduce_deferred_data_ready");
 
@@ -606,13 +609,17 @@ bool SymmBuffer::flush_deferred_reduce_slot(int slot_idx, cudaStream_t wait_stre
       : (exec_stream == caller_raw ? st.caller_stream
                                    : (exec_stream == nullptr ? at::cuda::getDefaultCUDAStream(c10_dev) : at::cuda::getStreamFromExternal(exec_stream, c10_dev)));
 
-  st.plan->ensure_ready_on_stream(exec_cuda_stream);
+  if (exec_stream != ctx_->comm_stream(buf_idx_).stream()) {
+    st.plan->record_on_stream(exec_cuda_stream);
+  }
   if (!use_wait_stream || exec_stream != caller_raw) {
     record_tensors_on_stream(st.result_outputs, st.result_output_lse, exec_cuda_stream);
   }
 
   const int max_ctas = use_wait_stream ? device_num_sms_ : kDefaultReduceOwnerMaxCtas;
   run_reduce_epilogue(exec_stream, slot_idx, st, max_ctas);
+  last_reduce_epilogue_event_.record(exec_stream);
+  slot.ev_release.record(exec_stream);
   if (auto locked_done = st.done_ev_weak.lock()) {
     locked_done->clear_deferred_wait_hook();
     if (!skip_done_record) {
@@ -685,7 +692,6 @@ std::shared_ptr<PreparedPlan> SymmBuffer::prepare_plan(const TransferPlan& plan)
 
   const auto dev_opts = torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA, dev_id);
   at::Tensor dev_buf = at::empty({static_cast<int64_t>(total_bytes)}, dev_opts);
-  PooledCudaEvent upload_done_ev{};
   const uint8_t* dev_base = nullptr;
   if (total_bytes > 0) {
     const auto host_opts = torch::TensorOptions().dtype(torch::kByte).device(torch::kCPU).pinned_memory(true);
@@ -698,8 +704,6 @@ std::shared_ptr<PreparedPlan> SymmBuffer::prepare_plan(const TransferPlan& plan)
     }
     SYMM_HOST_ASSERT(reinterpret_cast<uintptr_t>(dev_buf.data_ptr()) % kDataUnitBytes == 0, "Uploaded plan descriptor tensor must be 16-byte aligned");
     dev_buf.copy_(host_pinned, /*non_blocking=*/true);
-    upload_done_ev = ctx_->acquire_event();
-    upload_done_ev.record(comm_stream.stream());
     dev_base = static_cast<const uint8_t*>(dev_buf.data_ptr());
   }
 
@@ -711,9 +715,7 @@ std::shared_ptr<PreparedPlan> SymmBuffer::prepare_plan(const TransferPlan& plan)
   return std::shared_ptr<PreparedPlan>(new PreparedPlan(
       plan,
       std::move(dev_buf),
-      std::move(upload_done_ev),
       buffer_instance_id_,
-      dev_id,
       static_cast<const ChunkTask*>(section_ptr(sections[0])),
       static_cast<const ReduceSplitDesc*>(section_ptr(sections[1])),
       static_cast<const ReduceSrcEntry*>(section_ptr(sections[2])),
@@ -736,7 +738,7 @@ int SymmBuffer::prepare_next_slot() {
 LsaPeerAddrs SymmBuffer::make_slot_peer_addrs(int world_size, size_t slot_byte_base) const {
   LsaPeerAddrs slot_peer_addrs{};
   for (int r = 0; r < world_size; ++r) {
-    slot_peer_addrs.addr[r] = reinterpret_cast<uintptr_t>(ctx_->peer_data_ptr(buf_idx_, r)) + slot_byte_base;
+    slot_peer_addrs.addr[r] = peer_data_addrs_.addr[r] + slot_byte_base;
   }
   return slot_peer_addrs;
 }
@@ -777,19 +779,16 @@ void SymmBuffer::emit_phase_d_credit_wait(cudaStream_t s, const SlotStepCtx& ste
   if (step.epoch <= num_slots_u64) {
     return;
   }
-  slots_[static_cast<size_t>(step.slot_idx)].ev_release.wait_if_different_stream(s);
+  // Only the next reuse needs this fence. Copy-out casts leave no new local release event.
+  slots_[static_cast<size_t>(step.slot_idx)].ev_release.wait_and_reset(s);
   if (!fuse_in_kernel) {
     emit_wait_epoch(s, step.plan.peers.notify_mask, step, phase_name, step.epoch - num_slots_u64, /*wait_released_from=*/true);
   }
 }
 
-void SymmBuffer::emit_ce_send(
-    const at::cuda::CUDAStream& exec_s,
-    const SlotStepCtx& step,
-    PeerMask mask,
-    const CeSegList& segs,
-    const DataConstPtrs& in_ptrs,
-    const void* lse) {
+void SymmBuffer::emit_ce_send(const at::cuda::CUDAStream& exec_s, const SlotStepCtx& step, const DataConstPtrs& in_ptrs, const void* lse) {
+  const auto& segs = step.plan.ce_segments;
+  const PeerMask mask = step.plan.peers.notify_mask;
   cudaStream_t raw_stream = exec_s.stream();
   if (step.kb.has_value()) {
     c10::cuda::CUDAStreamGuard stream_guard(exec_s);
@@ -862,16 +861,14 @@ void SymmBuffer::emit_send(
     const SharedPreparedPlan& prepared,
     size_t slot_byte_base,
     const DataConstPtrs& in_ptrs,
-    const void* in_lse_ptr,
-    SymmDType in_dt,
-    SymmDType comm_dt) {
+    const void* in_lse_ptr) {
   const TransferPlan& plan = step.plan;
   const bool is_reduce = (plan.kind == TransferPlanKind::kReduce);
   const cudaStream_t raw_stream = exec_s.stream();
   emit_phase_d_credit_wait(raw_stream, step, send_backend != SendBackend::kCopyEngine, is_reduce ? "reduce_phase_d_released_from" : "cast_phase_d_released_from");
 
   if (send_backend == SendBackend::kCopyEngine) {
-    emit_ce_send(exec_s, step, plan.peers.notify_mask, plan.ce_segments, in_ptrs, is_reduce ? nullptr : in_lse_ptr);
+    emit_ce_send(exec_s, step, in_ptrs, is_reduce ? nullptr : in_lse_ptr);
     return;
   }
 
@@ -882,28 +879,23 @@ void SymmBuffer::emit_send(
   if (send_backend == SendBackend::kTma) {
     launch_cast_tma_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, slot_addrs, peer_ws_addrs_, ctrl, step.send_kernel);
   } else {
-    launch_reduce_cast_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, in_dt, comm_dt, slot_addrs, peer_ws_addrs_, ctrl, step.send_kernel);
+    launch_reduce_cast_send(raw_stream, d_tasks, n_tasks, in_ptrs, in_lse_ptr, slot_addrs, peer_ws_addrs_, ctrl, step.send_kernel);
   }
 }
 
-void SymmBuffer::release_slot_on_stream(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream) {
+void SymmBuffer::publish_release_to_peers(int slot_idx, uint64_t epoch_val, cudaStream_t release_stream) {
   const int ws = ctx_->group_size();
-  if (ws <= 1) {
-    return;
-  }
-  SlotState& slot = slots_[static_cast<size_t>(slot_idx)];
-  slot.ev_release.wait_if_different_stream(release_stream);
-
-  const int self_rank = ctx_->group_rank();
-  uint64_t* rel_dsts[kMaxLsaRanks];
-  size_t dst_count = 0;
-  for (int r = 0; r < ws; ++r) {
-    if (r != self_rank) {
-      rel_dsts[dst_count++] = SymmWorkspace::released_from_ptr(ctx_->peer_workspace(r), buf_idx_, slot_idx, self_rank);
+  if (ws > 1) {
+    const int self_rank = ctx_->group_rank();
+    uint64_t* rel_dsts[kMaxLsaRanks];
+    size_t dst_count = 0;
+    for (int r = 0; r < ws; ++r) {
+      if (r != self_rank) {
+        rel_dsts[dst_count++] = SymmWorkspace::released_from_ptr(ctx_->peer_workspace(r), buf_idx_, slot_idx, self_rank);
+      }
     }
+    stream_write_value64_batch(reinterpret_cast<CUstream>(release_stream), rel_dsts, dst_count, epoch_val);
   }
-  stream_write_value64_batch(reinterpret_cast<CUstream>(release_stream), rel_dsts, dst_count, epoch_val);
-  slot.ev_release.record(release_stream);
 }
 
 void SymmBuffer::release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_t release_stream) {
@@ -927,8 +919,9 @@ void SymmBuffer::release_slot(int slot_idx, uint64_t expected_epoch, cudaStream_
   c10::cuda::CUDAGuard guard(static_cast<c10::DeviceIndex>(ctx_->device_id()));
   assert_stream_not_capturing(release_stream, "release_slot");
 
-  slot.ev_recv_ready.wait_if_different_stream(release_stream);
-  release_slot_on_stream(slot_idx, expected_epoch, release_stream);
+  slot.ev_ready.wait_if_different_stream(release_stream);
+  publish_release_to_peers(slot_idx, expected_epoch, release_stream);
+  slot.ev_release.record(release_stream);
   slot.zero_copy_epoch = 0;
   ctx_->release_slot_lease(buf_idx_);
 }
@@ -994,14 +987,10 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   const size_t s_idx = static_cast<size_t>(s);
   ensure_capacity(plan.max_slot_bytes);
   const size_t slot_byte_base = s_idx * slot_stride_bytes_;
-  uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
+  uint8_t* local_slot_base = reinterpret_cast<uint8_t*>(peer_data_addrs_.addr[ctx_->group_rank()] + slot_byte_base);
 
   at::cuda::CUDAStream exec_cuda_stream = ctx_->comm_stream(buf_idx_);
   cudaStream_t raw_exec_stream = exec_cuda_stream.stream();
-
-  if (send_backend != SendBackend::kCopyEngine) {
-    prepared_plan->ensure_ready_on_stream(exec_cuda_stream);
-  }
 
   std::vector<at::Tensor> result_outputs;
   std::optional<at::Tensor> result_output_lse;
@@ -1044,7 +1033,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
   }
 
   // Phase D & E: Slot credit wait, send payload, and publish data_ready_epoch = e.
-  const DataConstPtrs in_ptrs = extract_const_data_ptrs(inputs);
+  const DataConstPtrs in_ptrs = extract_data_ptrs<const void*>(inputs);
   const void* in_lse_ptr = plan.has_lse ? input_lse->data_ptr() : nullptr;
   emit_send(exec_cuda_stream, step, send_backend, prepared_plan, slot_byte_base, in_ptrs, in_lse_ptr);
 
@@ -1055,7 +1044,7 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
 
   // Phase G, H & I: Commit zero-copy lease OR copy out & release slot, then record completion event.
   if (zero_copy) {
-    slot.ev_recv_ready.record(raw_exec_stream);
+    slot.ev_ready.record(raw_exec_stream);
     ctx_->acquire_slot_lease(buf_idx_);
     slot.zero_copy_epoch = e;
   } else {
@@ -1072,7 +1061,8 @@ SymmBuffer::CastReturnTuple SymmBuffer::group_cast(
     if (plan.has_lse && plan.local_slot_layout.lse_bytes > 0) {
       CUDA_RUNTIME_CHECK(cudaMemcpyAsync(result_output_lse->data_ptr(), local_slot_base, plan.local_slot_layout.lse_bytes, cudaMemcpyDeviceToDevice, raw_exec_stream));
     }
-    release_slot_on_stream(s, e, raw_exec_stream);
+    // Copy-out and the next send use the same comm stream.
+    publish_release_to_peers(s, e, raw_exec_stream);
   }
 
   done_ev->record(raw_exec_stream);
@@ -1132,7 +1122,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
 
   const at::ScalarType eff_comm_sc = comm_dtype.value_or(in_sc);
   SYMM_HOST_ASSERT(is_supported_cast_data_dtype(eff_comm_sc), "comm_dtype must be one of bf16, fp16, fp32, fp64");
-  (void)compute_and_validate_group_tb(elems_per_token, num_groups, static_cast<size_t>(c10::elementSize(eff_comm_sc)), plan.comm_tb, "comm_tb");
+  validate_group_tb(elems_per_token, num_groups, static_cast<size_t>(c10::elementSize(eff_comm_sc)), plan.comm_tb, "comm_tb");
   if (eff_comm_sc != in_sc) {
     SYMM_HOST_ASSERT(!plan.can_use_ce && plan.requires_dtype_cast, "TransferPlan must be compiled with requires_dtype_cast=true when comm_dtype != input_dtype");
   }
@@ -1145,7 +1135,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   }
 
   const at::ScalarType eff_out_sc = outputs.has_value() ? validate_output_groups(*outputs, inputs, dev_id, plan.out_num_tokens, /*is_reduce=*/true) : in_sc;
-  (void)compute_and_validate_group_tb(elems_per_token, num_groups, static_cast<size_t>(c10::elementSize(eff_out_sc)), plan.output_tb, "output_tb");
+  validate_group_tb(elems_per_token, num_groups, static_cast<size_t>(c10::elementSize(eff_out_sc)), plan.output_tb, "output_tb");
 
   SymmDType lse_symm_dtype = SymmDType::kFloat32;
   if (is_lse) {
@@ -1164,7 +1154,6 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
   // Phase B: Pre-resolve both send and deferred-epilogue JIT kernels before touching
   // epoch_, slots, or stream state so compilation failures never advance epoch_ or
   // strand peers waiting on unpublished released_from signals.
-  SYMM_HOST_ASSERT(!plan.reduce_splits.empty() || (plan.peers.wait_mask == 0u && !plan.has_self_source), "Empty reduce_splits cannot have active incoming sources");
   const SendBackend send_backend = select_reduce_send_backend(plan, in_sc == eff_comm_sc);
   const SymmDType in_dt = to_symm_dtype(in_sc), comm_dt = to_symm_dtype(eff_comm_sc), out_dt = to_symm_dtype(eff_out_sc);
   const uint64_t next_epoch = epoch_ + 1;
@@ -1189,16 +1178,12 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
 
   ensure_capacity(plan.max_slot_bytes);
   const size_t slot_byte_base = s_idx * slot_stride_bytes_;
-  uint8_t* local_slot_base = static_cast<uint8_t*>(ctx_->local_data_ptr(buf_idx_)) + slot_byte_base;
+  uint8_t* local_slot_base = reinterpret_cast<uint8_t*>(peer_data_addrs_.addr[ctx_->group_rank()] + slot_byte_base);
 
   at::cuda::CUDAStream send_cuda_stream = ctx_->comm_stream(buf_idx_);
   cudaStream_t raw_send_stream = send_cuda_stream.stream();
 
-  if (send_backend != SendBackend::kCopyEngine) {
-    prepared_plan->ensure_ready_on_stream(send_cuda_stream);
-  }
-
-  std::vector<at::Tensor> result_outputs = outputs.has_value() ? *outputs : allocate_group_outputs(inputs, plan.out_num_tokens, eff_out_sc);
+  std::vector<at::Tensor> result_outputs = outputs.has_value() ? *outputs : allocate_group_outputs(inputs, plan.out_num_tokens);
   std::optional<at::Tensor> result_output_lse = resolve_output_lse(is_lse, output_lse, input_lse, plan);
 
   auto done_ev = std::make_shared<PooledCudaEvent>(ctx_->acquire_event());
@@ -1208,17 +1193,17 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
 
   // Phase C: Input/output stream fences and allocator lifetime registrations.
   const cudaStream_t raw_caller = caller_stream.stream();
-  slot.ev_in.record(raw_caller);
   if (raw_caller != raw_send_stream) {
+    slot.ev_in.record(raw_caller);
     slot.ev_in.wait(raw_send_stream);
     record_tensors_on_stream(inputs, is_lse ? input_lse : std::nullopt, send_cuda_stream, kernel_barrier);
   }
 
   // Phase D & E: Slot credit wait, first-hop send dispatch, and deferred epilogue state setup.
-  const DataConstPtrs in_ptrs = extract_const_data_ptrs(inputs);
+  const DataConstPtrs in_ptrs = extract_data_ptrs<const void*>(inputs);
   const void* in_lse_ptr = is_lse ? input_lse->data_ptr() : nullptr;
-  emit_send(send_cuda_stream, step, send_backend, prepared_plan, slot_byte_base, in_ptrs, in_lse_ptr, in_dt, comm_dt);
-  slot.ev_sent.record(raw_send_stream);
+  emit_send(send_cuda_stream, step, send_backend, prepared_plan, slot_byte_base, in_ptrs, in_lse_ptr);
+  slot.ev_ready.record(raw_send_stream);
 
   DeferredReduceState deferred{
       e,
@@ -1227,10 +1212,7 @@ SymmBuffer::ReduceReturnTuple SymmBuffer::group_reduce(
       head_dim,
       out_dt,
       comm_dt,
-      lse_symm_dtype,
       symm_op,
-      acc_reduce,
-      deterministic,
       debug_wait_timeout_ms,
       caller_stream,
       {},

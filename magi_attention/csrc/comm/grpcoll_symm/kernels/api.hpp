@@ -60,7 +60,7 @@ void launch_cast_tma_send(
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
-    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
+    const std::shared_ptr<JitKernel>& kernel);
 
 void launch_reduce_cast_send(
     cudaStream_t stream,
@@ -68,12 +68,10 @@ void launch_reduce_cast_send(
     size_t num_tasks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
-    SymmDType input_dtype,
-    SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
-    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
+    const std::shared_ptr<JitKernel>& kernel);
 
 void launch_reduce_owner(
     cudaStream_t stream,
@@ -94,17 +92,14 @@ void launch_reduce_owner(
     const std::array<uint32_t, kMaxDataGroups>& group_base_units,
     SymmDType output_dtype,
     SymmDType comm_dtype,
-    SymmDType lse_dtype,
     SymmReduceOp reduce_op,
-    bool acc_reduce,
-    bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
     uint64_t epoch,
-    int max_ctas = kDefaultReduceOwnerMaxCtas,
-    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
+    int max_ctas,
+    const std::shared_ptr<JitKernel>& kernel);
 
 void launch_signal_wait_gate(
     cudaStream_t stream,
@@ -116,8 +111,8 @@ void launch_signal_wait_gate(
     int slot_idx,
     const char* phase_name,
     uint64_t target_epoch,
-    uint64_t timeout_ms = 0,
-    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
+    uint64_t timeout_ms,
+    const std::shared_ptr<JitKernel>& kernel);
 
 void launch_debug_wait(
     cudaStream_t stream,
@@ -130,6 +125,6 @@ void launch_debug_wait(
     const char* phase_name,
     uint64_t target_epoch,
     uint64_t timeout_ms,
-    const std::shared_ptr<JitKernel>& pre_resolved = nullptr);
+    const std::shared_ptr<JitKernel>& kernel);
 
 } // namespace magi_attn_comm::grpcoll_symm

@@ -808,7 +808,7 @@ class _SymmPipelineCreditDagSimulator:
         self.epoch: dict[tuple[int, int], int] = {}
         self.slot_in_use: dict[_SlotKey, bool] = {}
         self.slot_active_label: dict[_SlotKey, str] = {}
-        self.ev_sent: dict[tuple[int, int], int | None] = {}
+        self.ev_ready: dict[_SlotKey, int] = {}
         self.release_ev: dict[_SlotKey, int | None] = {}
         self.data_ready_history: dict[_SignalCell, list[tuple[int, int]]] = {}
         self.released_from_history: dict[_SignalCell, list[tuple[int, int]]] = {}
@@ -823,7 +823,7 @@ class _SymmPipelineCreditDagSimulator:
         for r in range(self.ws):
             for b, n_s in self.num_slots.items():
                 init_e = 0 if initial_epochs is None else initial_epochs.get(b, 0)
-                self.epoch[(r, b)], self.ev_sent[(r, b)] = init_e, None
+                self.epoch[(r, b)] = init_e
                 seed = [(init_e, -1)] if init_e > 0 else []
                 for s in range(n_s):
                     self.slot_in_use[(r, b, s)] = False
@@ -871,10 +871,6 @@ class _SymmPipelineCreditDagSimulator:
         wait_ranks: tuple[int, ...],
     ) -> None:
         rank, buf_idx, slot_idx = key
-        self._add_edge(
-            self.release_ev[key],
-            self._add_stream_op(rank, stream, f"{prefix}_wait_prev_rel_ev"),
-        )
         peers = (
             [p for p in range(self.ws) if p != rank]
             if self.broadcast_release_to_all_peers
@@ -891,7 +887,10 @@ class _SymmPipelineCreditDagSimulator:
                 rel_wr,
                 "released_from",
             )
-        self.release_ev[key] = self._add_stream_op(rank, stream, f"{prefix}_release_ev")
+        if stream != f"comm_{buf_idx}":
+            self.release_ev[key] = self._add_stream_op(
+                rank, stream, f"{prefix}_release_ev"
+            )
 
     def _emit_data_ready_wait(
         self,
@@ -938,7 +937,7 @@ class _SymmPipelineCreditDagSimulator:
         has_self: bool,
         is_reduce: bool,
         kb: _SimKernelBarrier | None,
-    ) -> tuple[_SlotKey, int, int, str] | _SimSlotCollision:
+    ) -> tuple[_SlotKey, int, str] | _SimSlotCollision:
         n_s = self.num_slots[buf_idx]
         e = self.epoch[(rank, buf_idx)] + 1
         self.epoch[(rank, buf_idx)] = e
@@ -953,17 +952,17 @@ class _SymmPipelineCreditDagSimulator:
         ev_in = self._add_stream_op(rank, "compute", f"{label}:ev_in_rec")
         c_node = self._add_stream_op(rank, comm_s, f"{label}:phase_c")
         self._add_edge(ev_in, c_node)
-        if is_reduce:
-            self._add_edge(self.ev_sent[(rank, buf_idx)], c_node)
 
         prev_e = e - n_s
         if prev_e >= 1 and not self.skip_phase_d_credit_wait:
-            self._add_edge(
-                self.release_ev[key],
-                self._add_stream_op(
-                    rank, comm_s, f"{label}:phase_d_wait_rel_ev_e{prev_e}"
-                ),
-            )
+            if self.release_ev[key] is not None:
+                self._add_edge(
+                    self.release_ev[key],
+                    self._add_stream_op(
+                        rank, comm_s, f"{label}:phase_d_wait_rel_ev_e{prev_e}"
+                    ),
+                )
+                self.release_ev[key] = None
             if notify:
                 d_node = self._add_stream_op(rank, comm_s, f"{label}:phase_d_e{prev_e}")
                 for dst in notify:
@@ -992,7 +991,7 @@ class _SymmPipelineCreditDagSimulator:
                 n_node,
                 "data_ready",
             )
-        return key, e, ev_in, comm_s
+        return key, e, comm_s
 
     def issue_group_cast(
         self,
@@ -1016,10 +1015,11 @@ class _SymmPipelineCreditDagSimulator:
         )
         if isinstance(sent, _SimSlotCollision):
             return sent
-        key, e, _, comm_s = sent
+        key, e, comm_s = sent
         self._emit_data_ready_wait(comm_s, key, e, op_label, wait_ranks)
 
         if zero_copy:
+            self.ev_ready[key] = self.stream_tail[(rank, comm_s)]
             self.slot_in_use[key], self.slot_active_label[key] = True, op_label
         else:
             self.slot_epoch_consumer_done[(*key, e)] = self._add_stream_op(
@@ -1050,6 +1050,10 @@ class _SymmPipelineCreditDagSimulator:
         self.slot_epoch_consumer_done[(*res.key, res.epoch)] = self._add_stream_op(
             res.key[0], "compute", f"{res.op_label}:zc_consume_done"
         )
+        self._add_edge(
+            self.ev_ready.pop(res.key),
+            self._add_stream_op(res.key[0], "compute", f"{res.op_label}:ev_ready_wait"),
+        )
         self._emit_release(
             "compute", res.key, res.epoch, f"{res.op_label}:zc", res.remote_wait_ranks
         )
@@ -1077,14 +1081,10 @@ class _SymmPipelineCreditDagSimulator:
         )
         if isinstance(sent, _SimSlotCollision):
             return sent
-        key, e, ev_in, comm_s = sent
-
-        ev_sent_node = self.stream_tail[(rank, comm_s)]
-        self.ev_sent[(rank, buf_idx)] = ev_sent_node
-
-        red_wait = self._add_stream_op(rank, "reduce", f"{op_label}:ev_sent_wait")
-        self._add_edge(ev_in, red_wait)
-        self._add_edge(ev_sent_node, red_wait)
+        key, e, comm_s = sent
+        self.ev_ready[key] = self.stream_tail[(rank, comm_s)]
+        red_wait = self._add_stream_op(rank, "reduce", f"{op_label}:ev_ready_wait")
+        self._add_edge(self.ev_ready.pop(key), red_wait)
         f_node = self._emit_data_ready_wait("reduce", key, e, op_label, wait_ranks)
         if f_node is not None:
             self.reduce_phase_f_nodes[(rank, buf_idx, op_label)] = f_node

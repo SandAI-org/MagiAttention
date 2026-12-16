@@ -58,7 +58,11 @@ class PooledCudaEvent {
   void record(cudaStream_t stream = nullptr) const;
   void wait(cudaStream_t stream = nullptr) const;
   void wait_if_different_stream(cudaStream_t stream = nullptr) const;
-  bool query() const;
+  void wait_and_reset(cudaStream_t stream) {
+    wait_if_different_stream(stream);
+    recorded_ = false;
+    recorded_stream_ = nullptr;
+  }
   void release() noexcept;
 
   void set_deferred_wait_hook(DeferredWaitHook hook) const {

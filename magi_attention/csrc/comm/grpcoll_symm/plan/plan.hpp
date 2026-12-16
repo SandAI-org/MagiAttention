@@ -77,7 +77,6 @@ struct TransferPlan {
   bool requires_dtype_cast = false;
 
   // Peer handshake bitmasks (remote LSA ranks in [0, world_size), excluding self rank).
-  bool has_self_source = false;
   PeerSet peers{};
 
   // Sender transfer descriptors on this rank.

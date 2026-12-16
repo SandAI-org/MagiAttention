@@ -639,6 +639,9 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
                 grpcoll_buffer_mgr.release_group(self.process_group)
 
         if ws == 1:
+            self._verify_ws1_cross_stream_and_destroy_device_guard(
+                comm_ptr, dev, cast_plan, reduce_plan
+            )
             self._verify_jit_runtime_behaviors(comm_ptr, dev, cast_plan, reduce_plan)
         elif ws == 2:
             self._verify_jit_compile_failure_multi_rank_recovery(
@@ -1000,6 +1003,181 @@ class TestGrpCollSymmContextBase(LoopbackTcpStoreMixin, DistTestBase):
             finally:
                 symm.configure_jit(None, None)
                 buf.destroy()
+        finally:
+            ctx.close()
+
+    def _verify_ws1_cross_stream_and_destroy_device_guard(
+        self,
+        comm_ptr: int,
+        dev: int,
+        cast_plan: Any,
+        reduce_plan: Any,
+    ) -> None:
+        """Verify ws=1 cross-stream slot reuse (num_slots=1), window re-attach cache, and cross-device destroy()."""
+        ctx = symm.SymmContext(comm_ptr, 0, 1, [0], dev)
+        try:
+            default_stream = torch.cuda.current_stream(dev)
+            default_stream_ptr = int(default_stream.cuda_stream)
+            consumer_stream = torch.cuda.Stream(device=dev)
+            consumer_stream_ptr = int(consumer_stream.cuda_stream)
+
+            cast_buf = symm.SymmBuffer(ctx, 0, 1)
+            reduce_buf = symm.SymmBuffer(ctx, 1, 1)
+            try:
+                cast_prepared = cast_buf.prepare_plan(cast_plan)
+                reduce_prepared = reduce_buf.prepare_plan(reduce_plan)
+
+                # 1) ws=1 zero-copy group_cast with num_slots=1: epoch 2 on comm_stream must wait for
+                # consumer_stream's delayed release_slot(ev_release) before overwriting slot 0.
+                x1 = torch.full((4, 32), 11.0, dtype=torch.float32, device=dev)
+                x2 = torch.full((4, 32), 99.0, dtype=torch.float32, device=dev)
+                torch.cuda.synchronize(dev)
+
+                zc_outs1, _, slot1, ep1, done1 = cast_buf.group_cast(
+                    inputs=[x1], plan=cast_prepared, zero_copy=True
+                )
+                self.assertEqual((slot1, ep1), (0, 1))
+                with torch.cuda.stream(consumer_stream):
+                    done1.wait(consumer_stream_ptr)
+                    torch.cuda._sleep(150_000_000)
+                    snap1 = zc_outs1[0].clone()
+                    cast_buf.release_slot(slot1, ep1, consumer_stream_ptr)
+                done1.release()
+
+                zc_outs2, _, slot2, ep2, done2 = cast_buf.group_cast(
+                    inputs=[x2], plan=cast_prepared, zero_copy=True
+                )
+                self.assertEqual((slot2, ep2), (0, 2))
+                done2.wait(default_stream_ptr)
+                done2.release()
+                snap2 = zc_outs2[0].clone()
+                cast_buf.release_slot(slot2, ep2, default_stream_ptr)
+                torch.cuda.synchronize(dev)
+                self.assertTrue(
+                    torch.equal(snap1, x1),
+                    msg="ws=1 epoch-2 group_cast overwrote slot 0 before consumer_stream release_slot",
+                )
+                self.assertTrue(torch.equal(snap2, x2))
+
+                # 2) ws=1 deferred group_reduce with num_slots=1: epoch 2 on comm_stream must wait for
+                # consumer_stream's delayed epilogue (ev_release) before overwriting slot 0.
+                r1 = torch.full((4, 32), 23.0, dtype=torch.float32, device=dev)
+                r2 = torch.full((4, 32), 77.0, dtype=torch.float32, device=dev)
+                out1 = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                out2 = torch.zeros((4, 32), dtype=torch.float32, device=dev)
+                torch.cuda.synchronize(dev)
+
+                _, _, r_done1 = reduce_buf.group_reduce(
+                    inputs=[r1],
+                    plan=reduce_prepared,
+                    outputs=[out1],
+                    reduce_op="sum",
+                    acc_reduce=False,
+                )
+                with torch.cuda.stream(consumer_stream):
+                    torch.cuda._sleep(150_000_000)
+                    r_done1.wait(consumer_stream_ptr)
+                r_done1.release()
+
+                _, _, r_done2 = reduce_buf.group_reduce(
+                    inputs=[r2],
+                    plan=reduce_prepared,
+                    outputs=[out2],
+                    reduce_op="sum",
+                    acc_reduce=False,
+                )
+                r_done2.wait(default_stream_ptr)
+                r_done2.release()
+                torch.cuda.synchronize(dev)
+                self.assertTrue(
+                    torch.equal(out1, r1),
+                    msg="ws=1 epoch-2 group_reduce overwrote slot 0 before consumer_stream epilogue",
+                )
+                self.assertTrue(torch.equal(out2, r2))
+
+                # Reuse one slot across both ev_ready consumers and consecutive copy-outs.
+                mixed_cast = reduce_buf.prepare_plan(cast_plan)
+                _, _, pending = reduce_buf.group_reduce(
+                    inputs=[r1],
+                    plan=reduce_prepared,
+                    outputs=[out2],
+                    reduce_op="sum",
+                    acc_reduce=False,
+                )
+                views, _, slot, epoch, ready = reduce_buf.group_cast(
+                    inputs=[x1], plan=mixed_cast, zero_copy=True
+                )
+                with torch.cuda.stream(consumer_stream):
+                    ready.wait(consumer_stream_ptr)
+                    torch.cuda._sleep(20_000_000)
+                    snapshot = views[0].clone()
+                    reduce_buf.release_slot(slot, epoch, consumer_stream_ptr)
+                ready.release()
+                copies = [
+                    reduce_buf.group_cast(inputs=[x], plan=mixed_cast, zero_copy=False)
+                    for x in (x2, r2)
+                ]
+                pending.wait(default_stream_ptr)
+                pending.release()
+                for (outputs, _, _, _, done), expected in zip(copies, (x2, r2)):
+                    done.wait(default_stream_ptr)
+                    done.release()
+                    self.assertTrue(torch.equal(outputs[0], expected))
+                self.assertTrue(torch.equal(out2, r1))
+                self.assertTrue(torch.equal(snapshot, x1))
+            finally:
+                reduce_buf.destroy()
+                cast_buf.destroy()
+
+            # 3) Re-attach a fresh SymmBuffer onto buf_idx=0 with an already-registered data window
+            # (win_bytes > 0 in ctor, hitting ensure_capacity fast-path) and verify cross-device destroy().
+            reattached_buf = symm.SymmBuffer(ctx, 0, 1)
+            try:
+                re_cast_plan = reattached_buf.prepare_plan(cast_plan)
+                re_reduce_plan = reattached_buf.prepare_plan(reduce_plan)
+                re_in = torch.full((4, 32), 42.0, dtype=torch.float32, device=dev)
+                re_outs, _, _, _, re_ev = reattached_buf.group_cast(
+                    inputs=[re_in], plan=re_cast_plan, zero_copy=False
+                )
+                re_ev.wait(default_stream_ptr)
+                re_ev.release()
+                torch.cuda.synchronize(dev)
+                self.assertTrue(torch.equal(re_outs[0], re_in))
+
+                if torch.cuda.device_count() >= 2:
+                    other_dev = (dev + 1) % torch.cuda.device_count()
+                    _, _, zc_s, zc_e, zc_ev = reattached_buf.group_cast(
+                        inputs=[re_in], plan=re_cast_plan, zero_copy=True
+                    )
+                    zc_ev.wait(default_stream_ptr)
+                    zc_ev.release()
+                    try:
+                        torch.cuda.set_device(other_dev)
+                        with self.assertRaisesRegex(RuntimeError, "zero-copy slot"):
+                            reattached_buf.destroy()
+                        self.assertEqual(torch.cuda.current_device(), other_dev)
+                    finally:
+                        torch.cuda.set_device(dev)
+                    reattached_buf.release_slot(zc_s, zc_e, default_stream_ptr)
+
+                    pending_out = torch.zeros_like(re_in)
+                    _, _, pending_done = reattached_buf.group_reduce(
+                        inputs=[re_in],
+                        plan=re_reduce_plan,
+                        outputs=[pending_out],
+                        reduce_op="sum",
+                        acc_reduce=False,
+                    )
+                    try:
+                        torch.cuda.set_device(other_dev)
+                        reattached_buf.destroy()
+                        self.assertEqual(torch.cuda.current_device(), other_dev)
+                    finally:
+                        torch.cuda.set_device(dev)
+                    pending_done.release()
+                    self.assertTrue(torch.equal(pending_out, re_in))
+            finally:
+                reattached_buf.destroy()
         finally:
             ctx.close()
 

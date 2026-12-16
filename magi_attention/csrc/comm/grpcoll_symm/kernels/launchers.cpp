@@ -184,7 +184,8 @@ void launch_cast_tma_send(
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
-    const std::shared_ptr<JitKernel>& pre_resolved) {
+    const std::shared_ptr<JitKernel>& kernel) {
+  SYMM_HOST_ASSERT(kernel != nullptr, "launch_cast_tma_send requires a non-null pre-resolved JitKernel");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
 
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(CastTmaSmem) : 0;
@@ -196,7 +197,6 @@ void launch_cast_tma_send(
     dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
   }
 
-  const auto kernel = pre_resolved != nullptr ? pre_resolved : resolve_cast_tma_send_kernel();
   kernel->launch(stream, grid_x, kCastTmaSendThreads, dynamic_smem_bytes, d_tasks, num_tasks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
 }
 
@@ -206,14 +206,12 @@ void launch_reduce_cast_send(
     size_t num_tasks,
     const std::array<const void*, kMaxDataGroups>& input_ptrs,
     const void* input_lse_ptr,
-    SymmDType input_dtype,
-    SymmDType comm_dtype,
     const LsaPeerAddrs& slot_peer_addrs,
     const LsaPeerAddrs& peer_ws_addrs,
     const SendControlArgs& ctrl,
-    const std::shared_ptr<JitKernel>& pre_resolved) {
+    const std::shared_ptr<JitKernel>& kernel) {
+  SYMM_HOST_ASSERT(kernel != nullptr, "launch_reduce_cast_send requires a non-null pre-resolved JitKernel");
   SYMM_HOST_ASSERT(num_tasks == 0 || d_tasks != nullptr, "d_tasks must not be null when num_tasks > 0");
-  SYMM_HOST_ASSERT(input_dtype != comm_dtype, "launch_reduce_cast_send requires input_dtype != comm_dtype");
 
   const uint32_t grid_x = num_tasks == 0 ? 1u : static_cast<uint32_t>(std::min<size_t>(num_tasks, static_cast<size_t>(kSendMaxCtas)));
   const size_t dynamic_smem_bytes = num_tasks > 0 ? sizeof(ReduceCastTmaSmem) : 0;
@@ -223,7 +221,6 @@ void launch_reduce_cast_send(
     dev_input_ptrs.ptr[g] = input_ptrs[static_cast<size_t>(g)];
   }
 
-  const auto kernel = pre_resolved != nullptr ? pre_resolved : resolve_reduce_cast_send_kernel(input_dtype, comm_dtype);
   kernel->launch(stream, grid_x, kReduceCastSendThreads, dynamic_smem_bytes, d_tasks, num_tasks, dev_input_ptrs, input_lse_ptr, slot_peer_addrs, peer_ws_addrs, ctrl);
 }
 
@@ -246,17 +243,15 @@ void launch_reduce_owner(
     const std::array<uint32_t, kMaxDataGroups>& group_base_units,
     SymmDType output_dtype,
     SymmDType comm_dtype,
-    SymmDType lse_dtype,
     SymmReduceOp reduce_op,
-    bool acc_reduce,
-    bool deterministic,
     int buf_idx,
     int slot_idx,
     int self_rank,
     int world_size,
     uint64_t epoch,
     int max_ctas,
-    const std::shared_ptr<JitKernel>& pre_resolved) {
+    const std::shared_ptr<JitKernel>& kernel) {
+  SYMM_HOST_ASSERT(kernel != nullptr, "launch_reduce_owner requires a non-null pre-resolved JitKernel");
   SYMM_HOST_ASSERT(max_ctas >= 1, "launch_reduce_owner requires max_ctas >= 1");
   SYMM_HOST_ASSERT(num_groups >= 1 && num_groups <= kMaxDataGroups, "launch_reduce_owner requires num_groups in [1, 3]");
   if (num_splits == 0 || out_num_tokens == 0) {
@@ -287,9 +282,6 @@ void launch_reduce_owner(
 
   ReduceOwnerGroupHints hints{};
   hints.tile_prefix[0] = 0;
-
-  const auto kernel =
-      pre_resolved != nullptr ? pre_resolved : resolve_reduce_owner_kernel(output_dtype, comm_dtype, lse_dtype, reduce_op, num_groups, acc_reduce, deterministic);
 
   if (reduce_op == SymmReduceOp::kSum || reduce_op == SymmReduceOp::kAvg) {
     const size_t vec_elems = static_cast<size_t>(reduce_owner_vec_elems_for_bytes(out_elem_bytes, comm_elem_bytes));
@@ -379,7 +371,8 @@ void launch_debug_wait(
     const char* phase_name,
     uint64_t target_epoch,
     uint64_t timeout_ms,
-    const std::shared_ptr<JitKernel>& pre_resolved) {
+    const std::shared_ptr<JitKernel>& kernel) {
+  SYMM_HOST_ASSERT(kernel != nullptr, "launch_debug_wait requires a non-null pre-resolved JitKernel");
   SYMM_HOST_ASSERT(count >= 0 && count <= kMaxLsaRanks, "launch_debug_wait requires count in [0, kMaxLsaRanks]");
   if (count == 0 || timeout_ms == 0) {
     return;
@@ -406,7 +399,6 @@ void launch_debug_wait(
     args.peer_ranks[i] = peer_ranks[i];
   }
 
-  const auto kernel = pre_resolved != nullptr ? pre_resolved : resolve_debug_wait_kernel();
   kernel->launch(stream, 1u, kDebugWaitThreads, 0, args);
 }
 
@@ -421,13 +413,14 @@ void launch_signal_wait_gate(
     const char* phase_name,
     uint64_t target_epoch,
     uint64_t timeout_ms,
-    const std::shared_ptr<JitKernel>& pre_resolved) {
+    const std::shared_ptr<JitKernel>& kernel) {
+  SYMM_HOST_ASSERT(kernel != nullptr, "launch_signal_wait_gate requires a non-null pre-resolved JitKernel");
   SYMM_HOST_ASSERT(count >= 0 && count <= kMaxLsaRanks, "launch_signal_wait_gate requires count in [0, kMaxLsaRanks]");
   if (count == 0) {
     return;
   }
   if (timeout_ms > 0) {
-    launch_debug_wait(stream, addrs, peer_ranks, count, self_rank, buf_idx, slot_idx, phase_name, target_epoch, timeout_ms, pre_resolved);
+    launch_debug_wait(stream, addrs, peer_ranks, count, self_rank, buf_idx, slot_idx, phase_name, target_epoch, timeout_ms, kernel);
     return;
   }
   SYMM_HOST_ASSERT(addrs != nullptr, "launch_signal_wait_gate requires non-null addrs when count > 0");
@@ -440,7 +433,6 @@ void launch_signal_wait_gate(
     gate_args.addrs[i] = addrs[i];
   }
 
-  const auto kernel = pre_resolved != nullptr ? pre_resolved : resolve_signal_wait_gate_kernel();
   kernel->launch(stream, 1u, kDebugWaitThreads, 0, gate_args);
 }
 
