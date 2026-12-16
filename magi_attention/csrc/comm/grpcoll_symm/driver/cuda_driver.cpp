@@ -19,7 +19,6 @@
 #include <cstring>
 #include <string>
 
-#include "api.hpp"
 #include "cuda_driver.hpp"
 
 namespace magi_attn_comm::grpcoll_symm {

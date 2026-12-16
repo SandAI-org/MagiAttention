@@ -32,7 +32,7 @@
 #include <grpcoll_symm/layout/descriptors.cuh>
 
 #include "../comm/context.hpp"
-#include "../kernels/api.hpp"
+#include "../kernels/launchers.hpp"
 #include "../plan/plan.hpp"
 #include "kernel_barrier.cuh"
 

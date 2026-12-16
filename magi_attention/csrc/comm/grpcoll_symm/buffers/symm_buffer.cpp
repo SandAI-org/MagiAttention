@@ -31,8 +31,8 @@
 #include <grpcoll_symm/layout/descriptors.cuh>
 #include <grpcoll_symm/layout/workspace.cuh>
 
-#include "../driver/api.hpp"
-#include "../kernels/api.hpp"
+#include "../driver/cuda_driver.hpp"
+#include "../kernels/launchers.hpp"
 
 namespace magi_attn_comm::grpcoll_symm {
 

@@ -37,6 +37,21 @@ namespace magi_attn_comm::grpcoll_symm {
 // Reads and validates CUDA_DEVICE_MAX_CONNECTIONS (defaults to 8 when unset).
 int read_cuda_device_max_connections();
 
+// Runs fn(has_ctx) with target_dev temporarily selected when a CUDA context exists,
+// restoring the previous device before returning without throwing.
+template <typename Fn>
+inline void with_cuda_device_noexcept(int target_dev, Fn&& fn) noexcept {
+  int prev_dev = -1;
+  const bool has_ctx = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (has_ctx && target_dev >= 0 && prev_dev != target_dev) {
+    (void)cudaSetDevice(target_dev);
+  }
+  fn(has_ctx);
+  if (has_ctx && target_dev >= 0 && prev_dev != target_dev) {
+    (void)cudaSetDevice(prev_dev);
+  }
+}
+
 class EventPool;
 
 // Move-only RAII handle for a timing-disabled CUDA event leased from EventPool.
