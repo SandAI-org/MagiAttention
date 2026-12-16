@@ -1,0 +1,55 @@
+name: MagiAttention Documentation
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      DOCS_REPOSITORY: SandAI-org/MagiAttention
+      DOCS_REVISION: ${{ github.sha }}
+      DOCS_BASE_URL: https://sandai-org.github.io/MagiAttention/docs/main/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DOCS_REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install docs dependencies
+        run: bash docs/install_deps.sh
+      - name: Build documentation
+        run: bash docs/build.sh
+      - uses: actions/upload-artifact@v4
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.repository == 'SandAI-org/MagiAttention' && toJSON(github.event.repository.private) == 'false'
+        with:
+          name: public-html
+          path: docs/build/html
+          if-no-files-found: error
+  deploy:
+    needs: build
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      github.repository == 'SandAI-org/MagiAttention' && toJSON(github.event.repository.private) == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: public-docs-main
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: public-html
+          path: html
+      - uses: JamesIves/github-pages-deploy-action@v4
+        with:
+          branch: gh-pages
+          folder: html
+          target-folder: docs/main

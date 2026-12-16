@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 # Copyright (c) 2025-2026 SandAI. All Rights Reserved.
 #
@@ -16,8 +16,12 @@
 
 set -euo pipefail
 
-pr_title=${PR_TITLE:?PR_TITLE is required}
-if [[ "$pr_title" == "[WIP]"* || "$pr_title" == "[DO NOT MERGE]"* ]]; then
-    echo "::error::Remove the PR title guard before running CI"
-    exit 1
-fi
+docs_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+html=$(realpath -m "${1:-$docs_dir/build/html}")
+trees=$(realpath -m "${2:-$docs_dir/build/doctrees}")
+cd "$docs_dir"
+for lang in en zh_CN; do
+    dest="$html"
+    if [[ "$lang" == zh_CN ]]; then dest="$html/zh_CN"; fi
+    DOCS_LANGUAGE="$lang" "${PYTHON:-python3}" -m sphinx -b html -d "$trees/$lang" source "$dest"
+done
